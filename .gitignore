@@ -29,7 +29,6 @@ Thumbs.db
 
 config.py
 olt-man.service
-docs
 settings.json
 users.json
 docs/tz*
