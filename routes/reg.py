@@ -111,61 +111,71 @@ def _get_vlan_from_profile(olt_name: str, profile: str, cfg: dict) -> str:
         return ''
 
 
+def _uncfg_list(olt_name: str):
+    """Unconfigured ONU of one OLT → (onus, source). SNMP first (ZTE), telnet fallback."""
+    cfg = get_olt_config(olt_name)
+    vendor = cfg.get('vendor', 'zte')
+    community = cfg.get('community', '')
+    model_map = load_settings().get('onu_model_map', [])
+    if community and vendor in ('zte', 'zte_c620'):
+        try:
+            from snmp import snmp_uncfg_onus_sync
+            rows = snmp_uncfg_onus_sync(cfg['host'], community, timeout=15.0)
+            # C620: empty SNMP result goes to the telnet fallback
+            if rows is not None and not (vendor == 'zte_c620' and not rows):
+                onus = []
+                for r in rows:
+                    if not r.get('sn'):
+                        continue
+                    model = r.get('model', '')
+                    onus.append({
+                        'sn':             r['sn'],
+                        'port':           f"gpon-olt_{r['pon_port']}" if r.get('pon_port') else '',
+                        'lead':           0,
+                        'onu_iface':      '',
+                        'model':          model,
+                        'version':        r.get('version', ''),
+                        'suggested_type': resolve_onu_type(model, model_map, vendor),
+                        'state':          'discovered',
+                    })
+                return onus, 'snmp'
+        except Exception as e:
+            log.warning(f'uncfg SNMP failed, telnet fallback: {e}')
+    outs = olt_run(olt_name, [(vcmd(cfg, 'uncfg'), cfg['prompt'])], 30)
+    raw = outs[0] if outs else ''
+    log.info(f'uncfg telnet raw ({olt_name}): {raw[:500]!r}')
+    onus = parse_uncfg_onus(raw)
+    for o in onus:
+        o['suggested_type'] = resolve_onu_type(o.get('model', ''), model_map, vendor)
+    return onus, 'telnet'
+
+
 @reg_bp.post('/unconfigured')
 @login_required
 def unconfigured():
-    """
-    List unconfigured (discovered but not registered) ONU.
-    ZTE: tries SNMP first (zxAnGponUncfgOnuTable) — no telnet session needed,
-    faster for large OLTs. Falls back to 'sh gpon onu uncfg' via telnet
-    if SNMP fails or vendor != zte.
-    """
+    """List unconfigured (discovered but not registered) ONU."""
     d = request.json or {}
     olt_name = d.get('olt', '')
     if not olt_name:
         return jsonify({'error': 'olt required'}), 400
     try:
-        cfg = get_olt_config(olt_name)
-        community = cfg.get('community', '')
-        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
-            try:
-                from snmp import snmp_uncfg_onus_sync
-                rows = snmp_uncfg_onus_sync(cfg['host'], community, timeout=15.0)
-                # C620: SNMP uncfg table is unverified → empty result goes to telnet fallback
-                if rows is not None and not (cfg.get('vendor') == 'zte_c620' and not rows):
-                    model_map = load_settings().get('onu_model_map', [])
-                    onus = []
-                    for r in rows:
-                        if not r.get('sn'):
-                            continue
-                        model   = r.get('model', '')
-                        version = r.get('version', '')
-                        onus.append({
-                            'sn':            r['sn'],
-                            'port':          f"gpon-olt_{r['pon_port']}" if r.get('pon_port') else '',
-                            'lead':          0,
-                            'onu_iface':     '',
-                            'model':         model,
-                            'version':       version,
-                            'suggested_type': resolve_onu_type(model, model_map, cfg.get('vendor', 'zte')),
-                            'state':         'discovered',
-                        })
-                    return jsonify({'onus': onus, 'source': 'snmp'})
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).warning(f'uncfg SNMP failed, telnet fallback: {e}')
-        # Telnet fallback (all vendors)
-        outs  = olt_run(olt_name, [(vcmd(cfg, 'uncfg'), cfg['prompt'])], 30)
-        raw   = outs[0] if outs else ''
-        import logging as _log
-        _log.getLogger(__name__).info(f'uncfg telnet raw ({olt_name}): {raw[:500]!r}')
-        onus  = parse_uncfg_onus(raw)
-        model_map = load_settings().get('onu_model_map', [])
-        for o in onus:
-            o['suggested_type'] = resolve_onu_type(o.get('model', ''), model_map, cfg.get('vendor', 'zte'))
-        return jsonify({'onus': onus, 'source': 'telnet'})
+        onus, source = _uncfg_list(olt_name)
+        return jsonify({'onus': onus, 'source': source})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+def _free_lead(olt_name: str, olt_port: str):
+    """First free ONU id on a PON port → (lead, source). SNMP first, telnet fallback."""
+    cfg = get_olt_config(olt_name)
+    community = cfg.get('community', '')
+    if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
+        from snmp import get_free_lead_snmp_sync
+        lead = get_free_lead_snmp_sync(cfg['host'], community, olt_port, timeout=5.0)
+        if lead is not None:
+            return lead, 'snmp'
+    outs = olt_run(olt_name, [(vcmd(cfg, 'onu_state', olt_port=olt_port), cfg['prompt'])], 15)
+    return parse_free_lead(outs[0] if outs else ''), 'telnet'
 
 
 @reg_bp.post('/free_lead')
@@ -174,20 +184,8 @@ def unconfigured():
 def free_lead(data):
     """Return first free ONU lead on given port. SNMP first, telnet fallback."""
     try:
-        cfg      = get_olt_config(data['olt'])
-        olt_port = data['olt_port']
-        community = cfg.get('community', '')
-        # Try SNMP first (much faster than telnet)
-        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
-            from snmp import get_free_lead_snmp_sync
-            lead = get_free_lead_snmp_sync(cfg['host'], community, olt_port, timeout=5.0)
-            if lead is not None:
-                return jsonify({'lead': lead, 'source': 'snmp'})
-        # Fallback to telnet
-        cmd  = vcmd(cfg, 'onu_state', olt_port=olt_port)
-        outs = olt_run(data['olt'], [(cmd, cfg['prompt'])], 15)
-        lead = parse_free_lead(outs[0] if outs else '')
-        return jsonify({'lead': lead, 'source': 'telnet'})
+        lead, source = _free_lead(data['olt'], data['olt_port'])
+        return jsonify({'lead': lead, 'source': source})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 
@@ -241,9 +239,7 @@ def vlan_from_profile():
         return jsonify({'error': str(e)}), 500
 
 
-@reg_bp.post('/detect')
-@login_required
-def detect_onu():
+def _detect_core(olt_name: str, sn: str) -> dict:
     """
     Auto-detect ONU type, profile and VLAN by SN prefix.
     Workflow:
@@ -253,9 +249,6 @@ def detect_onu():
       4. Fetch VLAN from that profile config
     All in one request to avoid multiple round-trips from the client.
     """
-    d = request.json or {}
-    sn       = d.get('sn', '').strip()
-    olt_name = d.get('olt', '')
     line_prof = _detect_line_profile(sn)
 
     result = {
@@ -267,7 +260,7 @@ def detect_onu():
     }
 
     if not olt_name:
-        return jsonify(result)
+        return result
 
     try:
         cfg = get_olt_config(olt_name)
@@ -298,7 +291,7 @@ def detect_onu():
             has_svc = bool(oxd) and (oxd.get(typ) or {}).get('kind', 'service') == 'service'
             result.update({'onu_type': typ, 'line_profile': _c620_line_profile(typ),
                            'service_profile': typ if has_svc else ''})
-            return jsonify(result)
+            return result
         service_profile = _match_service_profile(sn, profiles) if sn else ''
         result['service_profile'] = service_profile
 
@@ -313,7 +306,14 @@ def detect_onu():
     except Exception as e:
         log.warning(f'detect {olt_name}: {e}')  # log but return partial result
 
-    return jsonify(result)
+    return result
+
+
+@reg_bp.post('/detect')
+@login_required
+def detect_onu():
+    d = request.json or {}
+    return jsonify(_detect_core(d.get('olt', ''), d.get('sn', '').strip()))
 
 
 def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = '') -> None:
@@ -397,10 +397,8 @@ def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = ''
     cm._submit_bg(_poll())
 
 
-@reg_bp.post('/register')
-@login_required
-@validated(parse_reg_register)
-def register(data):
+def _do_register(data: dict, user: str):
+    """Register ONU. Returns (body: dict, http_status: int)."""
     olt_name        = data['olt']
     olt_port        = data['olt_port']
     sn              = data['sn']
@@ -414,7 +412,6 @@ def register(data):
 
     port_num  = olt_port.split('_')[1]
     onu_iface = f'gpon-onu_{port_num}:{lead}'
-    user      = get_current_user()
     is_4port  = (line_profile == 'ZTEG-F620G')
     replace      = data.get('replace', False)
     replace_sn   = data.get('replace_sn', '').strip()
@@ -441,9 +438,9 @@ def register(data):
                 same_port = [o for o in existing
                              if o.startswith(f'gpon-onu_{port_num}:')]
                 if same_port:
-                    return jsonify({
+                    return {
                         'error': f'ONU уже зарегистрирована на этом порту: {same_port[0]}'
-                                 f' (admin=shutdown?)'}), 409
+                                 f' (admin=shutdown?)'}, 409
                 # On different port — warn but allow (user may be re-registering)
 
         if not onu_type:
@@ -521,15 +518,28 @@ def register(data):
         except Exception:
             pass
 
-        return jsonify({
+        return {
             'result': '\n'.join(o for o in outs if o),
             'onu_iface': onu_iface,
             'onu_type': onu_type,
-        })
+            'olt_port': olt_port,
+            'lead': lead,
+            'vlan': vlan,
+            'service_profile': service_profile,
+            'line_profile': line_profile,
+        }, 200
     except Exception as e:
         audit(user, 'reg_onu', olt_name,
               f'sn={sn} port={onu_iface}', result=f'error: {e}')
-        return jsonify({'error': str(e)}), 500
+        return {'error': str(e)}, 500
+
+
+@reg_bp.post('/register')
+@login_required
+@validated(parse_reg_register)
+def register(data):
+    body, code = _do_register(data, get_current_user())
+    return jsonify(body), code
 
 
 def _build_reg_cmds(cfg, olt_port, onu_iface, sn, onu_type,

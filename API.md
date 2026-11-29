@@ -11,6 +11,18 @@ X-API-Key: <ключ>
 
 Ключи создаются в Настройках → API ключи (только admin через браузер).
 
+## Имена интерфейсов
+
+Везде принимаются оба формата, можно смешивать:
+
+| Платформа | Порт OLT | ONU |
+|-----------|----------|-----|
+| ZTE C300/C320 | `gpon-olt_1/1/3` | `gpon-onu_1/1/3:5` |
+| ZTE C620/C600 | `gpon_olt-1/1/3` | `gpon_onu-1/1/3:5` |
+
+В ответах используется формат `gpon-olt_` / `gpon-onu_`. В URL двоеточие и слэши можно не кодировать
+(`/onu/OLT1/gpon-onu_1/1/3:5`).
+
 ## Формат ответа
 
 ```json
@@ -156,33 +168,82 @@ curl "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action?action=
 
 ## ONU — регистрация
 
-### `POST /onu/<olt>/register`
-Зарегистрировать ONU.
+### `POST /onu/<olt>/register-auto` — простая регистрация
 
-**Body:**
+Обязательное поле одно — `sn`. Остальное заполняется так же, как в веб-интерфейсе после выбора серийника:
+
+| Поле | Если не указано |
+|------|-----------------|
+| `olt_port` | порт, где ONU найдена в списке незарегистрированных (если SN там нет — `404`) |
+| `type` | по модели ONU из Настроек → ONU маппинг (платформа учитывается), иначе тип по умолчанию |
+| `lead` | первый свободный ID на порту (SNMP, при неудаче Telnet) |
+| `line_profile`, `service_profile` | определяются по SN и профилям OLT |
+| `vlan` | берётся из сервисного профиля; если определить нельзя — `422`, передайте `vlan` сами |
+
+Любое поле можно передать и тем самым переопределить. Дополнительно: `replace` (заменить ONU с этим ID),
+`description`, `eth_vlans`, `gem_services`, `pon_mng_extra`, `interface_extra`.
+`dry_run: true` — ничего не отправлять на OLT, только показать, что было бы зарегистрировано.
+
+```bash
+# минимум
+curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"sn":"GPON506D28ED"}' http://host:5000/api/v1/onu/OLT_Manushino/register-auto
+
+# сначала посмотреть план
+curl -X POST ... -d '{"sn":"GPON506D28ED","dry_run":true}' .../register-auto
+```
+
+Ответ (`dry_run: true`):
 ```json
-{
-  "olt_port": "gpon-olt_1/1/3",
-  "sn": "ZTEGC1007AB2",
-  "vlan": "1401",
-  "lead": 5,
-  "type": "ZTE-F660",
-  "service_profile": "",
-  "bridge": false,
-  "gem_services": [],
-  "eth_vlans": {}
-}
+{"ok": true, "data": {"dry_run": true, "plan": {
+  "olt_port": "gpon-olt_1/1/9", "sn": "GPON506D28ED", "lead": 10, "lead_source": "snmp",
+  "type": "1ETH-bridge", "line_profile": "GPON", "service_profile": "", "vlan": "1229"}}}
+```
+Ответ при регистрации: `onu_iface`, `olt_port`, `lead`, `vlan`, `type`, `service_profile`, `line_profile`,
+`result` (вывод OLT), `plan` и `diag_url` (ссылка на диагностику этой ONU).
+
+| Код | Когда |
+|-----|-------|
+| 400 | неверный SN или поле |
+| 404 | SN нет среди незарегистрированных и не передан `olt_port` |
+| 409 | ONU уже на этом порту, либо нет свободных ID |
+| 422 | VLAN не определён — передайте `vlan` |
+| 503 | OLT недоступна |
+
+### `POST /onu/<olt>/register` — полная регистрация
+
+Все параметры задаёт клиент. Обязательны `olt_port`, `sn`, `vlan`; остальное необязательно
+(`lead` по умолчанию 1, `type`, `line_profile`, `service_profile`, `eth_vlans`, `gem_services`,
+`replace`, `description`, `pon_mng_extra`, `interface_extra`). Поле `bridge` больше не используется:
+тип ONU определяет схему регистрации.
+
+```json
+{"olt_port": "gpon-olt_1/1/3", "sn": "ZTEGC1007AB2", "vlan": "1401", "lead": 5, "type": "ZTE-F660"}
 ```
 
 ---
 
 ## OLT
 
+### `GET /olt/unconfigured` — незарегистрированные ONU на всех OLT
+
+По умолчанию отдаёт данные фонового мониторинга (мгновенно; обновляются раз в `rogue_check_interval`
+секунд, время проверки — `checked_at`). `?live=1` — опросить все OLT прямо сейчас (параллельно, медленнее).
+
+```json
+{"ok": true, "live": false, "data": {"total": 2, "olts": {
+  "OLT_Manushino": {"count": 1, "source": "snmp", "checked_at": "2026-11-30T10:00:00",
+    "onus": [{"sn": "GPON506D28ED", "port": "gpon-olt_1/1/9", "model": "POINT-ONU-XPON",
+              "version": "V3.3.8", "suggested_type": "1ETH-bridge"}]},
+  "OLT_Gubernsky": {"count": 0, "onus": [], "error": "timeout"}}}}
+```
+Если у OLT есть `error`, список для неё пуст: данные не хранятся, пока проверка не проходит.
+
 ### `GET /olt/<olt>/unconfigured`
-Список незарегистрированных ONU на порту.
+Незарегистрированные ONU одной OLT (в реальном времени: SNMP, при неудаче Telnet). Те же поля, что выше.
 
 ### `GET /olt/<olt>/profiles`
-Список доступных сервисных профилей.
+Типы ONU / сервисные профили: из кэша Oxidized, иначе с OLT (для C620 — `show onu-type`).
 
 ---
 
@@ -309,6 +370,9 @@ with urllib.request.urlopen(req) as r:
 | Код | Причина |
 |-----|---------|
 | 400 | Неверные параметры |
+| 409 | Конфликт (ONU уже зарегистрирована, нет свободных ID) |
+| 422 | Не удалось определить значение автоматически — передайте его |
+| 503 | OLT недоступна |
 | 401 | Нет или неверный API ключ |
 | 403 | Недостаточно прав |
 | 404 | OLT/ONU не найден |

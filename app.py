@@ -309,6 +309,28 @@ def create_app() -> Flask:
         async_mode='threading',   # must match gunicorn worker: gthread
     )
 
+    # Warm OLT Telnet pools after (re)start so reload doesn't slow the first request.
+    # Disable with OLT_WARMUP=0.
+    if os.environ.get('OLT_WARMUP', '1') != '0':
+        import threading
+
+        def _warmup():
+            import time
+            try:
+                time.sleep(2)
+                from olt_driver import _get_olt_cfg_cache
+                from connection_manager import cm
+                seen, cfgs = set(), []
+                for c in _get_olt_cfg_cache().values():
+                    if c.get('host') and c.get('username') and c['host'] not in seen:
+                        seen.add(c['host'])
+                        cfgs.append(c)
+                cm.warmup_olts(cfgs)
+            except Exception as e:
+                __import__("logging").getLogger(__name__).warning(f'OLT warmup skipped: {e!r}')
+
+        threading.Thread(target=_warmup, name='olt-warmup', daemon=True).start()
+
     return app
 
 

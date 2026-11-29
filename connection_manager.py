@@ -894,6 +894,25 @@ class ConnectionManager:
             await pool.start()
         return self._olt_pools[host]
 
+    def warmup_olts(self, cfgs: list, concurrency: int = 5) -> None:
+        """Open OLT pools in background (after worker start/reload) so the first
+        user request doesn't pay the Telnet connect+login cost."""
+        async def _one(sem, c):
+            async with sem:
+                try:
+                    term = 'scroll 512' if c['prompt'] == '>' else 'terminal length 0'
+                    await self._ensure_pool(c['host'], c['username'], c['password'],
+                                            c['username_prompt'], c['password_prompt'],
+                                            c['prompt'], term)
+                except Exception as e:
+                    log.warning(f"warmup {c.get('host')}: {e!r}")
+
+        async def _all():
+            sem = asyncio.Semaphore(concurrency)
+            await asyncio.gather(*[_one(sem, c) for c in cfgs])
+            log.info(f'OLT pools warmed up: {len(cfgs)} host(s)')
+        self._submit_bg(_all())
+
     def reset_olt_pool(self, host: str) -> None:
         async def _reset():
             pool = self._olt_pools.pop(host, None)
@@ -1123,9 +1142,21 @@ class ConnectionManager:
                             'suggested_type': resolve_onu_type(model, model_map, vendor),
                             'state':         'discovered',
                         })
+                    # SNMP uncfg tables on ZTE keep entries of ONU that are already gone
+                    # (registered by hand, powered off): confirm with the CLI list.
+                    if onus and t.get('uncfg_cmd'):
+                        onus = await self._uncfg_verify_cli(t, onus)
                     log.debug(f'uncfg SNMP {t["name"]}: {len(onus)} ONU')
                 except Exception as e:
-                    log.warning(f'uncfg SNMP failed for {t["name"]}: {e}')
+                    # never keep an old list when the check failed: show the error instead
+                    log.warning(f'uncfg check failed for {t["name"]}: {e}')
+                    with self._rogue_lock:
+                        self._rogue[t['name']] = {
+                            'rogues': [], 'error': str(e)[:200],
+                            'checked_at': datetime.datetime.utcnow().isoformat(),
+                            'source': 'snmp', 'host': t.get('host', ''),
+                        }
+                    _uncfg_cache_save(t['name'], [])
                     return
             else:
                 log.debug(f'uncfg skip {t["name"]}: no community or non-ZTE vendor')
@@ -1148,12 +1179,42 @@ class ConnectionManager:
             _uncfg_cache_save(t['name'], onus)
 
         await asyncio.gather(*[one(t) for t in olt_tasks], return_exceptions=True)
+        # forget OLTs that are no longer configured (renamed / removed / alias of the same host)
+        names = {t['name'] for t in olt_tasks}
+        with self._rogue_lock:
+            for k_ in [k_ for k_ in self._rogue if k_ not in names]:
+                del self._rogue[k_]
         if self._sio:
             raw = self.get_rogue()
             checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
             sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
             total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
             self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+
+    async def _uncfg_verify_cli(self, t: dict, onus: list) -> list:
+        """Drop SNMP entries that the OLT CLI no longer lists. If the CLI answer
+        can't be trusted (error / unknown format) the SNMP result is kept."""
+        try:
+            from parsers import parse_uncfg_onus
+            outs = await self._olt_run_async(
+                t['host'], t['username'], t['password'],
+                [(t['uncfg_cmd'], t['prompt'])], 30,
+                username_prompt=t['username_prompt'],
+                password_prompt=t['password_prompt'],
+                shell_prompt=t['prompt'])
+            raw = outs[0] if outs else ''
+            cli = {(o.get('sn') or '').upper() for o in parse_uncfg_onus(raw)}
+            empty_ok = bool(re.search(r'no related information|no unconfigured|not exist|no onu',
+                                      raw, re.I))
+            if not cli and not empty_ok:
+                return onus                    # can't tell → keep SNMP result
+            keep = [o for o in onus if (o.get('sn') or '').upper() in cli]
+            if len(keep) != len(onus):
+                log.info(f'uncfg {t["name"]}: dropped {len(onus) - len(keep)} stale SNMP entr(y/ies)')
+            return keep
+        except Exception as e:
+            log.debug(f'uncfg CLI verify {t["name"]}: {e}')
+            return onus
 
     def check_uncfg_tasks(self, olt_tasks: list) -> None:
         self._submit_bg(self._uncfg_tasks_async(olt_tasks))

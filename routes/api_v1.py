@@ -21,11 +21,11 @@ from functools import wraps
 from connection_manager import cm
 from db import load_settings, save_settings, get_db
 from parsers import enrich_session, parse_signals
-from validators import safe_bras_interface, safe_bras_name
+from validators import safe_bras_interface, safe_bras_name, canon_iface, safe_sn, ValidationError
 
 api_v1 = Blueprint('api_v1', __name__, url_prefix='/api/v1')
 
-_RE_ONU = re.compile(r'gpon-onu_(\d+/\d+/\d+):(\d+)')
+_RE_ONU = re.compile(r'gpon-onu_(\d+/\d+/\d+):(\d+)$')
 
 
 # ─── ENVELOPE ─────────────────────────────────────────────────────────────────
@@ -309,6 +309,7 @@ def v1_bras_traffic():
 @api_required
 def v1_onu_get(olt_name, onu_addr):
     """Full ONU diagnostics."""
+    onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
     try:
@@ -338,6 +339,7 @@ def v1_onu_get(olt_name, onu_addr):
 @api_required
 def v1_onu_signal(olt_name, onu_addr):
     """ONU optical signal — fast single poll."""
+    onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
     try:
@@ -365,6 +367,9 @@ def v1_onu_action(olt_name, onu_addr):
         return err('action query parameter required')
     from routes.diag import _build_action_cmds, _onu_parts
     from olt_driver import get_olt_config, olt_run
+    onu_addr = canon_iface(onu_addr)
+    if not _RE_ONU.match(onu_addr):
+        return err(f'Invalid onu_addr: {onu_addr}')
     _, onu_id, olt_port = _onu_parts(onu_addr)
     try:
         cfg  = get_olt_config(olt_name)
@@ -377,49 +382,114 @@ def v1_onu_action(olt_name, onu_addr):
         return _safe_err(e)
 
 
+def _reg_execute(olt_name: str, d: dict):
+    """Validate payload and run the same registration as the web UI."""
+    from validators import parse_reg_register
+    from routes.reg import _do_register
+    try:
+        data = parse_reg_register({**d, 'olt': olt_name})
+    except ValidationError as e:
+        return jsonify({'ok': False, 'error': 'Validation failed', 'errors': e.errors}), 400
+    body, code = _do_register(data, getattr(g, 'api_user', 'api'))
+    if code != 200:
+        return err(body.get('error', 'Registration failed'), code)
+    return ok(data=body)
+
+
 @api_v1.post('/onu/<olt_name>/register')
 @api_required
 def v1_onu_register(olt_name):
-    """Register a new ONU. Body: same as /api/reg/register."""
-    from routes.reg import _build_reg_cmds
-    from olt_driver import get_olt_config, olt_run
+    """
+    Register ONU, all parameters explicit (same fields as /api/reg/register).
+    Required: olt_port, sn, vlan. Others: lead(1), type, line_profile, service_profile,
+    eth_vlans, gem_services, replace, description, pon_mng_extra, interface_extra.
+    For the 'fill everything for me' variant use POST /onu/<olt>/register-auto.
+    """
+    from routes.reg import _detect_line_profile
     d = request.json or {}
     for f in ('olt_port', 'sn', 'vlan'):
         if not d.get(f):
             return err(f'Field {f!r} is required')
-    olt_port = d['olt_port'].strip()
-    if not _RE_OLT_PORT.match(olt_port):
-        return err(f'Invalid olt_port: {olt_port!r} (expected gpon-olt_X/X/X)')
-    sn        = d['sn']
-    vlan      = str(d['vlan'])
-    lead      = int(d.get('lead', 1))
-    port_num  = olt_port.split('_')[1]
-    onu_iface = f'gpon-onu_{port_num}:{lead}'
+    d = dict(d)
+    d['sn'] = str(d['sn']).strip().upper()
+    d.setdefault('line_profile', _detect_line_profile(d['sn']))
+    return _reg_execute(olt_name, d)
+
+
+@api_v1.post('/onu/<olt_name>/register-auto')
+@api_required
+def v1_onu_register_auto(olt_name):
+    """
+    Simplified registration — only 'sn' is required, the rest is filled like in the web UI:
+      olt_port         ← port where the ONU is discovered (unconfigured list)
+      type             ← model → 'ONU mapping' in Settings (then SN-based default)
+      lead             ← first free ONU id on the port
+      line_profile / service_profile / vlan ← detected from OLT profiles
+    Any of these can still be passed to override. Optional: replace, description,
+    eth_vlans, gem_services, pon_mng_extra, interface_extra, dry_run (true → only show what
+    would be registered, nothing is sent to the OLT).
+    """
+    from routes.reg import _uncfg_list, _free_lead, _detect_core
+    d = dict(request.json or {})
     try:
-        cfg  = get_olt_config(olt_name)
-        if cfg['vendor'] == 'zte_c620':
-            from routes.reg import _build_reg_cmds_c620
-            onu_type = d.get('type', '1ETH-bridge')
-            cmds = _build_reg_cmds_c620(cfg, olt_port, onu_iface, sn, onu_type, vlan, lead,
-                                        d.get('service_profile', ''),
-                                        d.get('eth_vlans', {}), d.get('gem_services', []),
-                                        bool(d.get('replace', False)),
-                                        d.get('description', ''),
-                                        d.get('pon_mng_extra', ''), d.get('interface_extra', ''))
-        else:
-            onu_type = d.get('type', 'ZTE-F660')
-            cmds = _build_reg_cmds(cfg, olt_port, onu_iface, sn, onu_type, vlan, lead,
-                                    d.get('service_profile',''), d.get('bridge', False),
-                                    d.get('eth_vlans', {}), d.get('gem_services', []),
-                                    d.get('is_4port', False))
-        outs = olt_run(olt_name, cmds, 90)
-        return ok(data={'onu_iface': onu_iface,
-                        'result': '\n'.join(o for o in outs if o)})
+        sn = safe_sn(d.get('sn')).upper()
+    except ValueError as e:
+        return err(str(e))
+    try:
+        # 1. where is this SN?
+        rec = None
+        olt_port = canon_iface(str(d.get('olt_port') or d.get('port') or '').strip())
+        if not olt_port or not d.get('type'):
+            onus, _src = _uncfg_list(olt_name)
+            rec = next((o for o in onus if (o.get('sn') or '').upper() == sn), None)
+        if not olt_port:
+            if not rec or not rec.get('port'):
+                return err(f'SN {sn} не найден среди незарегистрированных ONU на {olt_name}. '
+                           f'Проверьте SN или передайте olt_port', 404)
+            olt_port = rec['port']
+        # 2. type
+        onu_type = (d.get('type') or '').strip() or (rec or {}).get('suggested_type', '') or ''
+        # 3. lead
+        lead = d.get('lead')
+        lead_src = 'request'
+        if not lead:
+            lead, lead_src = _free_lead(olt_name, olt_port)
+            if not lead:
+                return err(f'На порту {olt_port} нет свободных ONU ID', 409)
+        # 4. profiles / vlan
+        det = _detect_core(olt_name, sn)
+        if not onu_type:
+            onu_type = det.get('onu_type', '')
+        line_profile    = (d.get('line_profile') or '').strip() or det.get('line_profile', '')
+        service_profile = d.get('service_profile')
+        if service_profile is None:
+            service_profile = det.get('service_profile', '')
+        vlan = str(d.get('vlan') or det.get('vlan') or '').strip()
+        if not vlan:
+            return err('VLAN не удалось определить по профилю — передайте поле vlan', 422)
+
+        d.update({'sn': sn, 'olt_port': olt_port, 'lead': lead, 'type': onu_type,
+                  'line_profile': line_profile, 'service_profile': service_profile,
+                  'vlan': vlan})
+        d.pop('dry_run', None)
+        plan = {k: d[k] for k in ('olt_port', 'sn', 'lead', 'type', 'line_profile',
+                                  'service_profile', 'vlan')}
+        plan['lead_source'] = lead_src
+        if (request.json or {}).get('dry_run'):
+            return ok(data={'dry_run': True, 'plan': plan})
+        resp = _reg_execute(olt_name, d)
+        # add the diagnostics link to a successful answer
+        if not isinstance(resp, tuple):          # ok() returns a bare Response, errors a tuple
+            j = resp.get_json()
+            onu = j['data'].get('onu_iface', '')
+            j['data']['plan'] = plan
+            j['data']['diag_url'] = (f"{request.host_url.rstrip('/')}/?module=diag"
+                                     f"&olt={olt_name}&onu={onu.replace('gpon-onu_', '')}")
+            return jsonify(j)
+        return resp
     except Exception as e:
         return _safe_err(e)
 
-
-# ─── MIGRATIONS ──────────────────────────────────────────────────────────────
 
 @api_v1.get('/migrations')
 @api_required
@@ -483,6 +553,7 @@ def v1_onu_search(olt_name):
 @api_required
 def v1_onu_macs(olt_name, onu_addr):
     """ONU MAC table only."""
+    onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
     try:
@@ -501,6 +572,7 @@ def v1_onu_macs(olt_name, onu_addr):
 @api_required
 def v1_onu_eth(olt_name, onu_addr):
     """ONU Ethernet interface status."""
+    onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
     try:
@@ -513,16 +585,72 @@ def v1_onu_eth(olt_name, onu_addr):
         return _safe_err(e)
 
 
+def _uncfg_view(onus: list) -> list:
+    return [{'sn': o.get('sn', ''), 'port': o.get('port', ''), 'model': o.get('model', ''),
+             'version': o.get('version', ''), 'suggested_type': o.get('suggested_type', '')}
+            for o in onus]
+
+
+@api_v1.get('/olt/unconfigured')
+@api_required
+def v1_olt_unconfigured_all():
+    """
+    Unregistered ONU on ALL OLTs.
+      default      — data of the background monitor (instant, refreshed every
+                     'rogue_check_interval' seconds; see checked_at per OLT)
+      ?live=1      — poll every OLT right now (slower, parallel)
+    Returns {olts: {<olt>: {count, onus[], source, checked_at, error?}}, total}.
+    """
+    live = request.args.get('live', '').lower() in ('1', 'true', 'yes')
+    result = {}
+    try:
+        if live:
+            from concurrent.futures import ThreadPoolExecutor
+            from olt_driver import get_olt_config
+            from routes.reg import _uncfg_list
+            names, seen = [], set()
+            for o in load_settings().get('olts', []):
+                try:
+                    host = get_olt_config(o['name'])['host']
+                except Exception:
+                    continue
+                if host not in seen:
+                    seen.add(host)
+                    names.append(o['name'])
+
+            def one(name):
+                try:
+                    onus, src = _uncfg_list(name)
+                    return name, {'count': len(onus), 'onus': _uncfg_view(onus), 'source': src}
+                except Exception as e:
+                    return name, {'count': 0, 'onus': [], 'error': str(e)[:200]}
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                for name, r in ex.map(one, names):
+                    result[name] = r
+        else:
+            for name, v in sorted(cm.get_rogue().items()):
+                if 'checked_at' not in v and 'error' not in v:
+                    continue
+                onus = _uncfg_view(v.get('rogues', []))
+                r = {'count': len(onus), 'onus': onus, 'source': v.get('source', ''),
+                     'checked_at': v.get('checked_at', '')}
+                if v.get('error'):
+                    r['error'] = v['error']
+                result[name] = r
+        total = sum(r['count'] for r in result.values())
+        return ok(data={'olts': result, 'total': total}, live=live)
+    except Exception as e:
+        return _safe_err(e)
+
+
 @api_v1.get('/olt/<olt_name>/unconfigured')
 @api_required
 def v1_olt_unconfigured(olt_name):
-    """List unconfigured (unregistered) ONU on OLT."""
+    """List unconfigured (unregistered) ONU of one OLT — live (SNMP, telnet fallback)."""
     try:
-        from olt_driver import get_olt_config, cmd as vcmd, olt_run
-        from parsers import parse_uncfg_onus
-        cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(vcmd(cfg, 'uncfg'), cfg['prompt'])], 30)
-        return ok(data=parse_uncfg_onus(outs[0] if outs else ''))
+        from routes.reg import _uncfg_list
+        onus, source = _uncfg_list(olt_name)
+        return ok(data=_uncfg_view(onus), source=source)
     except Exception as e:
         return _safe_err(e)
 
@@ -530,14 +658,19 @@ def v1_olt_unconfigured(olt_name):
 @api_v1.get('/olt/<olt_name>/profiles')
 @api_required
 def v1_olt_profiles(olt_name):
-    """List available remote service profiles on OLT."""
+    """List ONU types / service profiles of the OLT (Oxidized cache first, then telnet)."""
     try:
         from olt_driver import get_olt_config, olt_run
-        from routes.reg import _parse_profiles
-        cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name,
-                       [('show pon onu-profile gpon remote', cfg['prompt'])], 15)
-        return ok(data=_parse_profiles(outs[0] if outs else ''))
+        from olt_profiles import get_profiles_cached
+        from routes.reg import _parse_profiles, _c620_types_telnet
+        cfg = get_olt_config(olt_name)
+        oxd = get_profiles_cached(olt_name)
+        if oxd:
+            return ok(data=sorted(oxd.keys()), source='oxidized')
+        if cfg['vendor'] == 'zte_c620':
+            return ok(data=_c620_types_telnet(olt_name, cfg), source='telnet')
+        outs = olt_run(olt_name, [('show pon onu-profile gpon remote', cfg['prompt'])], 15)
+        return ok(data=_parse_profiles(outs[0] if outs else ''), source='telnet')
     except Exception as e:
         return _safe_err(e)
 
@@ -597,6 +730,7 @@ def v1_onu_info_query():
     onu_addr = request.args.get('onu', '').strip()
     if not olt_name or not onu_addr:
         return err('olt and onu parameters required')
+    onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu: {onu_addr}')
     try:
@@ -629,7 +763,7 @@ _RE_OLT_PORT = re.compile(r'^gpon-olt_\d+/\d+/\d+$')
 
 def _validate_olt_port(port: str):
     """Validate gpon-olt_X/X/X format. Returns (port, None) or (None, error_response)."""
-    p = port.strip()
+    p = canon_iface(port.strip())
     if not _RE_OLT_PORT.match(p):
         return None, err(f'Invalid olt_port: {p!r} (expected gpon-olt_X/X/X)')
     return p, None

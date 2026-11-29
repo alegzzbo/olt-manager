@@ -14,7 +14,7 @@ def _get_olt_state_lock(olt_name: str) -> threading.Lock:
 
 from flask import Blueprint, jsonify, request
 from auth import login_required
-from validators import safe_onu_iface as _safe_onu_iface
+from validators import safe_onu_iface as _safe_onu_iface, safe_olt_port as _safe_olt_port, canon_iface as _canon_iface
 try:
     from app import safe_error
 except ImportError:
@@ -178,7 +178,9 @@ def port_delete_onu():
 
     if not olt_name or not olt_port:
         return jsonify({'error': 'olt и olt_port обязательны'}), 400
-    if not _RE_OLT_PORT.match(olt_port):
+    try:
+        olt_port = _safe_olt_port(olt_port)      # accepts gpon-olt_ and gpon_olt-
+    except ValueError:
         return jsonify({'error': 'Неверный формат olt_port'}), 400
     # Validate onu_nums - must be integers only
     try:
@@ -191,7 +193,7 @@ def port_delete_onu():
     try:
         cfg  = get_olt_config(olt_name)
         p    = cfg['prompt']
-        C    = 'config'
+        C    = vcmd(cfg, 'conf_t')
 
         if clear_all:
             cmds = [
@@ -445,6 +447,7 @@ def onu_interface():
     if onu_addr:
         try: onu_addr = _safe_onu_iface(onu_addr)
         except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     try:
         cfg  = get_olt_config(olt_name)
@@ -488,6 +491,7 @@ def onu_config():
     if onu_addr:
         try: onu_addr = _safe_onu_iface(onu_addr)
         except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     try:
         cfg  = get_olt_config(olt_name)
@@ -511,6 +515,7 @@ def iface_config():
     if onu_addr:
         try: onu_addr = _safe_onu_iface(onu_addr)
         except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     try:
         cfg  = get_olt_config(olt_name)
@@ -965,6 +970,7 @@ def card_signal():
     """Refresh signal only — sh pon power attenuation <onu>"""
     d = request.json or {}
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
+    onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     try:
         cfg  = get_olt_config(olt_name)
@@ -980,6 +986,7 @@ def card_mac():
     """Refresh MACs — SNMP-first (ZTE), telnet fallback."""
     d = request.json or {}
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
+    onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     try:
         cfg       = get_olt_config(olt_name)
@@ -1019,6 +1026,7 @@ def card_eth():
     """Refresh ETH interfaces only — sh gpon remote-onu interface eth <onu>"""
     d = request.json or {}
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
+    onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     try:
         cfg  = get_olt_config(olt_name)
@@ -1033,6 +1041,7 @@ def card_info():
     """Refresh detail-info + history only — sh gpon onu detail-info <onu>"""
     d = request.json or {}
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
+    onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     try:
         cfg  = get_olt_config(olt_name)
