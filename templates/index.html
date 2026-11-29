@@ -350,7 +350,11 @@
         <div class="card h" id="d-port-sigs-card">
           <div class="ct">📶 RX сигналы всех ONU на порту
             <label class="chk-row" style="margin-left:10px;font-size:11px;font-weight:normal">
-              <input type="checkbox" id="d-port-sigs-filter" onchange="renderPortSigsTable()"> только &gt;31 dB
+              <input type="checkbox" id="d-port-sigs-filter" onchange="renderPortSigsTable()"> только &gt;
+              <input class="fc" type="number" id="d-port-sigs-thr" value="31" min="0" max="60" step="1"
+                title="Порог затухания, dB (стрелки ↑↓ меняют на 1)"
+                oninput="this.dataset.touched=1;renderPortSigsTable()"
+                style="width:58px;padding:2px 4px;margin:0 3px;font-size:11px"> dB
             </label>
             <label class="chk-row" style="margin-left:10px;font-size:11px;font-weight:normal">
               <input type="checkbox" id="d-port-sigs-hide-na" onchange="renderPortSigsTable()"> скрыть n/a
@@ -1115,6 +1119,19 @@
           <input type="checkbox" id="c-notify-uncfg">
           Браузерное уведомление при появлении новых незарег. ONU
         </label>
+      </div>
+    </div>
+    <div class="card"><div class="ct">Регистрация через API (register-auto)</div>
+      <div class="fr">
+        <div class="fg"><label class="fl">Пауза перед повтором того же SN (мин)</label>
+          <input class="fc" type="number" id="c-rcd" min="0" max="60" step="1" value="5" list="c-rcd-list">
+          <datalist id="c-rcd-list"><option value="0"><option value="1"><option value="5"><option value="10"></datalist>
+        </div>
+      </div>
+      <div style="font-size:10px;color:var(--txt3);margin-top:6px">
+        После успешной регистрации серийник блокируется для повторной регистрации через
+        <code>register-auto</code> на это время (защита от двойного вызова). 0 — без паузы.
+        В запросе можно передать <code>"force": true</code>.
       </div>
     </div>
   </div>

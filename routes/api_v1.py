@@ -382,6 +382,18 @@ def v1_onu_action(olt_name, onu_addr):
         return _safe_err(e)
 
 
+_REG_AUTO_LAST: dict = {}          # (olt, SN) → time of last register-auto
+_REG_AUTO_LOCK = __import__('threading').Lock()
+
+
+def _reg_auto_cooldown() -> int:
+    """Seconds between two register-auto calls for the same SN (Settings; 0 = off)."""
+    try:
+        return max(0, int(load_settings().get('reg_auto_cooldown_min', 5))) * 60
+    except Exception:
+        return 300
+
+
 def _reg_execute(olt_name: str, d: dict):
     """Validate payload and run the same registration as the web UI."""
     from validators import parse_reg_register
@@ -435,6 +447,7 @@ def v1_onu_register_auto(olt_name):
         sn = safe_sn(d.get('sn')).upper()
     except ValueError as e:
         return err(str(e))
+    marked = None
     try:
         # 1. where is this SN?
         rec = None
@@ -477,7 +490,24 @@ def v1_onu_register_auto(olt_name):
         plan['lead_source'] = lead_src
         if (request.json or {}).get('dry_run'):
             return ok(data={'dry_run': True, 'plan': plan})
+        # pause against double submits: same SN on same OLT within N minutes
+        import time as _t
+        key, now, cd = (olt_name, sn), _t.time(), _reg_auto_cooldown()
+        with _REG_AUTO_LOCK:
+            for k_ in [k_ for k_, t_ in _REG_AUTO_LAST.items() if now - t_ > 3600]:
+                del _REG_AUTO_LAST[k_]
+            last = _REG_AUTO_LAST.get(key)
+            if cd and last and now - last < cd and not (request.json or {}).get('force'):
+                wait = int(cd - (now - last)) + 1
+                r_ = err(f'SN {sn} уже регистрировался через register-auto менее '
+                         f'{cd // 60} мин назад. Повторите через {wait} с или передайте force:true', 429)
+                r_[0].headers['Retry-After'] = str(wait)
+                return r_
+            _REG_AUTO_LAST[key] = marked = now
         resp = _reg_execute(olt_name, d)
+        if isinstance(resp, tuple):              # failed → allow an immediate retry
+            with _REG_AUTO_LOCK:
+                _REG_AUTO_LAST.pop(key, None)
         # add the diagnostics link to a successful answer
         if not isinstance(resp, tuple):          # ok() returns a bare Response, errors a tuple
             j = resp.get_json()
@@ -488,6 +518,10 @@ def v1_onu_register_auto(olt_name):
             return jsonify(j)
         return resp
     except Exception as e:
+        if marked is not None:                   # our own mark only; allow a retry
+            with _REG_AUTO_LOCK:
+                if _REG_AUTO_LAST.get((olt_name, sn)) == marked:
+                    _REG_AUTO_LAST.pop((olt_name, sn), None)
         return _safe_err(e)
 
 

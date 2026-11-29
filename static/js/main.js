@@ -337,6 +337,7 @@ function renderCfg() {
   _applySignalThresholds();
   _esbRenderCfg(s);
   gv2('c-ri', s.rogue_check_interval||300);
+  gv2('c-rcd', s.reg_auto_cooldown_min ?? 5);
   _incCfgRender(s);
   document.getElementById('c-ren').checked = !!s.rogue_enabled;
   const _ncu = document.getElementById('c-notify-uncfg');
@@ -563,6 +564,7 @@ async function cfgSave() {
   s.rx_err     = parseFloat(gv('c-rx-err'))     || -28;
   _esbCollectCfg(s);
   s.rogue_check_interval = parseInt(gv('c-ri'))||300;
+  { const v = parseInt(gv('c-rcd')); s.reg_auto_cooldown_min = isNaN(v) ? 5 : Math.min(60, Math.max(0, v)); }
   if(!_incCfgCollect(s)) return;
   s.rogue_enabled = document.getElementById('c-ren').checked;
   // Per-user notification pref (saved via prefs API, not global settings)
@@ -1371,11 +1373,19 @@ function renderSigs(containerId, sigs) {
 }
 
 
+// Attenuation threshold for the port signals card (number box with ↑↓ arrows)
+function _sigThr() {
+  const el = document.getElementById('d-port-sigs-thr');
+  if(el && !el.dataset.touched) el.value = (typeof ATTEN_ERR === 'number' ? ATTEN_ERR : 31);
+  const v = parseFloat(el?.value);
+  return isNaN(v) ? 31 : v;
+}
+
 async function cpPortSigsAddr() {
   const filterOn = document.getElementById('d-port-sigs-filter')?.checked;
   const entries = (S.portSigsData || []).filter(e => {
     if(!filterOn) return true;
-    return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > 31;
+    return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > _sigThr();
   });
   if(!entries.length) { toast('Нет данных','warn'); return; }
   const sns = entries.map(e => e.sn).filter(Boolean);
@@ -1399,7 +1409,7 @@ async function cpPortSigsIfaceRx() {
   const hideNA   = document.getElementById('d-port-sigs-hide-na')?.checked;
   const entries  = (S.portSigsData || []).filter(e => {
     if(hideNA && e.onu_rx == null) return false;
-    if(filterOn) return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > 31;
+    if(filterOn) return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > _sigThr();
     return true;
   });
   if(!entries.length) { toast('Нет данных','warn'); return; }
@@ -1421,7 +1431,7 @@ async function cpPortSigsLoginsOnly() {
   const filterOn = document.getElementById("d-port-sigs-filter")?.checked;
   const entries = (S.portSigsData || []).filter(e => {
     if(!filterOn) return true;
-    return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > 31;
+    return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > _sigThr();
   });
   if(!entries.length) { toast("Нет данных","warn"); return; }
   const sns = entries.map(e => e.sn).filter(Boolean);
@@ -1475,7 +1485,7 @@ async function cpPortSigs() {
   const filterOn = document.getElementById('d-port-sigs-filter')?.checked;
   const entries = (S.portSigsData || []).filter(e => {
     if(!filterOn) return true;
-    return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > 31;
+    return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > _sigThr();
   });
   if(!entries.length) { toast('Нет данных','warn'); return; }
   const lines = entries.map(e =>
@@ -1496,13 +1506,13 @@ function renderPortSigsTable() {
     const att = parseFloat(e.atten_dn);
     const hasSignal = !isNaN(att);
     if(hideNa && !hasSignal) return false;
-    if(filterOn && (!hasSignal || att <= 31)) return false;
+    if(filterOn && (!hasSignal || att <= _sigThr())) return false;
     return true;
   });
 
   if(!entries.length) {
     tbody.innerHTML = `<tr><td colspan="5" style="color:var(--txt3);text-align:center;padding:12px">
-      ${filterOn ? 'Нет ONU с затуханием > 31 dB' : hideNa ? 'Нет онлайн ONU' : 'Нет данных'}</td></tr>`;
+      ${filterOn ? `Нет ONU с затуханием > ${_sigThr()} dB` : hideNa ? 'Нет онлайн ONU' : 'Нет данных'}</td></tr>`;
     return;
   }
 
@@ -1511,7 +1521,7 @@ function renderPortSigsTable() {
     const tx   = parseFloat(e.olt_tx);
     const att  = parseFloat(e.atten_dn);
     const rxCls  = !isNaN(rx) ? (rx >= -25 ? 'sg' : rx >= -28 ? 'sw' : 'sr') : '';
-    const attCls = !isNaN(att) ? (att <= 25 ? 'sg' : att <= 31 ? 'sw' : 'sr') : '';
+    const attCls = !isNaN(att) ? (att <= 25 ? 'sg' : att <= _sigThr() ? 'sw' : 'sr') : '';
     const bar = !isNaN(att)
       ? `<div class="sig-bar" style="width:60px"><div class="sig-fill" style="width:${Math.max(0,Math.min(100,(att/40)*100))}%;background:${att<=25?'var(--ok)':att<=31?'var(--warn)':'var(--err)'}"></div></div>`
       : '';
