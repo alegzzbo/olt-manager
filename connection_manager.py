@@ -1,0 +1,1316 @@
+"""
+Connection manager.
+
+BRAS  — persistent single connections with keep-alive (unchanged).
+OLT   — persistent session pool (POOL_SIZE per host), keep-alive, reconnect.
+        Commands are queued via asyncio.Queue per host — never concurrent.
+        Pool of 2 means 2 pre-authenticated sessions available; commands are
+        dispatched to a free session. If both busy — queued, not dropped.
+"""
+from __future__ import annotations
+
+import asyncio
+import re
+import threading
+import datetime
+import time as _monotime
+import logging
+import socket as _socket
+import errno
+
+import telnetlib3
+
+log = logging.getLogger(__name__)
+
+# Default pool size — overridden at runtime from settings.json
+OLT_POOL_SIZE  = 1
+BRAS_POOL_SIZE = 1  # currently BrasClient is single-connection, future use
+
+
+def _get_olt_pool_size(host: str = '') -> int:
+    try:
+        from db import load_settings
+        s = load_settings()
+        if host:
+            for olt in s.get('olts', []):
+                if olt.get('host') == host and olt.get('pool_size'):
+                    return max(1, int(olt['pool_size']))
+        return max(1, int(s.get('olt_pool_size', 1)))
+    except Exception:
+        return OLT_POOL_SIZE
+
+
+def _keepalive_reconnect_enabled() -> bool:
+    try:
+        from db import load_settings
+        return bool(load_settings().get('olt_keepalive_reconnect', False))
+    except Exception:
+        return False
+
+
+# ─── FAST-FAIL: host reachability ────────────────────────────────────────────
+
+class OltUnreachable(ConnectionError):
+    """OLT не отвечает на TCP/23 — операция прервана без ожидания таймаутов."""
+
+
+_PROBE_TIMEOUT = 3.0   # сек на TCP-проверку порта 23
+_DOWN_TTL      = 20.0  # сек: после отказа новые запросы к хосту падают мгновенно
+_down_hosts: dict = {}  # host -> (monotonic_until, reason)
+
+
+def host_is_down(host: str) -> str | None:
+    """Причина, если хост недавно признан недоступным, иначе None."""
+    v = _down_hosts.get(host)
+    if not v:
+        return None
+    if _monotime.monotonic() >= v[0]:
+        _down_hosts.pop(host, None)
+        return None
+    return v[1]
+
+
+def _mark_down(host: str, reason: str) -> None:
+    _down_hosts[host] = (_monotime.monotonic() + _DOWN_TTL, reason)
+
+
+def _mark_up(host: str) -> None:
+    _down_hosts.pop(host, None)
+
+
+async def _probe_tcp(host: str, port: int = 23, timeout: float = _PROBE_TIMEOUT) -> str | None:
+    """None — порт отвечает; иначе строка-причина."""
+    try:
+        _r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+        try:
+            w.close()
+        except Exception:
+            pass
+        return None
+    except asyncio.TimeoutError:
+        return f'нет ответа за {timeout:.0f}с (TCP/{port})'
+    except ConnectionRefusedError:
+        return f'соединение отклонено (TCP/{port})'
+    except OSError as e:
+        return f'{e.strerror or e}'
+
+
+def _unreachable_msg(host: str, reason: str) -> str:
+    return f'ERROR: OLT {host} недоступна: {reason}'
+
+
+# ─── BRAS CLIENT (unchanged) ─────────────────────────────────────────────────
+
+class BrasClient:
+    def __init__(self, host: str, username: str, password: str, name: str):
+        self.host = host
+        self.username = username
+        self.password = password
+        self.name = name
+        self.reader = self.writer = None
+        self.connected = False
+        self._lock: asyncio.Lock | None = None
+        self._ka_task = None
+        self._last_used: float = 0.0
+
+    async def _read_until(self, expected: str, timeout: float = 30) -> str:
+        buf = ''
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout
+        idle_loops = 0
+        while expected not in buf:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(f'waiting for {expected!r}')
+            try:
+                chunk = await asyncio.wait_for(self.reader.read(8192), min(1.5, remaining))
+                if not chunk:  # КРИТИЧЕСКАЯ ПРАВКА
+                    raise ConnectionError("Connection closed by peer (EOF)")
+                buf += chunk
+            except asyncio.TimeoutError:
+                idle_loops += 1
+                if idle_loops > 20:  # ~20 * 1.5s = 30 сек тишины
+                    raise asyncio.TimeoutError("no data from device")
+        return buf
+
+    async def connect(self) -> bool:
+        try:
+            self.reader, self.writer = await asyncio.wait_for(
+                telnetlib3.open_connection(self.host, 23, encoding='cp1251', cols=200, rows=48), 20)
+            await self._read_until('Username:', 15)
+            self.writer.write(self.username + '\n')
+            await self._read_until('Password:', 10)
+            self.writer.write(self.password + '\n')
+            try:
+                await self._read_until('#', 15)
+            except asyncio.TimeoutError:
+                await self._read_until('>', 5)
+            self.writer.write('terminal length 0\n')
+            try:
+                await self._read_until('#', 5)
+            except Exception:
+                pass
+            self.connected = True
+            self._lock = asyncio.Lock()
+            self._ka_task = asyncio.get_event_loop().create_task(self._keepalive())
+            log.info(f'BRAS {self.name} connected')
+            return True
+        except Exception as e:
+            log.warning(f'BRAS {self.name} connect failed: {e}')
+            self.connected = False
+            return False
+
+    async def reconnect(self) -> bool:
+        await self.disconnect()
+        for attempt in range(1, 4):
+            log.info(f'BRAS {self.name} reconnect {attempt}/3')
+            if await self.connect():
+                return True
+            await asyncio.sleep(5)
+        return False
+
+    async def disconnect(self) -> None:
+        self.connected = False
+        if self._ka_task:
+            self._ka_task.cancel()
+            self._ka_task = None
+        if self.writer:
+            try:
+                self.writer.close()
+            except Exception:
+                pass
+        self.reader = self.writer = None
+
+    async def send(self, cmd: str, timeout: float = 60,
+                   prompt: str = '#', _retry: bool = False) -> str | None:
+        if not self.connected:
+            if not await self.reconnect():
+                return None
+        if not self._lock:
+            self._lock = asyncio.Lock()
+        try:
+            async with self._lock:
+            # Drain stale data
+                try:
+                    while True:
+                        c = await asyncio.wait_for(self.reader.read(4096), 0.05)
+                        if not c:
+                            break
+                except asyncio.TimeoutError:
+                    pass
+                self.writer.write(cmd + '\n')
+                raw = await self._read_until(prompt, timeout)
+                clean = re.sub(r'\x08+|\r', '', raw).strip()
+                lines = clean.split('\n')
+                start = next(
+                    (i + 1 for i, l in enumerate(lines) if cmd.strip() in l.strip()), 0)
+                end = len(lines)
+                if lines and lines[-1].strip().endswith(prompt):
+                    end -= 1
+                result = '\n'.join(lines[start:end]).strip()
+                self._last_used = _monotime.monotonic()
+                return result
+        except Exception as e:
+            log.warning(f'BRAS {self.name} send error: {e}')
+            self.connected = False
+            if not _retry and await self.reconnect():
+                return await self.send(cmd, timeout, prompt, _retry=True)
+            return None
+
+    async def _keepalive(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(30)
+                if not self.connected or not self.writer:
+                    continue
+                if self._lock and self._lock.locked():
+                    continue
+                if _monotime.monotonic() - self._last_used < 60:
+                    continue
+                try:
+                    self.writer.write('\r')
+                    await asyncio.wait_for(self.reader.read(256), 1.0)
+                    self._last_used = _monotime.monotonic()
+                except Exception:
+                    await self.reconnect()
+        except asyncio.CancelledError:
+            pass
+
+
+# ─── OLT SESSION — one persistent Telnet connection ──────────────────────────
+
+class OltSession:
+    def __init__(self, host, user, pw,
+                 username_prompt, password_prompt,
+                 shell_prompt, term_cmd, index=0):
+        self.host = host
+        self.user = user
+        self.pw = pw
+        self.username_prompt = username_prompt
+        self.password_prompt = password_prompt
+        self.shell_prompt = shell_prompt
+        self.term_cmd = term_cmd
+        self.index = index
+        self.reader = None
+        self.writer = None
+        self.connected = False
+        self._lock = asyncio.Lock()
+        self._ka_task = None
+        self._last_used = 0.0
+        self._last_ka   = _monotime.monotonic()
+        self._reconnect_lock = asyncio.Lock()
+        self._transport = None
+        self._unreachable = None
+
+    def _get_raw_socket(self):
+        """Get the actual underlying socket.socket object from telnetlib3 transport."""
+        if self.writer is None:
+            return None
+        try:
+            transport = getattr(self.writer, 'transport', None)
+            if transport is None:
+                return None
+            sock = transport.get_extra_info('socket')
+            return sock
+        except Exception:
+            return None
+
+    def _get_transport(self):
+        """Get asyncio transport directly."""
+        if self.writer is None:
+            return None
+        try:
+            return getattr(self.writer, 'transport', None)
+        except Exception:
+            return None
+
+    def _set_socket_options(self, sock):
+        """Configure aggressive TCP keepalive and timeouts."""
+        if sock is None:
+            return
+        try:
+            sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)
+            if hasattr(_socket, 'TCP_KEEPIDLE'):
+                sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPIDLE, 15)
+            if hasattr(_socket, 'TCP_KEEPINTVL'):
+                sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPINTVL, 5)
+            if hasattr(_socket, 'TCP_KEEPCNT'):
+                sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPCNT, 3)
+            if hasattr(_socket, 'TCP_USER_TIMEOUT'):
+                sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_USER_TIMEOUT, 30000)
+            import struct
+            sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_LINGER, struct.pack('ii', 1, 0))
+            log.debug(f'OLT {self.host}[{self.index}] socket options set')
+        except Exception as e:
+            log.debug(f'OLT {self.host}[{self.index}] socket options error: {e}')
+
+    def _force_close_socket(self):
+        """Forcefully close underlying socket to prevent connection leaks."""
+        sock = self._get_raw_socket()
+        if sock is not None:
+            try:
+                fd = sock.fileno() if hasattr(sock, 'fileno') else -1
+                log.info(f'OLT {self.host}[{self.index}] force-closing socket fd={fd}')
+                try:
+                    sock.shutdown(_socket.SHUT_RDWR)
+                except (OSError, _socket.error) as e:
+                    log.debug(f'OLT {self.host}[{self.index}] shutdown error: {e}')
+                try:
+                    sock.close()
+                except (OSError, _socket.error) as e:
+                    log.debug(f'OLT {self.host}[{self.index}] close error: {e}')
+            except Exception as e:
+                log.debug(f'OLT {self.host}[{self.index}] force close error: {e}')
+
+        # Also abort asyncio transport directly
+        transport = self._get_transport()
+        if transport is not None:
+            try:
+                if hasattr(transport, 'abort'):
+                    transport.abort()
+                    log.info(f'OLT {self.host}[{self.index}] transport aborted')
+                elif hasattr(transport, 'close'):
+                    transport.close()
+            except Exception as e:
+                log.debug(f'OLT {self.host}[{self.index}] transport abort error: {e}')
+
+        self._transport = None
+
+    def _is_socket_alive(self) -> bool:
+        """Check if socket is actually alive."""
+        sock = self._get_raw_socket()
+        if sock is None:
+            return False
+        try:
+            err = sock.getsockopt(_socket.SOL_SOCKET, _socket.SO_ERROR)
+            if err != 0:
+                log.debug(f'OLT {self.host}[{self.index}] socket error {errno.errorcode.get(err, err)}')
+                return False
+            try:
+                sock.getpeername()
+            except (OSError, _socket.error):
+                return False
+            return True
+        except (OSError, _socket.error, AttributeError) as e:
+            log.debug(f'OLT {self.host}[{self.index}] socket check error: {e}')
+            return False
+
+    async def _read_until(self, prompt, timeout):
+        buf = b''
+        prompt_b = prompt.encode() if isinstance(prompt, str) else prompt
+        deadline = asyncio.get_event_loop().time() + timeout
+        MAX_BUF = 10 * 1024 * 1024
+        while True:
+            remaining = deadline - asyncio.get_event_loop().time()
+            if remaining <= 0:
+                raise asyncio.TimeoutError(f"Prompt {prompt!r} not seen in {timeout}s")
+            chunk = await asyncio.wait_for(self.reader.read(4096), min(2.0, remaining))
+            if not chunk:
+                raise ConnectionError("EOF from OLT")
+            buf += chunk
+            if len(buf) > MAX_BUF:
+                raise ConnectionError(f"Buffer overflow ({len(buf)} bytes) — OLT flood")
+            if prompt_b in buf:
+                return buf.decode('utf-8', errors='replace')
+
+    async def connect(self):
+        reason = host_is_down(self.host)
+        if reason is None:
+            reason = await _probe_tcp(self.host)
+            if reason:
+                _mark_down(self.host, reason)
+        if reason:
+            log.warning(f'OLT {self.host}[{self.index}] unreachable: {reason}')
+            self.connected = False
+            self._unreachable = reason
+            return False
+        self._unreachable = None
+        try:
+            return await asyncio.wait_for(self._connect_inner(), timeout=40)
+        except asyncio.TimeoutError:
+            log.warning(f'OLT {self.host}[{self.index}] connect overall timeout (60s)')
+            self.connected = False
+            return False
+
+    async def _connect_inner(self):
+        import traceback as _tb
+        caller = ' | '.join(
+            f'{f.filename.split("/")[-1]}:{f.lineno} {f.name}'
+            for f in _tb.extract_stack()[-5:-1]
+        )
+        log.info(f'OLT {self.host}[{self.index}] CONNECT called via: {caller}')
+
+        # Ensure any previous connection is fully cleaned up
+        await self._cleanup_connection()
+
+        try:
+            self.reader, self.writer = await asyncio.wait_for(
+                telnetlib3.open_connection(self.host, 23, encoding=None, force_binary=True, cols=512, rows=48),
+                10)
+
+            # Configure socket options
+            sock = self._get_raw_socket()
+            if sock:
+                self._set_socket_options(sock)
+                self._transport = self._get_transport()
+                log.info(f'OLT {self.host}[{self.index}] socket fd={sock.fileno()}, peer={sock.getpeername()}')
+            else:
+                log.warning(f'OLT {self.host}[{self.index}] could not get raw socket')
+
+            try:
+                _ = await self._read_until(self.username_prompt, 15)  # drain banner
+            except asyncio.TimeoutError:
+                log.warning(f'OLT {self.host}[{self.index}] no username prompt in 15s')
+                raise
+            self.writer.write((self.user + '\r\n').encode())
+            await self._read_until(self.password_prompt, 10)
+            self.writer.write((self.pw + '\r\n').encode())
+            try:
+                await self._read_until(self.shell_prompt, 15)
+            except asyncio.TimeoutError:
+                alt = '>' if self.shell_prompt == '#' else '#'
+                await self._read_until(alt, 5)
+            self.writer.write((self.term_cmd + '\r\n').encode())
+            try:
+                await self._read_until(self.shell_prompt, 5)
+            except Exception:
+                pass
+            self.connected = True
+            _mark_up(self.host)
+            self._last_used = _monotime.monotonic()
+            log.info(f'OLT {self.host}[{self.index}] connected successfully')
+            return True
+        except ConnectionRefusedError:
+            log.warning(f'OLT {self.host}[{self.index}] connection refused')
+            self.connected = False
+            raise
+        except Exception as e:
+            log.warning(f'OLT {self.host}[{self.index}] connect failed: {e}')
+            self.connected = False
+            return False
+
+    async def _cleanup_connection(self):
+        """Thoroughly clean up any existing connection."""
+        self.connected = False
+        if self._ka_task:
+            self._ka_task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(self._ka_task), 2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                pass
+            self._ka_task = None
+
+        # Force close at socket level first
+        self._force_close_socket()
+
+        # Then clean up writer/reader references
+        if self.writer:
+            try:
+                self.writer.close()
+            except Exception:
+                pass
+
+        self.reader = None
+        self.writer = None
+        self._transport = None
+
+        # Small delay to let kernel clean up
+        await asyncio.sleep(0.1)
+
+    async def disconnect(self):
+        await self._cleanup_connection()
+
+    async def reconnect(self):
+        async with self._reconnect_lock:
+            if self.connected and self._is_socket_alive():
+                return True
+            if host_is_down(self.host):
+                return False
+
+            import traceback as _tb
+            caller = ' | '.join(
+                f'{f.filename.split("/")[-1]}:{f.lineno} {f.name}'
+                for f in _tb.extract_stack()[-5:-2]
+            )
+            log.info(f'OLT {self.host}[{self.index}] RECONNECT via: {caller}')
+
+            # Always clean up first, even if it takes time
+            await self._cleanup_connection()
+
+            for i in range(2):
+                try:
+                    if await self.connect():
+                        return True
+                except ConnectionRefusedError:
+                    log.warning(f'OLT {self.host}[{self.index}] connection refused — giving up')
+                    _mark_down(self.host, 'соединение отклонено (TCP/23)')
+                    return False
+                except Exception as e:
+                    log.warning(f'OLT {self.host}[{self.index}] connect attempt {i+1} failed: {e}')
+                if self._unreachable or host_is_down(self.host):
+                    return False   # хост лежит — ретраи бессмысленны
+                await asyncio.sleep(1)
+
+            log.warning(f'OLT {self.host}[{self.index}] all reconnect attempts failed')
+            _mark_down(self.host, 'не удалось войти по telnet')
+            return False
+
+    def _w(self, s: str) -> None:
+        """Write string as bytes (binary telnet mode)."""
+        self.writer.write(s.encode())
+
+    async def send(self, cmd, prompt, timeout, _retry=False):
+        # Pre-check: validate socket health
+        if self.connected and not self._is_socket_alive():
+            log.warning(f'OLT {self.host}[{self.index}] socket dead before send')
+            self.connected = False
+
+        if not self.connected:
+            if not await self.reconnect():
+                return _unreachable_msg(self.host, host_is_down(self.host) or 'не удалось подключиться')
+            await asyncio.sleep(0.3)
+
+        if self.reader and self.reader.at_eof():
+            log.warning(f'OLT {self.host}[{self.index}] reader at EOF before send')
+            self.connected = False
+            if not await self.reconnect():
+                return _unreachable_msg(self.host, host_is_down(self.host) or 'не удалось подключиться')
+
+        async with self._lock:
+            try:
+                if not self._is_socket_alive():
+                    raise ConnectionError("Socket dead after acquiring lock")
+
+                # Drain
+                try:
+                    while True:
+                        chunk = await asyncio.wait_for(self.reader.read(4096), 0.2)
+                        if not chunk:
+                            break
+                except asyncio.TimeoutError:
+                    pass
+
+                self._w(cmd + '\r\n')
+                await self.writer.drain()
+                raw = await self._read_until(prompt, timeout)
+                s = re.sub(r'\x1b\[[0-9; ]*[A-Za-z]', '', raw)
+                s = re.sub(r'\r', '', s)
+                lines = s.split('\n')
+                cmd_norm = cmd.strip().lower()
+                while lines and cmd_norm in lines[0].lower():
+                    lines.pop(0)
+                while lines and lines[-1].strip().endswith(prompt):
+                    lines.pop()
+                result = '\n'.join(lines).strip()
+                self._last_used = _monotime.monotonic()
+
+                if any(w in cmd.lower() for w in ('write', 'save', 'commit')):
+                    try:
+                        await asyncio.sleep(0.5)
+                        while True:
+                            extra = await asyncio.wait_for(self.reader.read(4096), 2.0)
+                            if not extra:
+                                break
+                    except asyncio.TimeoutError:
+                        pass
+
+                return result
+            except asyncio.TimeoutError:
+                return ''
+            except Exception as e:
+                log.warning(f'OLT {self.host}[{self.index}] send error on {cmd!r}: {e}')
+                self.connected = False
+                if not _retry:
+                    if await self.reconnect():
+                        return await self.send(cmd, prompt, timeout, True)
+                return f"ERROR: {e}"
+
+    async def start(self):
+        await self.connect()
+        self._ka_task = asyncio.create_task(self._keepalive())
+
+    async def stop(self):
+        if self._ka_task:
+            self._ka_task.cancel()
+        await self.disconnect()
+
+    async def _keepalive(self):
+        while True:
+            try:
+                await self._keepalive_loop()
+            except asyncio.CancelledError:
+                return
+            except Exception as e:
+                log.warning(f'OLT {self.host}[{self.index}] keepalive task crashed: {e!r} — restarting in 5s')
+                self.connected = False
+                await asyncio.sleep(5)
+
+    async def _keepalive_loop(self):
+        try:
+            while True:
+                await asyncio.sleep(20)
+                if not self.connected or not self.writer:
+                    if not self.connected and not self._lock.locked() and _keepalive_reconnect_enabled():
+                        log.info(f'OLT {self.host}[{self.index}] keepalive: dead, auto-reconnecting...')
+                        await asyncio.sleep(5)
+                        await self.reconnect()
+                    continue
+                if self._lock.locked():
+                    continue
+                idle    = _monotime.monotonic() - self._last_used
+                ka_idle = _monotime.monotonic() - self._last_ka
+                if idle < 45 and ka_idle < 25 * 60:
+                    continue
+
+                if not self._is_socket_alive():
+                    log.info(f'OLT {self.host}[{self.index}] keepalive: socket dead — reconnecting')
+                    self.connected = False
+                    if _keepalive_reconnect_enabled():
+                        await self.reconnect()
+                    continue
+
+                try:
+                    log.debug(f'OLT {self.host}[{self.index}] keepalive ping (idle={idle:.0f}s)')
+                    self.writer.write(b'\r')
+                    await self.writer.drain()
+
+                    try:
+                        chunk = await asyncio.wait_for(self.reader.read(256), 3.0)
+                        if not chunk:
+                            log.info(f'OLT {self.host}[{self.index}] keepalive EOF — reconnecting')
+                            self.connected = False
+                            if _keepalive_reconnect_enabled():
+                                await self.reconnect()
+                        else:
+                            try:
+                                while True:
+                                    extra = await asyncio.wait_for(self.reader.read(256), 0.1)
+                                    if not extra:
+                                        break
+                            except asyncio.TimeoutError:
+                                pass
+                    except asyncio.TimeoutError:
+                        log.info(f'OLT {self.host}[{self.index}] keepalive ping timeout — reconnecting')
+                        self.connected = False
+                        if _keepalive_reconnect_enabled():
+                            await self.reconnect()
+
+                    self._last_used = _monotime.monotonic()
+                    self._last_ka   = _monotime.monotonic()
+                except asyncio.TimeoutError:
+                    log.info(f'OLT {self.host}[{self.index}] keepalive write timeout — reconnecting')
+                    self.connected = False
+                    if _keepalive_reconnect_enabled():
+                        await self.reconnect()
+                except (OSError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as e:
+                    log.info(f'OLT {self.host}[{self.index}] keepalive TCP error: {e} — reconnecting')
+                    self.connected = False
+                    if _keepalive_reconnect_enabled():
+                        await self.reconnect()
+                except Exception as e:
+                    log.info(f'OLT {self.host}[{self.index}] keepalive error: {e} — reconnecting')
+                    self.connected = False
+                    if _keepalive_reconnect_enabled():
+                        await self.reconnect()
+        except asyncio.CancelledError:
+            pass
+
+
+class OltPool:
+    def __init__(self, host: str, user: str, pw: str,
+                 username_prompt: str, password_prompt: str,
+                 shell_prompt: str, term_cmd: str):
+        self.host = host
+        size = _get_olt_pool_size(host)
+        self.sessions: list[OltSession] = [
+            OltSession(host, user, pw, username_prompt, password_prompt,
+                       shell_prompt, term_cmd, i)
+            for i in range(size)
+        ]
+        self._sem = asyncio.Semaphore(size)
+
+    async def start(self) -> None:
+        for s in self.sessions:
+            await s.start()
+            if host_is_down(self.host):
+                break
+            await asyncio.sleep(1)
+        log.info(f'OLT pool {self.host} started ({len(self.sessions)} sessions)')
+
+    async def stop(self) -> None:
+        await asyncio.gather(*[s.stop() for s in self.sessions], return_exceptions=True)
+
+    async def run_commands(self, commands: list, shell_prompt: str,
+                           timeout: float = 30) -> list[str]:
+        reason = host_is_down(self.host)
+        if reason:
+            return [_unreachable_msg(self.host, reason)] * len(commands)
+        async with self._sem:
+            sess = None
+            for s in self.sessions:
+                if s.connected and not s._lock.locked():
+                    sess = s
+                    break
+            if sess is None:
+                sess = self.sessions[0]
+
+            if not sess.connected:
+                if not await sess.reconnect():
+                    return [_unreachable_msg(self.host, host_is_down(self.host) or 'не удалось подключиться')] * len(commands)
+
+            results = []
+            for item in commands:
+                cmd, prompt = (item[0], item[1]) if isinstance(item, tuple) \
+                              else (item, shell_prompt)
+                result = await sess.send(cmd, prompt, timeout)
+                results.append(result)
+                # If send returned an error, session is already dead — stop
+                # sending further commands into the broken session instead of
+                # accumulating garbage results.
+                if isinstance(result, str) and result.startswith('ERROR:'):
+                    pad = len(commands) - len(results)
+                    if pad:
+                        results.extend([result] * pad)
+                    break
+                if len(commands) > 1:
+                    await asyncio.sleep(0.05)
+            return results
+
+
+# ─── CONNECTION MANAGER ──────────────────────────────────────────────────────
+
+class ConnectionManager:
+    _c620_logged: set = set()
+    def __init__(self, socketio=None):
+        self._loop = asyncio.new_event_loop()
+        self._thread = threading.Thread(
+            target=self._run_loop, daemon=True, name='cm-loop')
+        self._thread.start()
+        self._bras: dict[str, BrasClient] = {}
+        self._olt_pools: dict[str, OltPool] = {}
+        self._rogue: dict = {}
+        self._rogue_lock = threading.Lock()
+        self._rogue_timer: threading.Timer | None = None
+        self._sio = socketio
+        self._write_locks: dict[str, threading.Lock] = {}
+        self._write_locks_lock = threading.Lock()
+        self._oxidized_timer: threading.Timer | None = None
+        self._oxidized_timer_lock = threading.Lock()
+
+    def _get_write_lock(self, host: str) -> threading.Lock:
+        with self._write_locks_lock:
+            if host not in self._write_locks:
+                self._write_locks[host] = threading.Lock()
+            return self._write_locks[host]
+
+    def _run_loop(self) -> None:
+        asyncio.set_event_loop(self._loop)
+        self._loop.run_forever()
+
+    def _submit(self, coro, timeout: float = 120):
+        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        try:
+            return fut.result(timeout)
+        except Exception:
+            fut.cancel()
+            raise
+
+    def _submit_bg(self, coro) -> None:
+        async def _safe():
+            try:
+                await coro
+            except Exception as e:
+                log.warning(f'Background task error: {e}')
+        asyncio.run_coroutine_threadsafe(_safe(), self._loop)
+
+    # ── BRAS ─────────────────────────────────────────────────────────────────
+
+    async def _init_bras_async(self, cfgs: list) -> dict:
+        for c in self._bras.values():
+            await c.disconnect()
+        self._bras.clear()
+        clients, names = [], []
+        for cfg in cfgs:
+            if not cfg.get('host'):
+                continue
+            client = BrasClient(cfg['host'], cfg['username'], cfg['password'], cfg['name'])
+            self._bras[cfg['name']] = client
+            clients.append(client.connect())
+            names.append(cfg['name'])
+        results = await asyncio.gather(*clients, return_exceptions=True) if clients else []
+        return {n: bool(r) for n, r in zip(names, results)}
+
+    def init_bras(self, cfgs: list) -> dict:
+        return self._submit(self._init_bras_async(cfgs))
+
+    def bras_status(self) -> dict:
+        return {n: c.connected for n, c in self._bras.items()}
+
+    async def _bras_search_async(self, query: str) -> tuple[list, list]:
+        from parsers import parse_bras_sessions
+        is_mac_q = bool(re.fullmatch(
+            r'([0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}'
+            r'|([0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}'
+            r'|[0-9a-fA-F]{12}', query.strip()))
+        if is_mac_q:
+            c = re.sub(r'[-:.]', '', query).lower()
+            mac = f'{c[:4]}.{c[4:8]}.{c[8:12]}'
+            cmd = f'sh subscriber session filter mac-address {mac} d int'
+        else:
+            cmd = f'sh subscriber session filter username {query} d int'
+
+        async def _one(c: 'BrasClient'):
+            # Dead BRAS must not stall the whole search: one quick connect attempt,
+            # no 3x reconnect with sleeps (that was 60s+).
+            if not c.connected:
+                await c.disconnect()
+                if not await asyncio.wait_for(c.connect(), 25):
+                    return None
+            return await asyncio.wait_for(c.send(cmd, 30), 40)
+
+        tasks = [(n, _one(c)) for n, c in self._bras.items()]
+        outs  = await asyncio.gather(*[t for _, t in tasks], return_exceptions=True)
+        sessions, errors = [], []
+        for (name, _), out in zip(tasks, outs):
+            if isinstance(out, Exception) or out is None:
+                errors.append(f'{name}: нет ответа')
+                continue
+            for s in parse_bras_sessions(out):
+                s['bras'] = name
+                sessions.append(s)
+        return sessions, errors
+
+    def bras_search(self, query: str) -> tuple[list, list]:
+        return self._submit(self._bras_search_async(query), timeout=60)
+
+    def bras_cmd(self, name: str, cmd: str, timeout: float = 60) -> str | None:
+        client = self._bras.get(name)
+        if not client:
+            raise ValueError(f'BRAS {name!r} not found')
+        return self._submit(client.send(cmd, timeout))
+
+    async def _bras_clear_all_async(self, sessions: list) -> tuple[int, int]:
+        by_bras: dict[str, list] = {}
+        for s in sessions:
+            by_bras.setdefault(s['bras'], []).append(s)
+        ok = fail = 0
+
+        async def serial(c: BrasClient, sl: list):
+            nonlocal ok, fail
+            for s in sl:
+                out = await c.send(
+                    f"clear subscriber session identifier interface {s['interface']}", 30)
+                if out is not None:
+                    ok += 1
+                else:
+                    fail += 1
+                await asyncio.sleep(0.2)
+
+        tasks = []
+        for bras_name, sl in by_bras.items():
+            client = self._bras.get(bras_name)
+            if not client:
+                fail += len(sl)
+                continue
+            tasks.append(serial(client, sl))
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return ok, fail
+
+    def bras_clear_all(self, sessions: list) -> tuple[int, int]:
+        return self._submit(self._bras_clear_all_async(sessions), timeout=120)
+
+    # ── OLT POOL management ───────────────────────────────────────────────────
+
+    async def _ensure_pool(self, host: str, user: str, pw: str,
+                            username_prompt: str, password_prompt: str,
+                            shell_prompt: str, term_cmd: str) -> OltPool:
+        reason = host_is_down(host)
+        if reason and host not in self._olt_pools:
+            raise OltUnreachable(f'OLT {host} недоступна: {reason}')
+        if host not in self._olt_pools:
+            pool = OltPool(host, user, pw, username_prompt, password_prompt,
+                           shell_prompt, term_cmd)
+            self._olt_pools[host] = pool
+            await pool.start()
+        return self._olt_pools[host]
+
+    def reset_olt_pool(self, host: str) -> None:
+        async def _reset():
+            pool = self._olt_pools.pop(host, None)
+            if pool:
+                await pool.stop()
+                log.info(f'OLT pool {host} reset due to credential change')
+        self._submit_bg(_reset())
+
+    async def _olt_run_async(self, host: str, user: str, pw: str,
+                              commands: list, timeout: float = 30,
+                              username_prompt: str = 'Username:',
+                              password_prompt: str = 'Password:',
+                              shell_prompt: str = '#') -> list[str]:
+        term_cmd = 'scroll 512' if shell_prompt == '>' \
+                   else 'terminal length 0'
+        pool = await self._ensure_pool(
+            host, user, pw, username_prompt, password_prompt, shell_prompt, term_cmd)
+        # ZTE C620 uses gpon_onu-X/X/X:Y — app works in C320 form (gpon-onu_X/X/X:Y)
+        from olt_driver import (host_is_c620, host_vendor_community,
+                                iface_to_c620, iface_to_c320)
+        c620 = host_is_c620(host)
+        if not c620 and shell_prompt != '>':
+            # Vendor 'zte' set in settings but the box is C600/C620 (gpon_onu- naming)?
+            # Cached sysObjectID check (1 SNMP GET per host per hour).
+            vendor, community = host_vendor_community(host)
+            if vendor == 'zte' and community:
+                try:
+                    from snmp import detect_cli_c6xx
+                    c620 = await detect_cli_c6xx(host, community, 2.0)
+                    if c620:
+                        log.info(f'OLT {host}: C600/C620 detected by sysObjectID '
+                                 f'(vendor=zte in settings) — using gpon_onu- names')
+                except Exception as e:
+                    log.debug(f'platform detect {host}: {e!r}')
+        if c620:
+            commands = [iface_to_c620(c) if isinstance(c, str)
+                        else (iface_to_c620(c[0]),) + tuple(c[1:]) if isinstance(c, (tuple, list)) and c
+                        else c
+                        for c in commands]
+        if host not in self._c620_logged:      # once per host/process → visible in journal
+            self._c620_logged.add(host)
+            log.warning(f'OLT {host}: interface naming = '
+                        f'{"C620 (gpon_onu-)" if c620 else "C320 (gpon-onu_)"}; '
+                        f'first command sent: {commands[0] if commands else None!r}')
+        if c620:
+            pass
+        elif shell_prompt != '>':
+            # C320 & co: accept C620-style names too → gpon-onu_X/X/X:Y
+            commands = [iface_to_c320(c) if isinstance(c, str)
+                        else (iface_to_c320(c[0]),) + tuple(c[1:]) if isinstance(c, (tuple, list)) and c
+                        else c
+                        for c in commands]
+        res = await pool.run_commands(commands, shell_prompt, timeout)
+        if c620:
+            res = [iface_to_c320(r) if isinstance(r, str) else r for r in res]
+        if res and all(isinstance(r, str) and r.startswith('ERROR: OLT ') and 'недоступна' in r
+                       for r in res):
+            raise OltUnreachable(res[0][len('ERROR: '):])
+        return res
+
+    def olt_run(self, host: str, user: str, pw: str,
+                commands: list, timeout: float = 30,
+                username_prompt: str = 'Username:',
+                password_prompt: str = 'Password:',
+                shell_prompt: str = '#') -> list[str]:
+        total_t = timeout * max(len(commands), 1) + 30
+        return self._submit(
+            self._olt_run_async(host, user, pw, commands, timeout,
+                                username_prompt, password_prompt, shell_prompt),
+            timeout=total_t,
+        )
+
+    def olt_run_write(self, host: str, user: str, pw: str,
+                      commands: list, timeout: float = 30,
+                      username_prompt: str = 'Username:',
+                      password_prompt: str = 'Password:',
+                      shell_prompt: str = '#') -> list[str]:
+        lock = self._get_write_lock(host)
+        if not lock.acquire(timeout=120):
+            raise TimeoutError(f'OLT {host} заблокирован другой операцией записи (timeout 120s)')
+        try:
+            log.info(f'OLT {host} write lock acquired')
+            return self.olt_run(host, user, pw, commands, timeout,
+                                username_prompt, password_prompt, shell_prompt)
+        finally:
+            lock.release()
+            log.info(f'OLT {host} write lock released')
+
+    async def _close_pool_async(self, host: str) -> None:
+        pool = self._olt_pools.pop(host, None)
+        if pool:
+            await pool.stop()
+            log.info(f'OLT pool {host} closed')
+
+    def close_olt_pool(self, host: str) -> None:
+        self._submit_bg(self._close_pool_async(host))
+
+    def close_removed_olt_pools(self, current_hosts: list[str]) -> None:
+        for host in list(self._olt_pools.keys()):
+            if host not in current_hosts:
+                self._submit_bg(self._close_pool_async(host))
+                log.info(f'OLT pool {host} removed (not in settings)')
+
+    def warm_olt_pool(self, olt_cfgs: list) -> None:
+        async def _warm():
+            for i, cfg in enumerate(olt_cfgs):
+                if i > 0:
+                    await asyncio.sleep(0.5)
+                try:
+                    term = 'scroll 512' if cfg['prompt'] == '>' else 'terminal length 0'
+                    await self._ensure_pool(
+                        cfg['host'], cfg['username'], cfg['password'],
+                        cfg['username_prompt'], cfg['password_prompt'],
+                        cfg['prompt'], term)
+                except Exception as e:
+                    log.warning(f'warm_olt_pool {cfg["host"]}: {e}')
+        self._submit_bg(_warm())
+
+    # ── Rogue ONU ─────────────────────────────────────────────────────────────
+
+    async def _rogue_one_async(self, olt: dict, creds: dict) -> None:
+        try:
+            outs = await self._olt_run_async(
+                olt['host'], creds['username'], creds['password'],
+                ['sh pon rogue-onu'], 60)
+            rogues = []
+            for line in (outs[0] if outs else '').splitlines():
+                m = re.search(r'(gpon-olt_\S+)\s+(\d+)\s+(\S+)', line)
+                if m:
+                    rogues.append({'port': m.group(1), 'id': m.group(2), 'sn': m.group(3)})
+            with self._rogue_lock:
+                self._rogue[olt['name']] = {
+                    'rogues': rogues,
+                    'checked_at': datetime.datetime.utcnow().isoformat(),
+                }
+        except Exception as e:
+            with self._rogue_lock:
+                self._rogue[olt['name']] = {'rogues': [], 'error': str(e)}
+
+    async def _rogue_all_async(self, olts: list, creds: dict) -> None:
+        await asyncio.gather(
+            *[self._rogue_one_async(o, creds) for o in olts],
+            return_exceptions=True)
+        if self._sio:
+            raw = self.get_rogue()
+            checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
+            sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
+            total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
+            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+
+    def check_rogue(self, olts: list, creds: dict) -> None:
+        self._submit_bg(self._rogue_all_async(olts, creds))
+
+    async def _rogue_tasks_async(self, olt_tasks: list) -> None:
+        async def one(t: dict):
+            try:
+                outs = await self._olt_run_async(
+                    t['host'], t['username'], t['password'],
+                    [(t['rogue_cmd'], t['prompt'])], 60,
+                    username_prompt=t['username_prompt'],
+                    password_prompt=t['password_prompt'],
+                    shell_prompt=t['prompt'])
+                rogues = []
+                for line in (outs[0] if outs else '').splitlines():
+                    m = re.search(r'(gpon-olt_\S+)\s+(\d+)\s+(\S+)', line)
+                    if m:
+                        rogues.append({'port': m.group(1), 'id': m.group(2), 'sn': m.group(3)})
+                with self._rogue_lock:
+                    self._rogue[t['name']] = {
+                        'rogues': rogues,
+                        'checked_at': datetime.datetime.utcnow().isoformat(),
+                    }
+            except Exception as e:
+                with self._rogue_lock:
+                    self._rogue[t['name']] = {'rogues': [], 'error': str(e)}
+
+        await asyncio.gather(*[one(t) for t in olt_tasks], return_exceptions=True)
+        if self._sio:
+            raw = self.get_rogue()
+            checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
+            sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
+            total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
+            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+
+    def check_rogue_tasks(self, olt_tasks: list) -> None:
+        self._submit_bg(self._rogue_tasks_async(olt_tasks))
+
+    async def _uncfg_tasks_async(self, olt_tasks: list) -> None:
+        async def one(t: dict):
+            community = t.get('community', '')
+            vendor    = t.get('vendor', 'zte')
+            onus      = []
+
+            if community and vendor in ('zte', 'zte_c620'):
+                try:
+                    from snmp import get_uncfg_onus_snmp
+                    from parsers import resolve_onu_type
+                    from db import load_settings as _ls
+                    model_map = _ls().get('onu_model_map', [])
+                    rows = await get_uncfg_onus_snmp(t['host'], community, timeout=15.0)
+                    if not rows and vendor == 'zte_c620' and t.get('uncfg_cmd'):
+                        # C620: SNMP uncfg table unverified → telnet 'sh pon onu uncfg'
+                        from parsers import parse_uncfg_onus
+                        outs = await self._olt_run_async(
+                            t['host'], t['username'], t['password'],
+                            [(t['uncfg_cmd'], t['prompt'])], 30,
+                            username_prompt=t['username_prompt'],
+                            password_prompt=t['password_prompt'],
+                            shell_prompt=t['prompt'])
+                        tel = parse_uncfg_onus(outs[0] if outs else '')
+                        rows = [{'sn': o.get('sn', ''),
+                                 'pon_port': re.sub(r'^gpon[-_]olt[-_]', '', o.get('port') or ''),
+                                 'model': o.get('model', ''), 'version': o.get('version', '')}
+                                for o in tel]
+                    for r in rows:
+                        if not r.get('sn'):
+                            continue
+                        port  = f"gpon-olt_{r['pon_port']}" if r.get('pon_port') else ''
+                        model = r.get('model', '')
+                        onus.append({
+                            'onu_iface':     '',
+                            'port':          port,
+                            'lead':          0,
+                            'sn':            r['sn'],
+                            'model':         model,
+                            'version':       r.get('version', ''),
+                            'suggested_type': resolve_onu_type(model, model_map, vendor),
+                            'state':         'discovered',
+                        })
+                    log.debug(f'uncfg SNMP {t["name"]}: {len(onus)} ONU')
+                except Exception as e:
+                    log.warning(f'uncfg SNMP failed for {t["name"]}: {e}')
+                    return
+            else:
+                log.debug(f'uncfg skip {t["name"]}: no community or non-ZTE vendor')
+                return
+
+            with self._rogue_lock:
+                # Remove any existing entries for same host (different OLT name aliases)
+                host = t.get('host', '')
+                if host:
+                    stale = [k for k, v in self._rogue.items()
+                             if k != t['name'] and v.get('host') == host]
+                    for k in stale:
+                        del self._rogue[k]
+                self._rogue[t['name']] = {
+                    'rogues':     onus,
+                    'checked_at': datetime.datetime.utcnow().isoformat(),
+                    'source':     'snmp',
+                    'host':       host,
+                }
+            _uncfg_cache_save(t['name'], onus)
+
+        await asyncio.gather(*[one(t) for t in olt_tasks], return_exceptions=True)
+        if self._sio:
+            raw = self.get_rogue()
+            checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
+            sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
+            total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
+            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+
+    def check_uncfg_tasks(self, olt_tasks: list) -> None:
+        self._submit_bg(self._uncfg_tasks_async(olt_tasks))
+
+    def get_rogue(self) -> dict:
+        with self._rogue_lock:
+            return dict(self._rogue)
+
+    def load_uncfg_cache(self) -> None:
+        try:
+            from db import get_db, fetchall, load_settings
+            settings = load_settings()
+            interval = settings.get('rogue_check_interval', 300)
+            ttl_seconds = interval * 2
+
+            # datetime("now", ?) is a SQLite-only function and raises a SQL
+            # error on MariaDB — compute the cutoff timestamp in Python
+            # instead so the comparison works on both backends.
+            cutoff = (datetime.datetime.utcnow()
+                      - datetime.timedelta(seconds=ttl_seconds)).isoformat(sep=' ', timespec='seconds')
+            db = get_db()
+            rows = fetchall(db,
+                'SELECT olt_name, sn, port, model, version, seen_at FROM uncfg_cache '
+                'WHERE seen_at >= ?',
+                (cutoff,))
+            db.close()
+
+            by_olt: dict = {}
+            for r in rows:
+                olt = r['olt_name']
+                if olt not in by_olt:
+                    by_olt[olt] = []
+                by_olt[olt].append({
+                    'sn':        r['sn'],
+                    'port':      r['port'],
+                    'model':     r['model'] if 'model' in r.keys() else '',
+                    'version':   r['version'] if 'version' in r.keys() else '',
+                    'onu_iface': '',
+                    'lead':      0,
+                    'state':     'cached',
+                })
+            with self._rogue_lock:
+                for olt, onus in by_olt.items():
+                    if olt not in self._rogue:
+                        self._rogue[olt] = {
+                            'rogues':     onus,
+                            'checked_at': '',
+                            'source':     'cache',
+                        }
+            log.info(f'uncfg cache loaded: {sum(len(v) for v in by_olt.values())} ONU '
+                     f'on {len(by_olt)} OLTs (TTL={ttl_seconds}s)')
+        except Exception as e:
+            log.debug(f'uncfg cache load error: {e}')
+
+    def start_rogue_timer(self, interval: int) -> None:
+        self.load_uncfg_cache()
+        self.stop_rogue_timer()
+        from db import load_settings
+        from olt_driver import get_olt_config, cmd as vcmd
+
+        def _build_tasks():
+            s = load_settings()
+            tasks = []
+            seen_hosts = set()
+            for olt in s.get('olts', []):
+                try:
+                    cfg = get_olt_config(olt['name'])
+                    if cfg['host'] in seen_hosts:
+                        continue
+                    seen_hosts.add(cfg['host'])
+                    tasks.append({
+                        'name':            cfg['name'],
+                        'host':            cfg['host'],
+                        'community':       cfg.get('community', ''),
+                        'vendor':          cfg.get('vendor', 'zte'),
+                        'username':        cfg['username'],
+                        'password':        cfg['password'],
+                        'prompt':          cfg['prompt'],
+                        'username_prompt': cfg['username_prompt'],
+                        'password_prompt': cfg['password_prompt'],
+                        'uncfg_cmd':       vcmd(cfg, 'uncfg'),
+                    })
+                except Exception:
+                    pass
+            return tasks
+
+        def tick():
+            tasks = _build_tasks()
+            if tasks:
+                self.check_uncfg_tasks(tasks)
+            self._rogue_timer = threading.Timer(interval, tick)
+            self._rogue_timer.daemon = True
+            self._rogue_timer.start()
+
+        self._rogue_timer = threading.Timer(5, tick)
+        self._rogue_timer.daemon = True
+        self._rogue_timer.start()
+
+    def stop_rogue_timer(self) -> None:
+        if self._rogue_timer:
+            self._rogue_timer.cancel()
+            self._rogue_timer = None
+
+    # ── Oxidized auto-sync timer ──────────────────────────────────────────────
+
+    def start_oxidized_timer(self, interval: int) -> None:
+        self.stop_oxidized_timer()
+
+        def tick():
+            try:
+                from routes.oxidized import _do_sync
+                _do_sync(force=False)
+                log.info('Oxidized auto-sync completed')
+            except Exception as e:
+                log.warning(f'Oxidized auto-sync error: {e}')
+            with self._oxidized_timer_lock:
+                self._oxidized_timer = threading.Timer(interval, tick)
+                self._oxidized_timer.daemon = True
+                self._oxidized_timer.start()
+
+        with self._oxidized_timer_lock:
+            self._oxidized_timer = threading.Timer(interval, tick)
+            self._oxidized_timer.daemon = True
+            self._oxidized_timer.start()
+
+    def stop_oxidized_timer(self) -> None:
+        with self._oxidized_timer_lock:
+            t = self._oxidized_timer
+            if t:
+                t.cancel()
+                self._oxidized_timer = None
+
+# Singleton
+cm = ConnectionManager()
+
+
+def _uncfg_cache_save(olt_name: str, onus: list) -> None:
+    try:
+        from db import load_settings, execute, db_conn
+        settings = load_settings()
+        interval = settings.get('rogue_check_interval', 300)
+        ttl_seconds = interval * 2
+        now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+        cutoff = (datetime.datetime.utcnow()
+                  - datetime.timedelta(seconds=ttl_seconds)).isoformat(sep=' ', timespec='seconds')
+        with db_conn() as conn:
+            execute(conn,
+                'DELETE FROM uncfg_cache WHERE seen_at < ?',
+                (cutoff,))
+            execute(conn, 'DELETE FROM uncfg_cache WHERE olt_name=?', (olt_name,))
+            for o in onus:
+                sn = o.get('sn', '')
+                if sn:
+                    execute(conn,
+                        'INSERT INTO uncfg_cache (olt_name, sn, port, model, version, seen_at) '
+                        'VALUES (?,?,?,?,?,?)',
+                        (olt_name, sn, o.get('port', ''),
+                         o.get('model', ''), o.get('version', ''), now))
+    except Exception as e:
+        log.debug(f'uncfg cache save error {olt_name}: {e}')

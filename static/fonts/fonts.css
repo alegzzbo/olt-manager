@@ -1,0 +1,57 @@
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 300;
+  font-display: swap;
+  src: url('/static/fonts/jetbrains-mono-latin-300-normal.woff2') format('woff2'),
+       url('/static/fonts/jetbrains-mono-latin-ext-300-normal.woff2') format('woff2'),
+       url('/static/fonts/jetbrains-mono-cyrillic-300-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/static/fonts/jetbrains-mono-latin-400-normal.woff2') format('woff2'),
+       url('/static/fonts/jetbrains-mono-latin-ext-400-normal.woff2') format('woff2'),
+       url('/static/fonts/jetbrains-mono-cyrillic-400-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url('/static/fonts/jetbrains-mono-latin-500-normal.woff2') format('woff2'),
+       url('/static/fonts/jetbrains-mono-latin-ext-500-normal.woff2') format('woff2'),
+       url('/static/fonts/jetbrains-mono-cyrillic-500-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('/static/fonts/jetbrains-mono-latin-600-normal.woff2') format('woff2'),
+       url('/static/fonts/jetbrains-mono-latin-ext-600-normal.woff2') format('woff2'),
+       url('/static/fonts/jetbrains-mono-cyrillic-600-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Syne';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('/static/fonts/syne-latin-700-normal.woff2') format('woff2'),
+       url('/static/fonts/syne-latin-ext-700-normal.woff2') format('woff2');
+}
+
+@font-face {
+  font-family: 'Syne';
+  font-style: normal;
+  font-weight: 800;
+  font-display: swap;
+  src: url('/static/fonts/syne-latin-800-normal.woff2') format('woff2'),
+       url('/static/fonts/syne-latin-ext-800-normal.woff2') format('woff2');
+}

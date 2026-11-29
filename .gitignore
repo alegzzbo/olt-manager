@@ -1,0 +1,36 @@
+# Databases
+*.db
+db/
+
+# Sensitive files
+*.pem
+.env
+
+# Backups and temp files
+*.bak
+*.swp
+*.swo
+*~
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+venv/
+.venv/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+.DS_Store
+
+config.py
+olt-man.service
+docs
+settings.json
+users.json
+docs/tz*
+deploy.sh

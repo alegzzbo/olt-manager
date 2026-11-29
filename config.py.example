@@ -1,0 +1,72 @@
+"""
+Central configuration — paths, defaults, constants.
+DB connection params are the only things that MUST be here (not in DB).
+Settings and users are stored in the DB itself.
+"""
+import logging
+import os
+import logging
+
+BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
+SECRET_KEY = os.environ.get('OLT_SECRET', 'olt-mgr-change-me')
+
+# ─── LOGGING ──────────────────────────────────────────────────────────────────
+# Set OLT_LOG_LEVEL=DEBUG for detailed command tracing (each OLT cmd + response)
+# Values: DEBUG | INFO | WARNING | ERROR  (default: INFO)
+LOG_LEVEL = getattr(logging, os.environ.get('OLT_LOG_LEVEL', 'INFO').upper(), logging.INFO)
+
+# Legacy JSON paths — used only as one-time import fallback on first run
+SETTINGS_FILE = os.path.join(BASE_DIR, 'settings.json')
+USERS_FILE    = os.path.join(BASE_DIR, 'users.json')
+
+# ─── DATABASE ─────────────────────────────────────────────────────────────────
+# DB_TYPE: 'sqlite' | 'mariadb'
+# All other app config (OLT list, BRAS, etc.) is stored in the DB.
+
+#DB_TYPE     = os.environ.get('OLT_DB_TYPE', 'sqlite')
+DB_TYPE     = os.environ.get('OLT_DB_TYPE', 'mariadb')
+DB_PATH     = os.environ.get('OLT_DB_PATH', os.path.join(BASE_DIR, 'db', 'olt_manager.db'))
+DB_HOST     = os.environ.get('OLT_DB_HOST', '127.0.0.1')
+DB_PORT     = int(os.environ.get('OLT_DB_PORT', 3306))
+DB_NAME     = os.environ.get('OLT_DB_NAME', 'olt_manager')
+DB_USER     = os.environ.get('OLT_DB_USER', 'olt_manager')
+DB_PASSWORD = os.environ.get('OLT_DB_PASSWORD', 'changeme')
+
+# ─── APP DEFAULTS ─────────────────────────────────────────────────────────────
+
+OXIDIZED_URL   = os.environ.get('OLT_OXIDIZED_URL', '')
+OXIDIZED_MODEL = os.environ.get('OLT_OXIDIZED_MODEL', 'ZTEOLT')
+
+DEFAULT_SETTINGS = {
+    'bras': [],
+    'olt_credentials': {'username': '', 'password': '', 'community': 'public'},
+    'olts': [],
+    'rogue_check_interval': 300,
+    'rogue_enabled': False,
+    'bras_pool_size': 1,
+    'olt_pool_size':  2,
+    'olt_keepalive_reconnect': False,  # reconnect in keepalive on dead connection
+    'api_keys': [],
+    'monitor_url': '',          # NMS/NAGTECH URL for MAC deep-link
+    # Model → ONU type mapping for sh pon onu uncfg auto-detection
+    # Key: substring of model name (case-insensitive), Value: ONU type for registration
+    'onu_model_map': [
+        {'model': 'F620G',         'type': 'ZTEG-F620G'},
+        {'model': 'F660V2',        'type': '4ETH_wifi_pots'},
+        {'model': 'POINT-ONU-XPON','type': 'CDATA'},
+    ],
+    'zabbix': {
+        'url':            '',
+        'token':          '',
+        'models':         ['C320'],
+        'default_vendor': 'zte',
+    },
+    'oxidized': {
+        'url':                OXIDIZED_URL,
+        'model':              OXIDIZED_MODEL,
+        'auto_sync':          False,
+        'auto_sync_interval': 3600,   # seconds
+    },
+}
+
+API_V1_PREFIX = '/api/v1'

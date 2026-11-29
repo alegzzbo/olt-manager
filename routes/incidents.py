@@ -1,0 +1,72 @@
+"""Аварии: webhook Alertmanager (/webhook/alertmanager) и UI API (/api/incidents)."""
+import hmac
+import logging
+
+from flask import Blueprint, jsonify, request
+
+import incidents as inc
+from auth import login_required
+from logger import audit, get_current_user
+
+log = logging.getLogger(__name__)
+incidents_bp = Blueprint('incidents', __name__)
+
+
+def _webhook_auth_ok() -> bool:
+    """Bearer или X-API-Key из settings.api_keys (отдельно от CSRF/rate-limit /api/*)."""
+    from db import load_settings
+    tok = request.headers.get('X-API-Key', '').strip()
+    h = request.headers.get('Authorization', '')
+    if not tok and h.lower().startswith('bearer '):
+        tok = h[7:].strip()
+    if not tok:
+        return False
+    return any(k.get('enabled', True) and hmac.compare_digest(k['key'], tok)
+               for k in load_settings().get('api_keys', []))
+
+
+@incidents_bp.post('/webhook/alertmanager')
+def alertmanager_webhook():
+    if not _webhook_auth_ok():
+        return jsonify({'error': 'Unauthorized'}), 401
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({'error': 'bad json'}), 400
+    try:
+        return jsonify({'ok': True, **inc.process_webhook(payload)})
+    except Exception:
+        log.exception('alertmanager webhook')
+        return jsonify({'error': 'internal'}), 500
+
+
+@incidents_bp.get('/api/incidents')
+@login_required
+def list_():
+    return jsonify({'incidents': inc.list_incidents(request.args.get('archive') == '1')})
+
+
+@incidents_bp.get('/api/incidents/<int:iid>')
+@login_required
+def get_(iid):
+    d = inc.get_incident(iid)
+    return (jsonify(d), 200) if d else (jsonify({'error': 'Не найдено'}), 404)
+
+
+@incidents_bp.post('/api/incidents/<int:iid>/close')
+@login_required
+def close_(iid):
+    reason = (request.json or {}).get('reason', '')
+    if not inc.close_incident(iid, get_current_user() or '', reason):
+        return jsonify({'error': 'Авария не найдена или уже закрыта'}), 404
+    try:
+        audit(get_current_user() or '', 'incident_close', '', f'#{iid} {reason}')
+    except Exception:
+        pass
+    return jsonify({'ok': True})
+
+
+@incidents_bp.post('/api/incidents/<int:iid>/refresh')
+@login_required
+def refresh_(iid):
+    return (jsonify({'ok': True}), 200) if inc.refresh_incident(iid) else (
+        jsonify({'error': 'Авария не найдена или закрыта'}), 404)

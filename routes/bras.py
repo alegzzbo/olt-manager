@@ -1,0 +1,100 @@
+"""BRAS session routes — /api/bras/"""
+from flask import Blueprint, jsonify, request
+from auth import login_required
+from validators import safe_bras_interface, safe_bras_name
+from connection_manager import cm
+from parsers import enrich_session, parse_traffic
+from db import load_settings
+from logger import audit, get_current_user
+try:
+    from app import safe_error
+except ImportError:
+    def safe_error(e): return str(e)
+
+bras_bp = Blueprint('bras', __name__, url_prefix='/api/bras')
+
+
+@bras_bp.get('/status')
+@login_required
+def status():
+    return jsonify(cm.bras_status())
+
+
+@bras_bp.post('/connect')
+@login_required
+def connect():
+    s = load_settings()
+    try:
+        result = cm.init_bras(s.get('bras', []))
+        return jsonify({'status': result})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@bras_bp.post('/search')
+@login_required
+def search():
+    query = (request.json or {}).get('query', '').strip()
+    if not query:
+        return jsonify({'error': 'Пустой запрос'}), 400
+    try:
+        sessions, errors = cm.bras_search(query)
+        olts_cfg = load_settings()['olts']
+        for sess in sessions:
+            enrich_session(sess, olts_cfg)
+        return jsonify({'sessions': sessions, 'errors': errors})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@bras_bp.post('/clear')
+@login_required
+def clear():
+    d    = request.json or {}
+    user = get_current_user()
+    try:
+        bras_name = safe_bras_name(d.get('bras', ''), load_settings())
+        iface     = safe_bras_interface(d.get('interface', ''))
+        out = cm.bras_cmd(bras_name, f"clear subscriber session identifier interface {iface}")
+        audit(user, 'bras_clear', bras_name, f"interface={iface}")
+        return jsonify({'result': out or ''})
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        audit(user, 'bras_clear', d.get('bras','?'),
+              f"interface={d.get('interface','?')}", result=f'error: {e}')
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@bras_bp.post('/clear_all')
+@login_required
+def clear_all():
+    sessions = (request.json or {}).get('sessions', [])
+    if not sessions:
+        return jsonify({'error': 'Нет сессий'}), 400
+    user = get_current_user()
+    try:
+        ok, fail = cm.bras_clear_all(sessions)
+        bras_names = list({s['bras'] for s in sessions})
+        audit(user, 'bras_clear_all', ','.join(bras_names),
+              f'total={len(sessions)} ok={ok} fail={fail}')
+        return jsonify({'ok': ok, 'fail': fail})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@bras_bp.post('/traffic')
+@login_required
+def traffic():
+    d = request.json or {}
+    try:
+        bras_name = safe_bras_name(d.get('bras', ''), load_settings())
+        iface     = safe_bras_interface(d.get('interface', ''))
+        out = cm.bras_cmd(bras_name, f"show interfaces {iface}", 60)
+        if not out:
+            return jsonify({'error': 'Нет ответа от BRAS'}), 500
+        return jsonify(parse_traffic(out))
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500

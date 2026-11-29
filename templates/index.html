@@ -1,0 +1,1654 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OLT Manager</title>
+<link href="{{ url_for('static', filename='fonts/fonts.css') }}" rel="stylesheet">
+<link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v={{ ver_css }}">
+<script src="{{ url_for('static', filename='vendor/socket.io.min.js') }}"></script>
+</head>
+<body>
+<div class="shell">
+<!-- HEADER -->
+<header class="hdr">
+  <div class="logo"><div class="logo-ic">⚡</div>OLT Manager</div>
+  <div class="hdr-r">
+    <div class="dot" id="srv-dot"></div><span id="srv-txt">—</span>
+    <span style="color:var(--b2)">|</span>
+    <span id="bras-st" style="font-size:10px"></span>
+    <span style="color:var(--b2)">|</span>
+    <span id="cur-user" style="font-size:10px;color:var(--txt2)"></span>
+    <button class="btn bg bsm" id="btn-theme" onclick="themeToggle()"
+      title="Переключить тему" style="font-size:14px;padding:3px 8px">🌙</button>
+    <button class="btn bg bsm" onclick="logout()">Выйти</button>
+  </div>
+</header>
+<!-- SIDEBAR -->
+<nav class="side">
+  <div class="nsec">Сессии</div>
+  <div class="ni act" onclick="nav('bras',this)"><span class="ic">🌐</span>BRAS</div>
+  <div class="nsec">ONU</div>
+  <div class="ni" onclick="nav('diag',this)"><span class="ic">🔍</span>Диагностика</div>
+  <div class="ni" onclick="nav('reg',this)"><span class="ic">➕</span>Регистрация</div>
+  <div class="ni" onclick="nav('copy',this)"><span class="ic">📋</span>Перенос ONU</div>
+  <div class="nsec">Мониторинг</div>
+  <div class="ni" onclick="nav('rogue',this)"><span class="ic">⚠️</span>Unconfigured ONU<span class="nbadge w h" id="rogue-badge">0</span></div>
+  <div class="ni" onclick="nav('inc',this);incLoad()"><span class="ic">🚨</span>Аварии<span class="nbadge w h" id="inc-badge">0</span></div>
+  <div class="nsec">Журнал</div>
+  <div class="ni" onclick="nav('oxd',this);oxdInit()"><span class="ic">🔄</span>Oxidized</div>
+  <div class="ni" onclick="nav('mig',this);auditInit()"><span class="ic">📜</span>Аудит</div>
+  <div class="nsec">Система</div>
+  <div class="ni h" id="ni-cfg" onclick="nav('cfg',this)"><span class="ic">⚙️</span>Настройки</div>
+  <div class="ni" onclick="nav('addr',this);addrBookLoad()"><span class="ic">📒</span>Адресная книга</div>
+  <div class="ni" onclick="nav('esb',this)"><span class="ic">🔎</span>Поиск абонента</div>
+  <div class="ni h" id="ni-users" onclick="nav('users',this)"><span class="ic">👥</span>Пользователи</div>
+</nav>
+<!-- MAIN -->
+<main class="main">
+
+<!-- ═══ BRAS ═══ -->
+<div class="panel act" id="p-bras">
+  <div class="sh"><div class="st">BRAS — Сессии</div></div>
+  <div class="card">
+    <div class="fr">
+      <div class="fg" style="flex:3">
+        <label class="fl">MAC / Логин / IP</label>
+        <div style="position:relative">
+          <input class="fc" id="bq" placeholder="login или aabb.ccdd.eeff"
+            onkeydown="if(event.key==='Enter')brasSearch()" style="padding-right:24px">
+          <span onclick="gv2('bq','')" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px" title="Очистить">✕</span>
+        </div>
+      </div>
+      <button class="btn bp" id="btn-bras-search" onclick="brasSearch()">🔍 Поиск</button>
+      <button class="btn bg bsm" id="btn-bras-conn" onclick="brasConnect()" title="Переподключить BRAS">🔌 Переподключить</button>
+    </div>
+  </div>
+  <div id="bras-out" class="h">
+    <div class="card">
+      <div class="ct">Сессии <span id="bras-cnt" class="badge binfo2">0</span>
+        <button class="btn be bsm" onclick="brasClearAll()" style="margin-left:auto">🔌 Сбросить все</button>
+        <span style="font-size:10px;color:var(--txt3)" id="bras-err-lbl"></span>
+      </div>
+      <!-- Hint -->
+      <div style="font-size:10px;color:var(--txt3);margin-bottom:8px">
+        Двойной клик по ячейке — скопировать значение. Клик по <strong style="color:var(--acc)">Hardware</strong> — открыть диагностику.
+      </div>
+      <div class="tw">
+        <table id="bras-tbl">
+          <thead><tr>
+            <th>BRAS</th>
+            <th>Interface</th>
+            <th>IP address</th>
+            <th>Mac address</th>
+            <th>Вендор</th>
+            <th>Username</th>
+            <th title="OLT из Circuit ID — клик открывает диагностику" style="color:var(--acc)">Hardware</th>
+            <th title="Тип CPE / ONU">CPE</th>
+            <th title="Порт ONU">Port</th>
+            <th>Date</th>
+            <th>Policy In</th>
+            <th>Policy Out</th>
+          </tr></thead>
+          <tbody id="bras-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card h" id="bras-act">
+      <div class="ct">Действия с выбранной сессией</div>
+      <div class="fr" style="flex-wrap:wrap;gap:6px;margin-bottom:10px">
+        <button class="btn bg bsm" id="btn-bras-traffic" onclick="brasTraffic()">📊 Трафик</button>
+        <button class="btn be bsm" onclick="brasClear()">🔌 Сбросить сессию</button>
+        <button class="btn bp bsm" onclick="openDiagFromBras()">🔍 Диагностика ONU</button>
+        <button class="btn bg bsm" onclick="brasCopySession()">📋 Копировать сессию</button>
+        <button class="btn bg bsm h" id="btn-bras-copy-tr" onclick="brasCopySessionTraffic()" title="Сессия + Input/Output и скорость">📋 Сессия + трафик</button>
+      </div>
+      <!-- Traffic panel -->
+      <div class="h" id="bras-tr-out">
+        <div style="font-size:10px;color:var(--txt3);margin-bottom:8px">
+          Нажмите <strong>📊 Трафик</strong> повторно — отобразится скорость (разница между запросами)
+        </div>
+        <div class="g2" style="gap:8px;margin-bottom:8px">
+          <div class="stat">
+            <div class="slbl">Входящий (сеть → клиент)</div>
+            <div class="sval" id="tr-in">—</div>
+            <div style="font-size:10px;color:var(--txt3);margin-top:2px" id="tr-in-pkt"></div>
+          </div>
+          <div class="stat">
+            <div class="slbl">Исходящий (клиент → сеть)</div>
+            <div class="sval" id="tr-out">—</div>
+            <div style="font-size:10px;color:var(--txt3);margin-top:2px" id="tr-out-pkt"></div>
+          </div>
+        </div>
+        <!-- Speed row — shown only after 2nd poll -->
+        <div class="h" id="bras-speed-row">
+          <div class="g2" style="gap:8px">
+            <div class="stat" style="border-color:var(--acc)">
+              <div class="slbl">↑ Скорость вх.</div>
+              <div style="font-family:var(--disp);font-size:18px;font-weight:700;color:var(--acc)" id="tr-speed-in">—</div>
+              <div style="font-size:10px;color:var(--txt3)" id="tr-speed-in-pkt"></div>
+            </div>
+            <div class="stat" style="border-color:var(--acc2)">
+              <div class="slbl">↓ Скорость исх.</div>
+              <div style="font-family:var(--disp);font-size:18px;font-weight:700;color:var(--acc2)" id="tr-speed-out">—</div>
+              <div style="font-size:10px;color:var(--txt3)" id="tr-speed-out-pkt"></div>
+            </div>
+          </div>
+          <div style="font-size:10px;color:var(--txt3);margin-top:5px" id="tr-speed-interval"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ DIAG ═══ -->
+<div class="panel" id="p-diag">
+  <div class="sh"><div class="st">Диагностика ONU</div></div>
+
+  <!-- Connection row — always visible -->
+  <div class="card">
+    <div class="fr" style="margin-bottom:8px">
+      <!-- OLT search/select -->
+      <div class="fg" style="max-width:240px">
+        <label class="fl">OLT</label>
+        <div style="position:relative">
+          <input class="fc" id="d-olt-search" placeholder="Поиск OLT..." oninput="diagOltSearch(this.value)"
+            onkeydown="diagOltKey(event)" autocomplete="off"
+            style="padding-right:24px">
+          <span onclick="diagOltSearchClear()" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px" title="Очистить">✕</span>
+          <div id="d-olt-dropdown" class="h" style="position:absolute;top:100%;left:0;z-index:100;background:var(--s2);border:1px solid var(--b1);border-radius:6px;max-height:200px;overflow-y:auto;width:220px;margin-top:2px"></div>
+        </div>
+        <select class="fc h" id="d-olt"></select>
+      </div>
+      <!-- ONU input with clear -->
+      <div class="fg" style="flex:2">
+        <label class="fl">ONU (1/5/3:12 · 5/3:12) или порт (1/5/3 · 5/3)</label>
+        <div style="position:relative">
+          <input class="fc" id="d-onu" placeholder="1/5/3:12, 5/3:12, 1/5/3, 5/3"
+            oninput="_portSync()" onkeydown="if(event.key==='Enter')diagRun()" style="padding-right:24px">
+          <span onclick="gv2('d-onu','');S.diagOnu=null" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px" title="Очистить">✕</span>
+        </div>
+      </div>
+      <!-- SN search -->
+      <div class="fg" style="max-width:180px">
+        <label class="fl">Поиск по SN</label>
+        <div style="position:relative">
+          <input class="fc" id="d-sn" placeholder="ZTEGC1025A2C"
+            onkeydown="if(event.key==='Enter')diagSearchBySn()" style="padding-right:24px">
+          <span onclick="gv2('d-sn','')" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+        </div>
+      </div>
+      <!-- MAC search -->
+      <div class="fg" style="max-width:190px">
+        <label class="fl">Поиск по MAC</label>
+        <div style="position:relative">
+          <input class="fc" id="d-mac" placeholder="e4f1.4c6d.e3f8 / e4:f1:..."
+            onkeydown="if(event.key==='Enter')diagSearchByMac()" style="padding-right:24px">
+          <span onclick="gv2('d-mac','')" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+        </div>
+      </div>
+      <button class="btn bp" id="btn-diag" onclick="diagRun()" style="margin-top:14px">🔍 Диагностика</button>
+      <button class="btn bg bsm" id="btn-sn-search" onclick="diagSearchBySn()" style="margin-top:14px">🔍 SN</button>
+      <button class="btn bg bsm" id="btn-mac-search" onclick="diagSearchByMac()" style="margin-top:14px">🔍 MAC</button>
+      <button class="btn bg bsm" id="btn-diag-share" onclick="diagShare()" style="margin-top:14px" title="Скопировать ссылку на эту диагностику">🔗 Поделиться</button>
+
+    </div>
+  </div>
+
+  <!-- Tabs: ONU / PORT / OLT -->
+  <div class="stabs" id="diag-tabs">
+    <div class="stab act" id="dtab-onu"  onclick="diagTab('onu',this)">ONU</div>
+    <div class="stab"     id="dtab-port" onclick="diagTab('port',this)">PORT</div>
+    <div class="stab"     id="dtab-olt"  onclick="diagTab('olt',this)">OLT</div>
+    <div class="stab"     id="dtab-snmp" onclick="diagTab('snmp',this)">SNMP</div>
+  </div>
+
+  <!-- ══ ONU TAB ══ -->
+  <div id="dsub-onu" class="diag-sub">
+    <div class="g2">
+      <div>
+        <!-- Smart diagnostics summary -->
+        <div class="card h" id="d-smart-card" style="margin-bottom:10px">
+          <div class="ct">🧠 Умная диагностика
+            <button class="btn bg bsm bic" style="margin-left:auto" title="Копировать"
+              onclick="cpText(document.getElementById('d-smart-body').innerText)">📋</button>
+          </div>
+          <div id="d-smart-body" style="font-size:12px;line-height:1.8"></div>
+        </div>
+        <!-- Signals -->
+        <div class="card h" id="d-sig-card">
+          <div class="ct">📶 Оптика
+            <button class="btn bg bsm bic" id="btn-refresh-sig" onclick="refreshCard('signal')" title="Обновить">🔄</button>
+            <button class="btn bg bsm bic" style="margin-left:auto" onclick="cpText(diagSigsAll())" title="Копировать">📋</button>
+          </div>
+          <div id="d-sigs"></div>
+        </div>
+
+        <!-- MACs -->
+        <div class="card h" id="d-mac-card">
+          <div class="ct">🖧 MAC-адреса
+            <button class="btn bg bsm bic" id="btn-refresh-mac" onclick="refreshCard('mac')" title="Обновить">🔄</button>
+            <button class="btn bg bsm bic" style="margin-left:auto" onclick="cpText(diagMacsText())">📋 все</button>
+          </div>
+          <div class="tw"><table><thead><tr><th>MAC</th><th>VLAN</th><th>Вендор</th><th></th></tr></thead>
+          <tbody id="d-mac-tbody"></tbody></table></div>
+        </div>
+
+        <!-- ETH interfaces — collapsible per-port -->
+        <div class="card h" id="d-eth-card">
+          <div class="ct">🔌 Ethernet интерфейсы
+            <button class="btn bg bsm bic" id="btn-refresh-eth" onclick="refreshCard('eth')" title="Обновить" style="margin-left:auto">🔄</button>
+          </div>
+          <div id="d-eth-content"></div>
+        </div>
+
+        <!-- ONU actions -->
+        <div class="card h" id="d-act-card">
+          <div class="ct">⚡ Действия ONU</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px">
+            <button class="btn bg bsm" onclick="diagOnuConfig()">📄 ONU Config</button>
+            <button class="btn bg bsm" onclick="diagIfaceConfig()">📄 Iface Config</button>
+            <button class="btn bg bsm" id="btn-onu-iface-stats" onclick="diagONUInterface()">📊 Int Stats</button>
+            <button class="btn bw bsm" onclick="showFlapModal()">⚡ Flap ETH</button>
+            <button class="btn bg bsm" onclick="diagAct('reboot')">♻️ Reboot</button>
+            <button class="btn bg bsm" onclick="diagAct('disable_onu')">🔴 Disable ONU</button>
+            <button class="btn bok bsm" onclick="diagAct('enable_onu')">🟢 Enable ONU</button>
+            <button class="btn bg bsm" onclick="diagAct('shutdown_onu')">⛔ Shutdown ONU</button>
+            <button class="btn bok bsm" onclick="diagAct('no_shutdown_onu')">✅ No shutdown ONU</button>
+            <button class="btn be bsm" onclick="diagAct('delete')">🗑️ Удалить ONU</button>
+            <button class="btn bw bsm" onclick="diagOpenEditCfg()" title="Изменить interface / pon-onu-mng">✏️ Изменить конфиг</button>
+          </div>
+        </div>
+
+        <!-- Edit interface / pon-onu-mng commands -->
+        <div class="card h" id="d-edit-cfg-card">
+          <div class="ct">
+            ✏️ Изменить конфигурацию ONU
+            <span id="d-edit-cfg-onu" style="color:var(--acc);font-size:11px;margin-left:6px"></span>
+            <button class="btn bw bsm bic" style="margin-left:auto" onclick="hide('d-edit-cfg-card')" title="Свернуть">✕</button>
+          </div>
+          <div style="font-size:11px;color:var(--txt3);margin-bottom:8px">
+            Команды выполняются внутри соответствующей секции. Секции из профиля (<code>==Configured by profile==</code>) не редактируются и при загрузке исключаются.
+          </div>
+          <div class="fg" style="margin-bottom:6px">
+            <label class="fl" style="font-size:11px">interface <span id="d-edit-iface-label" style="color:var(--acc)"></span></label>
+            <textarea class="fc" id="d-edit-iface-cmds" rows="4"
+              style="font-family:monospace;font-size:11px"
+              placeholder="service-port 1 vport 1 user-vlan 1401 vlan 1401&#10;..."></textarea>
+          </div>
+          <div class="fg" style="margin-bottom:8px">
+            <label class="fl" style="font-size:11px">pon-onu-mng <span id="d-edit-pon-label" style="color:var(--acc)"></span></label>
+            <textarea class="fc" id="d-edit-pon-cmds" rows="4"
+              style="font-family:monospace;font-size:11px"
+              placeholder="service gemport 1&#10;vlan port eth_0/1 mode tag vlan 1401&#10;..."></textarea>
+          </div>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <label style="font-size:11px;display:flex;align-items:center;gap:4px;cursor:pointer">
+              <input type="checkbox" id="d-edit-cfg-write"> записать в память (write)
+            </label>
+            <button class="btn bg bsm" onclick="diagApplyEditCfg()">▶ Применить</button>
+            <button class="btn bw bsm" onclick="diagLoadCurrentCfg()">📥 Загрузить текущий</button>
+          </div>
+          <div id="d-edit-cfg-status" style="font-size:11px;min-height:18px;margin-top:6px;color:var(--txt2)"></div>
+        </div>
+        <div class="card h" id="d-onu-stats-card">
+          <div class="ct">📊 Статистика интерфейса ONU
+            <button class="btn bg bsm bic" style="margin-left:auto"
+              onclick="diagONUInterface()">🔄</button>
+          </div>
+          <div class="dg" id="d-onu-stats-content"></div>
+          <div class="term" id="d-term-onu" style="margin-top:8px;max-height:120px"></div>
+        </div>
+      </div>
+
+      <div>
+        <!-- ONU detail-info -->
+        <div class="card h" id="d-info-card">
+          <div class="ct">📋 ONU Detail-info
+            <button class="btn bg bsm bic" id="btn-refresh-info" onclick="refreshCard('info')" title="Обновить">🔄</button>
+            <button class="btn bg bsm" style="margin-left:auto" onclick="cpText(diagInfoText())">📋</button>
+          </div>
+          <div class="dg" id="d-info-grid"></div>
+        </div>
+        <!-- Auth history -->
+        <div class="card h" id="d-hist-card">
+          <div class="ct">📅 История авторизации
+            <button class="btn bg bsm bic" id="btn-refresh-hist" onclick="refreshCard('info')" title="Обновить (вместе с Detail-info)" style="margin-left:auto">🔄</button>
+            <button class="btn bg bsm bic" onclick="cpText(document.getElementById('d-hist-tbody').innerText)" title="Копировать">📋</button>
+          </div>
+          <div class="tw"><table><thead><tr><th>#</th><th>AuthpassTime</th><th>OfflineTime</th><th>Причина</th></tr></thead>
+          <tbody id="d-hist-tbody"></tbody></table></div>
+        </div>
+        <!-- Terminal -->
+        <div class="card">
+          <div class="ct">🖥️ Вывод
+            <button class="btn bg bsm bic" style="margin-left:auto" onclick="cpText(document.getElementById('d-term').textContent)">📋</button>
+          </div>
+          <div class="term" id="d-term">Выберите OLT и ONU, нажмите Диагностика...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══ PORT TAB ══ -->
+  <div id="dsub-port" class="diag-sub h">
+    <div class="g2">
+      <div>
+        <div class="card">
+          <div class="ct">📡 Порт OLT <span id="d-port-label" style="color:var(--acc);font-size:11px"></span></div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px">
+            <button class="btn bg bsm" onclick="diagPortState()">📊 Состояние ONU</button>
+            <button class="btn bg bsm" onclick="diagPortSignals()">📶 Сигналы RX</button>
+            <button class="btn bg bsm" onclick="diagPortInterface()">📈 Port Stats</button>
+            <button class="btn be bsm" onclick="diagAct('shutdown')">🔴 Shutdown порт</button>
+            <button class="btn bok bsm" onclick="diagAct('enable')">🟢 Enable порт</button>
+            <button class="btn bg bsm" onclick="diagAct('reset')">🔄 Reset порт</button>
+          </div>
+        </div>
+
+        <!-- Port signals table -->
+        <div class="card h" id="d-port-sigs-card">
+          <div class="ct">📶 RX сигналы всех ONU на порту
+            <label class="chk-row" style="margin-left:10px;font-size:11px;font-weight:normal">
+              <input type="checkbox" id="d-port-sigs-filter" onchange="renderPortSigsTable()"> только &gt;31 dB
+            </label>
+            <label class="chk-row" style="margin-left:10px;font-size:11px;font-weight:normal">
+              <input type="checkbox" id="d-port-sigs-hide-na" onchange="renderPortSigsTable()"> скрыть n/a
+            </label>
+            <button class="btn bg bsm bic" style="margin-left:auto" onclick="cpPortSigs()" title="Копировать сигналы">📋</button>
+            <button class="btn bg bsm bic" onclick="cpPortSigsAddr()" title="Копировать с адресами">📋+📍</button>
+            <button class="btn bg bsm bic" onclick="cpPortSigsIfaceRx()" title="Копировать iface + RX + адрес">📋📍</button>
+            <button class="btn bg bsm bic" onclick="cpPortSigsLoginsOnly()" title="Копировать только логины">👤</button>
+          </div>
+          <div class="tw" style="max-height:300px;overflow-y:auto">
+            <table><thead><tr><th>ONU</th><th>RX, dBm</th><th>Уровень</th></tr></thead>
+            <tbody id="d-port-sigs-tbody"></tbody></table>
+          </div>
+        </div>
+
+        <!-- Port state table -->
+        <div class="card h" id="d-port-state-card">
+          <div class="ct">
+            📊 Состояние ONU на порту
+            <!-- Filter controls -->
+            <select id="d-port-filter" class="fc" style="width:110px;padding:3px 6px;margin-left:6px" onchange="diagPortStateFilter()">
+              <option value="all">Все</option>
+              <option value="working">working</option>
+              <option value="LOS">LOS</option>
+              <option value="DyingGasp">DyingGasp</option>
+              <option value="OffLine">OffLine</option>
+              <option value="offline_any">Любой offline</option>
+              <option value="Logging">Logging</option>
+              <option value="SyncMib">SyncMib</option>
+              <option value="problem_any">⚠️ Все проблемные</option>
+              <option value="disable">Disabled</option>
+            </select>
+            <button class="btn bw bsm" id="btn-port-time" onclick="diagPortStateTime()" title="Узнать время последнего online для отображённых offline ONU">🕐 Время</button>
+            <button class="btn bg bsm bic" onclick="cpPortStateLoginsOnly()" title="Копировать только логины">👤</button>
+            <button class="btn bg bsm bic" onclick="cpPortStateLogins()" title="Копировать с логинами">📋👤</button>
+          </div>
+          <!-- Time filter controls (shown after fetching offline times) -->
+          <div class="h" id="d-time-filter-wrap" style="font-size:11px;color:var(--txt3);margin:4px 0 6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <span style="color:var(--txt2)">🕐 Показать</span>
+            <button class="btn bg bsm" id="btn-time-filter-prev" onclick="portTimeFilterStep(-1)">◀ раньше</button>
+            <span id="d-time-filter-label" style="min-width:120px;text-align:center;color:var(--acc)">все</span>
+            <button class="btn bg bsm" id="btn-time-filter-next" onclick="portTimeFilterStep(1)">позже ▶</button>
+            <button class="btn be bsm h" id="btn-time-filter-clear" onclick="portTimeFilterClear()" title="Сбросить фильтр">✕</button>
+          </div>
+          <div id="d-port-state-summary" style="font-size:11px;color:var(--txt3);margin-bottom:6px"></div>
+          <div style="display:flex;gap:6px;margin-bottom:6px;flex-wrap:wrap">
+            <button class="btn bg bsm bic" id="btn-port-state-copy" title="Копировать состояние">📋</button>
+            <button class="btn bg bsm bic" id="btn-port-state-copy-addr" title="Копировать с адресами">📋+📍</button>
+            <button class="btn bg bsm bic" id="btn-port-state-copy-lead" title="Скопировать: лид адрес">📍</button>
+            <button class="btn be bsm" id="btn-port-del-sel" onclick="portDeleteSelected()" title="Удалить выбранные ONU с порта">🗑 Удалить выбранные</button>
+          </div>
+          <div class="tw" style="max-height:300px;overflow-y:auto">
+            <table><thead><tr>
+              <th><input type="checkbox" id="d-port-select-all" onchange="portSelectAll(this)"></th>
+              <th>Index</th><th>Admin</th><th>OMCC</th><th>Phase</th><th>SN</th><th id="d-port-time-hdr" class="h">Last Online</th>
+            </tr></thead>
+            <tbody id="d-port-state-tbody"></tbody></table>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <!-- Port interface stats -->
+        <div class="card h" id="d-port-stats-card">
+          <div class="ct">📈 Статистика порта OLT</div>
+          <div id="d-port-stats-content"></div>
+        </div>
+        <div class="card">
+          <div class="ct">🖥️ Вывод
+            <button class="btn bg bsm bic" style="margin-left:auto" onclick="cpText(document.getElementById('d-term-port').textContent)">📋</button>
+          </div>
+          <div class="term" id="d-term-port">Переключитесь сюда после диагностики ONU...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══ OLT TAB ══ -->
+  <div id="dsub-olt" class="diag-sub h">
+    <div class="g2">
+      <div>
+        <div class="card">
+          <div class="ct">🖥️ OLT команды</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px">
+            <button class="btn bg bsm" onclick="diagOltClock('show')">🕐 Show Clock</button>
+            <button class="btn bg bsm" onclick="diagOltClock('set')">🕐 Set Clock</button>
+            <button class="btn bg bsm" onclick="diagOltUptime()">⏱️ Uptime</button>
+            <button class="btn bg bsm" id="btn-olt-signals" onclick="diagOltSignals()">📶 OLT TX Signals</button>
+            <button class="btn bok bsm" onclick="diagAct('save')">💾 Write all</button>
+          </div>
+        </div>
+
+        <!-- OLT TX signals -->
+        <div class="card h" id="d-olt-sigs-card">
+          <div class="ct">📶 OLT TX сигналы</div>
+          <div class="tw" style="max-height:300px;overflow-y:auto">
+            <table><thead><tr><th>Порт</th><th>TX, dBm</th><th>Уровень</th></tr></thead>
+            <tbody id="d-olt-sigs-tbody"></tbody></table>
+          </div>
+        </div>
+
+        <!-- Global ONU state -->
+        <div class="card">
+          <div class="ct">
+            📊 Все ONU на OLT
+            <button class="btn bg bsm" id="btn-olt-state" onclick="diagOltStateAll()">🔄 Загрузить</button>
+            <select id="d-olt-filter" class="fc" style="width:110px;padding:3px 6px" onchange="diagOltStateFilter()">
+              <option value="all">Все</option>
+              <option value="working">working</option>
+              <option value="LOS">LOS</option>
+              <option value="DyingGasp">DyingGasp</option>
+              <option value="OffLine">OffLine</option>
+              <option value="offline_any">Любой offline</option>
+              <option value="Logging">Logging</option>
+              <option value="SyncMib">SyncMib</option>
+              <option value="problem_any">⚠️ Все проблемные</option>
+              <option value="disable">Disabled</option>
+            </select>
+            <button class="btn bw bsm" id="btn-olt-state-time" onclick="diagOltStateTime()" title="Время последнего онлайна для оффлайн ONU">⏱ +Время</button>
+            <button class="btn bg bsm bic" onclick="oltStateCopyLoginsOnly()" title="Копировать логины из справочника">👤</button>
+            <button class="btn bg bsm bic" onclick="oltStateCopyWithAddr()" title="Копировать с адресами из справочника">📋+📍</button>
+          </div>
+          <input class="fc" id="d-olt-state-search" placeholder="🔍 поиск по index / SN / phase..." style="width:100%;margin-bottom:6px;font-size:11px" oninput="diagOltStateFilter()">
+          <div id="d-olt-state-summary" style="font-size:11px;color:var(--txt3);margin-bottom:6px"></div>
+          <div class="tw" style="max-height:380px;overflow-y:auto">
+            <table><thead><tr><th>Index</th><th>Admin</th><th>OMCC</th><th>Phase</th><th>SN</th><th id="d-olt-time-th" class="h">Last Online</th></tr></thead>
+            <tbody id="d-olt-state-tbody"></tbody></table>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div class="card">
+          <div class="ct">🖥️ Вывод
+            <button class="btn bg bsm bic" style="margin-left:auto" onclick="cpText(document.getElementById('d-term-olt').textContent)">📋</button>
+          </div>
+          <div class="term" id="d-term-olt">Выберите OLT и выполните команду...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ══ SNMP ══ -->
+  <div id="dsub-snmp" class="diag-sub h">
+    <div class="card">
+      <div class="ct">SNMP — <span id="snmp-host" style="color:var(--acc);font-weight:normal"></span></div>
+      <div class="fr" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center">
+        <button class="btn bg bsm" id="btn-snmp-sys"
+          onclick="snmpSysInfo()">🖥 Системная информация</button>
+        <button class="btn bp bsm" id="btn-snmp-ifaces"
+          onclick="snmpInterfaces()">📊 Интерфейсы + трафик</button>
+        <div class="fg" style="max-width:130px">
+          <label class="fl">Интервал, с</label>
+          <input type="number" class="fc" id="snmp-interval" value="5" min="3" max="30" step="1">
+        </div>
+      </div>
+      <!-- OID debug walk -->
+      <div style="margin-bottom:10px">
+        <div class="fr" style="gap:6px;align-items:flex-end">
+          <div class="fg">
+            <label class="fl">OID walk (отладка)</label>
+            <input class="fc mono" id="snmp-debug-oid"
+              placeholder="1.3.6.1.4.1.3902.1012.3.50.20.1"
+              style="font-size:11px">
+          </div>
+          <button class="btn bg bsm" id="btn-snmp-walk" onclick="snmpWalkDebug()">🔍 Walk</button>
+        </div>
+        <div class="h" id="snmp-walk-result"
+          style="margin-top:6px;max-height:200px;overflow-y:auto;
+                 background:var(--s3);border-radius:6px;padding:8px;font-size:10px;font-family:monospace">
+        </div>
+      </div>
+
+      <!-- sysinfo strip -->
+      <div class="h" id="snmp-sysinfo-card"
+        style="background:var(--s3);border-radius:6px;padding:8px 10px;font-size:11px;margin-bottom:10px"></div>
+      <!-- combined table -->
+      <div class="h" id="snmp-ifaces-wrap">
+        <div class="tw" style="max-height:480px;overflow-y:auto">
+          <table><thead><tr>
+            <th>Интерфейс</th><th>Описание</th>
+            <th>Статус</th><th>Скорость</th>
+            <th>↓ Вх.</th><th>↓ %</th>
+            <th>↑ Исх.</th><th>↑ %</th>
+          </tr></thead>
+          <tbody id="snmp-ifaces-tbody"></tbody>
+        </table></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ REG ═══ -->
+<div class="panel" id="p-reg">
+  <div class="sh"><div class="st">Регистрация ONU</div></div>
+  <div class="g2">
+    <div>
+      <div class="card">
+        <div class="ct">OLT</div>
+        <div class="fg" style="margin-bottom:9px">
+          <label class="fl">OLT</label>
+          <div style="position:relative">
+            <input class="fc" id="r-olt-search" placeholder="Поиск OLT..."
+              oninput="regOltSearch(this.value)"
+              style="padding-right:24px">
+            <span onclick="regOltSearchClear()" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+          </div>
+          <div id="r-olt-dropdown" class="h" style="position:absolute;z-index:100;background:var(--s2);border:1px solid var(--b1);border-radius:6px;max-height:200px;overflow-y:auto;width:220px;margin-top:2px"></div>
+          <select class="fc h" id="r-olt"></select>
+        </div>
+        <button class="btn bg bsm" id="btn-r-uncfg" onclick="regUncfg()">🔄 Незарег. ONU</button>
+      </div>
+      <div class="card h" id="r-uncfg-card">
+        <div class="ct">Незарегистрированные</div>
+        <div class="tw" style="max-height:260px;overflow-y:auto">
+          <table><thead><tr><th>Порт</th><th>SN</th><th>Модель</th><th>Тип</th><th></th></tr></thead>
+          <tbody id="r-uncfg-tbody"></tbody></table>
+        </div>
+      </div>
+    </div>
+    <div>
+      <div class="card">
+        <div class="ct">Параметры</div>
+
+        <!-- Replace SN block -->
+        <div style="background:var(--s3);border:1px solid var(--b1);border-radius:6px;padding:8px;margin-bottom:9px">
+          <div style="font-size:10px;color:var(--txt2);margin-bottom:6px">🔄 Замена ONU — удалить старую, зарегистрировать новую на том же лиде</div>
+          <div class="fr">
+            <div class="fg">
+              <label class="fl">SN старой ONU</label>
+              <div style="position:relative">
+                <input class="fc" id="r-replace-sn" placeholder="ZTEGC0XXXXXX"
+                  onkeydown="if(event.key==='Enter')regCheckReplace()"
+                  style="padding-right:24px">
+                <span onclick="gv2('r-replace-sn','');regReplaceClear()"
+                  style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+              </div>
+            </div>
+            <button class="btn bg bsm" id="btn-r-replace-check" onclick="regCheckReplace()"
+              style="margin-top:14px">🔍 Найти</button>
+          </div>
+          <div class="h" id="r-replace-status" style="margin-top:6px;font-size:11px;padding:6px 8px;border-radius:5px;background:var(--s2)"></div>
+        </div>
+
+        <div class="fr" style="margin-bottom:9px">
+          <div class="fg"><label class="fl">OLT порт</label>
+            <input class="fc" id="r-port" placeholder="gpon-olt_1/5/3"
+              oninput="regPortChanged()" onblur="regFreeLead()"></div>
+          <button class="btn bg bsm" id="btn-r-lead" onclick="regFreeLead()" title="Свободный лид" style="margin-top:14px">🎯</button>
+          <button class="btn bg bsm" id="btn-r-profiles" onclick="regLoadProfiles()" title="Загрузить профили с OLT" style="margin-top:14px">📋</button>
+        </div>
+        <div class="fr" style="margin-bottom:9px">
+          <div class="fg"><label class="fl">Serial Number</label>
+            <input class="fc" id="r-sn" placeholder="ZTEG12345678"
+              oninput="regSnChanged()"></div>
+          <div class="fg" style="max-width:80px"><label class="fl">Лид</label>
+            <input class="fc" id="r-lead" type="number" min="1" max="128" placeholder="1"></div>
+        </div>
+        <div class="fr" style="margin-bottom:9px">
+          <div class="fg"><label class="fl">Тип ONU <span id="r-type-hint" style="color:var(--txt3);font-size:9px"></span></label>
+            <input class="fc" id="r-type" placeholder="ZTE-F660 / 1ETH-bridge" oninput="regUpdatePreview()"></div>
+          <div class="fg"><label class="fl">VLAN (default)</label>
+            <input class="fc" id="r-vlan" placeholder="100" oninput="_regClearEdited();regUpdatePreview()"></div>
+        </div>
+        <div class="fg" style="margin-bottom:9px">
+          <label class="fl">Описание ONU <span style="color:var(--txt3);font-size:9px">— необязательно, запишется в description</span></label>
+          <input class="fc" id="r-description" placeholder="Иванов Иван 15553159" oninput="regUpdatePreview()">
+        </div>
+        <div class="fg" style="margin-bottom:9px">
+          <label class="fl">Service Profile
+            <span style="color:var(--txt3);font-size:9px">— пусто = simple (без remote)</span>
+          </label>
+          <select class="fc" id="r-profile" onchange="regVlanFromProfile();_regClearEdited();regUpdatePreview()">
+            <option value="">simple (без remote профиля)</option>
+          </select>
+        </div>
+        <!-- VLAN per port (4-port ONU) -->
+        <div style="margin-bottom:9px">
+          <label class="chk-row" style="margin-bottom:7px"><input type="checkbox" id="r-4port" onchange="toggle4port()"> 4-портовая ONU (VLAN на порт)</label>
+          <div class="h g2" id="r-4port-div" style="gap:7px">
+            <div class="fg"><label class="fl">eth1 VLAN</label><input class="fc bsm" id="r-eth1" placeholder="100"></div>
+            <div class="fg"><label class="fl">eth2 VLAN</label><input class="fc bsm" id="r-eth2" placeholder=""></div>
+            <div class="fg"><label class="fl">eth3 VLAN</label><input class="fc bsm" id="r-eth3" placeholder=""></div>
+            <div class="fg"><label class="fl">eth4 VLAN</label><input class="fc bsm" id="r-eth4" placeholder=""></div>
+          </div>
+        </div>
+        <!-- GEM services -->
+        <div style="margin-bottom:12px">
+          <label class="chk-row" style="margin-bottom:7px"><input type="checkbox" id="r-gem" onchange="toggleGem()"> GEM-сервисы (мультисервис)</label>
+          <div class="h" id="r-gem-div">
+            <div id="r-gem-rows"></div>
+            <button class="btn bg bsm" onclick="addGemRow()" style="margin-top:6px">+ Сервис</button>
+          </div>
+        </div>
+        <div class="fr" style="gap:6px">
+          <button class="btn bok" id="btn-r-reg" onclick="regDo()">✅ Зарегистрировать</button>
+
+        </div>
+        <!-- interface / pon-onu-mng command preview (collapsible) -->
+        <div style="margin-top:10px">
+          <details style="margin-bottom:6px">
+            <summary style="cursor:pointer;font-size:11px;color:var(--txt3);user-select:none;padding:4px 0">
+              ▶ <b style="color:var(--txt2)">interface</b>
+              <span id="r-iface-summary" style="color:var(--acc);margin-left:4px;font-size:10px"></span>
+              <span id="r-iface-edited" style="color:var(--warn);font-size:9px;margin-left:6px"></span>
+            </summary>
+            <textarea class="fc" id="r-iface-cmds" rows="5"
+              style="font-family:monospace;font-size:11px;resize:vertical;margin-top:4px"
+              oninput="_regMarkEdited(this);document.getElementById('r-iface-edited').textContent='✏ изменено'"></textarea>
+          </details>
+          <details style="margin-bottom:6px">
+            <summary style="cursor:pointer;font-size:11px;color:var(--txt3);user-select:none;padding:4px 0">
+              ▶ <b style="color:var(--txt2)">pon-onu-mng</b>
+              <span id="r-ponmng-summary" style="color:var(--acc);margin-left:4px;font-size:10px"></span>
+              <span id="r-ponmng-edited" style="color:var(--warn);font-size:9px;margin-left:6px"></span>
+            </summary>
+            <textarea class="fc" id="r-ponmng-cmds" rows="5"
+              style="font-family:monospace;font-size:11px;resize:vertical;margin-top:4px"
+              oninput="_regMarkEdited(this);document.getElementById('r-ponmng-edited').textContent='✏ изменено'"></textarea>
+          </details>
+          <button class="btn bg bsm" style="margin-top:2px" onclick="_regClearEdited()">↩ Сбросить правки</button>
+        </div>
+      </div>
+      <div class="h" id="r-post-actions"></div>
+      <div class="card h" id="r-sig-card">
+        <div class="ct">📶 Сигнал <span id="r-sig-st" style="font-size:10px;color:var(--txt3)"></span></div>
+        <div id="r-sigs"></div>
+        <div style="margin-top:6px;font-size:10px;color:var(--txt3)" id="r-sig-hint"></div>
+      </div>
+      <div class="card">
+        <div class="ct">🖥️ Лог</div>
+        <div class="term" id="r-term">Готов...</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ COPY ═══ -->
+<div class="panel" id="p-copy">
+  <div class="sh"><div class="st">Перенос ONU</div><div class="ss">Чтение → редактирование → запись</div></div>
+  <div class="g2">
+    <div>
+      <div class="card">
+        <div class="ct">📥 Источник</div>
+
+        <!-- OLT выбор -->
+        <div class="fg" style="margin-bottom:9px"><label class="fl">OLT</label>
+          <div style="position:relative">
+            <input class="fc" id="cp-s-olt-search" placeholder="Поиск OLT..."
+              oninput="cpOltSearch('s',this.value)" style="padding-right:24px">
+            <span onclick="cpOltClear('s')" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+          </div>
+          <div id="cp-s-olt-dropdown" class="h" style="position:absolute;z-index:100;background:var(--s2);border:1px solid var(--b1);border-radius:6px;max-height:200px;overflow-y:auto;width:220px;margin-top:2px"></div>
+          <select class="fc h" id="cp-s-olt"></select>
+        </div>
+
+        <!-- Режим -->
+        <div style="display:flex;gap:10px;margin-bottom:10px;font-size:11px">
+          <label style="cursor:pointer;display:flex;align-items:center;gap:5px">
+            <input type="radio" name="cp-mode" value="sn" checked onchange="cpModeChange(this.value)">
+            По серийным номерам
+          </label>
+          <label style="cursor:pointer;display:flex;align-items:center;gap:5px">
+            <input type="radio" name="cp-mode" value="port" onchange="cpModeChange(this.value)">
+            Весь порт
+          </label>
+        </div>
+
+        <!-- Режим SN -->
+        <div id="cp-mode-sn">
+          <label class="fl" style="margin-bottom:4px">Серийные номера (по одному на строку)</label>
+          <textarea class="fc" id="cp-s-sns-area" rows="8"
+            placeholder="ZTEGC1025A2C&#10;HWTC12345678&#10;GPON00AABBCC"
+            style="font-family:monospace;font-size:11px;resize:vertical"></textarea>
+          <div style="display:flex;gap:6px;margin-top:5px;flex-wrap:wrap">
+            <button class="btn bg bsm" onclick="cpPasteSnFromClipboard()">📋 Вставить из буфера</button>
+            <button class="btn be bsm" onclick="document.getElementById('cp-s-sns-area').value=''">✕ Очистить</button>
+          </div>
+          <!-- Источник конфигурации -->
+          <div style="margin-top:10px;padding:8px;background:var(--s3);border-radius:6px">
+            <div style="font-size:10px;color:var(--txt2);margin-bottom:6px">📦 Источник конфигурации:</div>
+            <div style="display:flex;gap:12px;font-size:11px">
+              <label style="cursor:pointer;display:flex;align-items:center;gap:5px">
+                <input type="radio" name="cp-src" value="telnet" checked onchange="cpSrcChange(this.value)">
+                Живой OLT (telnet)
+              </label>
+              <label style="cursor:pointer;display:flex;align-items:center;gap:5px" title="Берёт конфиг из кэша Oxidized — не требует подключения к OLT">
+                <input type="radio" name="cp-src" value="oxidized" onchange="cpSrcChange(this.value)">
+                Oxidized (кэш)
+              </label>
+            </div>
+            <!-- Telnet: OLT select -->
+            <div id="cp-src-telnet" style="margin-top:8px"></div>
+            <!-- Oxidized note -->
+            <div id="cp-src-oxidized" class="h" style="margin-top:6px;font-size:10px;color:var(--txt3)">
+              ⚡ Конфиг берётся из Oxidized без подключения к OLT.
+              Убедитесь что кэш актуален (Oxidized → 🔄 Синхронизировать).
+            </div>
+          </div>
+        </div>
+
+        <!-- Режим Порт -->
+        <div id="cp-mode-port" class="h">
+          <div class="fg" style="margin-bottom:7px"><label class="fl">Порт источник</label>
+            <input class="fc" id="cp-s-port" placeholder="gpon-olt_1/5/3"></div>
+          <div style="font-size:11px;margin-bottom:5px;color:var(--txt2)">Фильтр ONU:</div>
+          <div style="display:flex;gap:12px;font-size:11px;margin-bottom:10px">
+            <label style="cursor:pointer;display:flex;align-items:center;gap:5px">
+              <input type="radio" name="cp-phase" value="all" checked> Все
+            </label>
+            <label style="cursor:pointer;display:flex;align-items:center;gap:5px">
+              <input type="radio" name="cp-phase" value="not_working"> Только не working
+            </label>
+          </div>
+          <!-- Источник конфигурации для порта -->
+          <div style="padding:8px;background:var(--s3);border-radius:6px">
+            <div style="font-size:10px;color:var(--txt2);margin-bottom:6px">📦 Источник конфигурации ONU:</div>
+            <div style="display:flex;gap:12px;font-size:11px">
+              <label style="cursor:pointer;display:flex;align-items:center;gap:5px">
+                <input type="radio" name="cp-port-src" value="telnet" checked onchange="cpPortSrcChange(this.value)">
+                Живой OLT (telnet)
+              </label>
+              <label style="cursor:pointer;display:flex;align-items:center;gap:5px"
+                title="Список ONU с live OLT (sh gpon onu state), конфиги из Oxidized">
+                <input type="radio" name="cp-port-src" value="oxidized" onchange="cpPortSrcChange(this.value)">
+                Конфиги из Oxidized
+              </label>
+            </div>
+            <div id="cp-port-oxd-note" class="h"
+              style="margin-top:6px;font-size:10px;color:var(--txt3)">
+              ⚡ Список ONU берётся с живого OLT (state), конфиги — из Oxidized.
+              Фаза определяется в реальном времени.
+            </div>
+          </div>
+        </div>
+
+        <button class="btn bp" id="btn-cp-read" onclick="copyRead()" style="margin-top:10px">📥 Прочитать</button>
+      </div>
+
+      <div class="card h" id="cp-list-card">
+        <div class="ct">ONU <span id="cp-cnt" class="badge binfo2"></span>
+          <button class="btn bg bsm" style="margin-left:auto" onclick="cpAllGlobVlan()">🎨 Сменить VLAN у всех</button>
+        </div>
+        <div class="tw" style="max-height:320px;overflow-y:auto">
+          <table><thead><tr><th><input type="checkbox" id="cp-all" onchange="cpCheckAll(this)"></th><th>ONU</th><th>SN</th><th>Тип</th><th>VLAN</th><th>✏️</th></tr></thead>
+          <tbody id="cp-tbody"></tbody></table>
+        </div>
+      </div>
+    </div>
+    <div>
+      <div class="card">
+        <div class="ct">📤 Цель</div>
+        <div class="fg" style="margin-bottom:9px"><label class="fl">OLT</label>
+          <div style="position:relative">
+            <input class="fc" id="cp-d-olt-search" placeholder="Поиск OLT..."
+              oninput="cpOltSearch('d',this.value)" style="padding-right:24px">
+            <span onclick="cpOltClear('d')" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+          </div>
+          <div id="cp-d-olt-dropdown" class="h" style="position:absolute;z-index:100;background:var(--s2);border:1px solid var(--b1);border-radius:6px;max-height:200px;overflow-y:auto;width:220px;margin-top:2px"></div>
+          <select class="fc h" id="cp-d-olt"></select>
+        </div>
+        <div class="fg" style="margin-bottom:9px"><label class="fl">Порт</label><input class="fc" id="cp-d-port" placeholder="gpon-olt_1/6/1"></div>
+        <div class="fg" style="margin-bottom:9px"><label class="fl">Оператор</label><input class="fc" id="cp-op" placeholder="Иванов И.И."></div>
+        <div class="fg" style="margin-bottom:9px"><label class="fl">Примечание</label><input class="fc" id="cp-notes" placeholder="замена карты..."></div>
+
+        <!-- VLAN replacement rules -->
+        <div style="background:var(--s3);border:1px solid var(--b1);border-radius:6px;padding:8px;margin-bottom:12px">
+          <div style="font-size:10px;color:var(--txt2);margin-bottom:6px">
+            🔀 Замена VLAN — только точное совпадение (100 не заменит 1001)
+          </div>
+          <div id="cp-vlan-rules"></div>
+          <button class="btn bg bsm" onclick="cpAddVlanRule()" style="margin-top:5px">+ Правило</button>
+        </div>
+
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn bp" id="btn-cp-write" onclick="copyWrite()">📤 Записать на OLT</button>
+          <button class="btn bg" onclick="copyGenCmds()">📋 Команды</button>
+        </div>
+      </div>
+      <div class="card h" id="cp-cmds-card">
+        <div class="ct">Команды <button class="btn bg bsm bic" style="margin-left:auto" onclick="cpText(document.getElementById('cp-cmds-term').textContent)">📋</button></div>
+        <div class="term" id="cp-cmds-term" style="max-height:160px"></div>
+      </div>
+      <div class="card"><div class="ct">🖥️ Лог</div><div class="term" id="cp-term">Готов...</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ INCIDENTS ═══ -->
+<div class="panel" id="p-inc">
+  <div class="sh"><div class="st">Аварии</div></div>
+  <div class="card"><div class="fr" style="align-items:center;gap:8px">
+    <button class="btn bw bsm" id="inc-tab-a" onclick="incTab(0)">Активные</button>
+    <button class="btn bg bsm" id="inc-tab-h" onclick="incTab(1)">Архив</button>
+    <button class="btn bg bsm" onclick="incLoad()" style="margin-left:auto">🔄</button>
+  </div></div>
+  <div id="inc-out"></div>
+  <div id="inc-card"></div>
+</div>
+
+<!-- ═══ ROGUE ═══ -->
+<div class="panel" id="p-rogue">
+  <div class="sh"><div class="st">Unconfigured ONU</div>
+            <button class="btn bg bsm bic" onclick="requestNotifPermission()" title="Включить уведомления о новых ONU">🔔</button></div>
+  <div class="card">
+    <div class="fr" style="align-items:center">
+      <div style="font-size:11px;color:var(--txt3)">Последняя проверка: <span id="rogue-last">—</span></div>
+      <span id="rogue-auto-lbl" style="font-size:11px;color:var(--txt3);margin-left:10px"></span>
+      <button class="btn bw" id="btn-rogue-check" onclick="rogueNow()" style="margin-left:auto">🔍 Проверить</button>
+    </div>
+  </div>
+  <div id="rogue-out"><div class="empty"><div class="ei">⚠️</div>Нажмите Проверить или включите авто в Настройках</div></div>
+</div>
+
+<!-- ═══ MIG ═══ -->
+<div class="panel" id="p-mig">
+  <div class="sh"><div class="st">Аудит</div></div>
+
+  <!-- Audit quick search — SN locate + reverse lookup -->
+  <div class="card" style="margin-bottom:0;border-bottom:none;border-radius:8px 8px 0 0">
+
+    <!-- SN → where is ONU now -->
+    <div class="fr" style="gap:8px;align-items:flex-end;margin-bottom:8px">
+      <div class="fg">
+        <label class="fl">🔍 Где ONU? (по серийному номеру)</label>
+        <div style="position:relative">
+          <input class="fc" id="audit-sn-search" placeholder="ZTEGC1025A2C"
+            onkeydown="if(event.key==='Enter')auditLocate()"
+            style="padding-right:24px">
+          <span onclick="gv2('audit-sn-search','');document.getElementById('audit-locate-result').classList.add('h')"
+            style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+        </div>
+      </div>
+      <button class="btn bp bsm" id="btn-audit-locate" onclick="auditLocate()" style="white-space:nowrap">🎯 Найти</button>
+    </div>
+    <div class="h" id="audit-locate-result" style="margin-bottom:10px;padding:10px;background:var(--s3);border-radius:6px;font-size:12px"></div>
+
+    <!-- OLT+port → what ONU was here, where did it go -->
+    <div style="border-top:1px solid var(--b1);padding-top:10px">
+      <div class="fr" style="gap:8px;align-items:flex-end">
+        <div class="fg">
+          <label class="fl">🔄 Что было на порту? (обратный поиск)</label>
+          <div style="position:relative">
+            <input class="fc" id="audit-rev-olt-search" placeholder="Поиск OLT..."
+              oninput="auditRevOltSearch(this.value)" style="padding-right:24px">
+            <span onclick="auditRevOltClear()"
+              style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+          </div>
+          <div id="audit-rev-olt-dropdown" class="h"
+            style="position:absolute;z-index:100;background:var(--s2);border:1px solid var(--b1);border-radius:6px;max-height:180px;overflow-y:auto;width:220px;margin-top:2px"></div>
+          <select class="fc h" id="audit-rev-olt"></select>
+        </div>
+        <div class="fg">
+          <label class="fl">Порт</label>
+          <input class="fc" id="audit-rev-port" placeholder="gpon-onu_1/1/1:1 или gpon-olt_1/1/1"
+            onkeydown="if(event.key==='Enter')auditReverse()">
+        </div>
+        <button class="btn bg bsm" id="btn-audit-reverse" onclick="auditReverse()" style="white-space:nowrap">🔄 Найти</button>
+      </div>
+      <div class="h" id="audit-reverse-result" style="margin-top:10px;padding:10px;background:var(--s3);border-radius:6px;font-size:12px"></div>
+    </div>
+
+  </div>
+
+  <div class="stabs" id="audit-tabs">
+    <div class="stab act" id="atab-reg" onclick="auditTab('reg',this)">Регистрации</div>
+    <div class="stab" id="atab-mig" onclick="auditTab('mig',this)">Переносы</div>
+    <div class="stab adm-only" id="atab-log" onclick="auditTab('log',this)">Журнал действий</div>
+  </div>
+
+  <!-- ══ РЕГИСТРАЦИИ ══ -->
+  <div id="asub-reg" class="audit-sub">
+    <div class="card">
+      <div class="fr" style="flex-wrap:wrap;gap:6px;align-items:flex-end">
+        <div class="fg" style="min-width:170px">
+          <label class="fl">Серийный номер</label>
+          <div style="position:relative">
+            <input class="fc" id="rf-sn" placeholder="ZTEGC1025A2C или часть"
+              oninput="regHistLoad(1)" style="padding-right:24px">
+            <span onclick="gv2('rf-sn','');regHistLoad(1)"
+              style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+          </div>
+        </div>
+        <div class="fg" style="min-width:120px">
+          <label class="fl">OLT</label>
+          <select class="fc" id="rf-olt" onchange="regHistLoad(1)">
+            <option value="">Все</option>
+          </select>
+        </div>
+        <div class="fg" style="min-width:105px">
+          <label class="fl">От</label>
+          <input type="date" class="fc" id="rf-df" onchange="regHistLoad(1)">
+        </div>
+        <div class="fg" style="min-width:105px">
+          <label class="fl">До</label>
+          <input type="date" class="fc" id="rf-dt" onchange="regHistLoad(1)">
+        </div>
+        <div class="fg" style="min-width:110px">
+          <label class="fl">Сигнал</label>
+          <select class="fc" id="rf-signal" onchange="regHistLoad(1)">
+            <option value="">Все</option>
+            <option value="ok">✅ Хороший (&gt;-28)</option>
+            <option value="warn">⚠️ Средний (-28..-31)</option>
+            <option value="bad">🔴 Плохой (&lt;-31)</option>
+            <option value="no">— Нет данных</option>
+          </select>
+        </div>
+        <button class="btn bg bsm" onclick="regHistReset()" title="Сбросить фильтры">✕</button>
+        <button class="btn bg bsm bic" style="margin-left:auto" title="Копировать историю"
+          onclick="cpText(document.getElementById('reg-hist-tbody').innerText)">📋</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="tw" style="overflow-x:auto">
+        <table><thead><tr>
+          <th>Дата</th><th>SN</th><th>OLT</th><th>ONU</th>
+          <th>Тип</th><th>VLAN</th><th>Описание</th><th>Сигнал RX</th><th>Оператор</th><th></th>
+        </tr></thead>
+        <tbody id="reg-hist-tbody"></tbody></table>
+      </div>
+      <div class="pag" id="reg-hist-pag"></div>
+      <div style="text-align:center;font-size:10px;color:var(--txt3);margin-top:5px" id="reg-hist-total"></div>
+    </div>
+  </div>
+
+  <!-- ══ ПЕРЕНОСЫ ══ -->
+  <div id="asub-mig" class="audit-sub h">
+    <div class="card">
+      <div class="fr" style="flex-wrap:wrap;gap:6px">
+        <div class="fg" style="min-width:150px"><label class="fl">Поиск</label>
+          <div style="position:relative">
+            <input class="fc" id="mf-s" placeholder="SN / порт / оператор"
+              oninput="migLoad(1)" style="padding-right:24px">
+            <span onclick="gv2('mf-s','');migLoad(1)"
+              style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+          </div>
+        </div>
+        <div class="fg" style="min-width:110px"><label class="fl">Откуда OLT</label>
+          <select class="fc" id="mf-src" onchange="migLoad(1)"><option value="">Все</option></select></div>
+        <div class="fg" style="min-width:110px"><label class="fl">Куда OLT</label>
+          <select class="fc" id="mf-dst" onchange="migLoad(1)"><option value="">Все</option></select></div>
+        <div class="fg" style="min-width:100px"><label class="fl">От</label>
+          <input type="date" class="fc" id="mf-df" onchange="migLoad(1)"></div>
+        <div class="fg" style="min-width:100px"><label class="fl">До</label>
+          <input type="date" class="fc" id="mf-dt" onchange="migLoad(1)"></div>
+        <button class="btn bg bsm" onclick="migReset()" style="margin-top:14px">✕</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="tw">
+        <table><thead><tr>
+          <th>Дата</th><th>SN</th><th>Откуда OLT</th><th>Откуда порт</th>
+          <th>→ OLT</th><th>→ Порт</th><th>Оператор</th><th>Примечание</th><th></th>
+        </tr></thead>
+        <tbody id="mig-tbody"></tbody></table>
+      </div>
+      <div class="pag" id="mig-pag"></div>
+      <div style="text-align:center;font-size:10px;color:var(--txt3);margin-top:5px" id="mig-total"></div>
+    </div>
+  </div>
+
+  <!-- ══ ЖУРНАЛ ДЕЙСТВИЙ ══ -->
+  <div id="asub-log" class="audit-sub h">
+    <div class="card">
+      <div class="fr" style="flex-wrap:wrap;gap:6px">
+        <div class="fg" style="min-width:150px"><label class="fl">Поиск</label>
+          <div style="position:relative">
+            <input class="fc" id="al-s" placeholder="ONU / OLT / действие"
+              oninput="auditLogLoad(1)" style="padding-right:24px">
+            <span onclick="gv2('al-s','');auditLogLoad(1)"
+              style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+          </div>
+        </div>
+        <div class="fg" style="min-width:110px"><label class="fl">Пользователь</label>
+          <input class="fc" id="al-u" placeholder="admin" oninput="auditLogLoad(1)"></div>
+        <button class="btn bg bsm" onclick="gv2('al-s','');gv2('al-u','');auditLogLoad(1)" style="margin-top:14px">✕</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="tw">
+        <table><thead><tr>
+          <th>Дата</th><th>Пользователь</th><th>Действие</th>
+          <th>OLT</th><th>Детали</th><th>Результат</th>
+        </tr></thead>
+        <tbody id="audit-log-tbody"></tbody></table>
+      </div>
+      <div class="pag" id="audit-log-pag"></div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ SETTINGS ═══ -->
+<div class="panel" id="p-cfg">
+  <div class="sh"><div class="st">Настройки</div></div>
+  <div class="stabs">
+    <div class="stab act" onclick="cfgTab('bras',this)">BRAS</div>
+    <div class="stab" onclick="cfgTab('olt',this)">OLT / Алиасы</div>
+    <div class="stab" onclick="cfgTab('rogue-c',this)">Unconfigured ONU</div>
+    <div class="stab" onclick="cfgTab('pools',this)">Соединения</div>
+    <div class="stab" onclick="cfgTab('zabbix',this)">Zabbix</div>
+    <div class="stab" onclick="cfgTab('esb',this)">ESB</div>
+    <div class="stab" onclick="cfgTab('inc',this)">Аварии</div>
+    <div class="stab" onclick="cfgTab('apikeys',this)">API ключи</div>
+    <div class="stab" onclick="cfgTab('oxidized',this)">Oxidized</div>
+    <div class="stab" onclick="cfgTab('onu-map',this)">ONU маппинг</div>
+    <div class="stab" onclick="cfgTab('addrbook',this);addrBookLoad()">Адр. книга</div>
+  </div>
+  <div id="cfg-bras" class="cfg-sub">
+    <div class="card"><div class="ct">BRAS-серверы</div>
+      <div id="bras-cfg"></div>
+      <button class="btn bg bsm" style="margin-top:9px" onclick="addBrasCfg()">+ BRAS</button>
+    </div>
+  </div>
+  <div id="cfg-olt" class="cfg-sub h">
+    <div class="card"><div class="ct">Учётные данные OLT</div>
+      <div class="fr">
+        <div class="fg"><label class="fl">Логин</label><input class="fc" id="c-ou" placeholder="admin"></div>
+        <div class="fg"><label class="fl">Пароль</label><input class="fc" type="password" id="c-op"></div>
+        <div class="fg"><label class="fl">SNMP Community</label><input class="fc" id="c-oc" placeholder="public"></div>
+      </div>
+    </div>
+    <div class="card"><div class="ct">Пороги сигнала GPON</div>
+      <div style="font-size:10px;color:var(--txt3);margin-bottom:8px">
+        Затухание = OLT TX − ONU RX (чем больше — тем хуже линия).
+        ONU RX — абсолютный уровень сигнала на приёмнике OLT.
+      </div>
+      <div class="fr">
+        <div class="fg" style="max-width:200px">
+          <label class="fl">⚠️ Затухание жёлтый, dB</label>
+          <input class="fc" type="number" id="c-atten-warn" min="1" max="50" step="0.5" placeholder="28">
+        </div>
+        <div class="fg" style="max-width:200px">
+          <label class="fl">🔴 Затухание красный, dB</label>
+          <input class="fc" type="number" id="c-atten-err" min="1" max="50" step="0.5" placeholder="31">
+        </div>
+        <div class="fg" style="max-width:200px">
+          <label class="fl">⚠️ ONU RX жёлтый, dBm</label>
+          <input class="fc" type="number" id="c-rx-warn" min="-50" max="0" step="0.5" placeholder="-25">
+        </div>
+        <div class="fg" style="max-width:200px">
+          <label class="fl">🔴 ONU RX красный, dBm</label>
+          <input class="fc" type="number" id="c-rx-err" min="-50" max="0" step="0.5" placeholder="-28">
+        </div>
+      </div>
+    </div>
+    <div class="card"><div class="ct">Список OLT и алиасы
+        <span style="color:var(--txt3);font-weight:normal;font-size:10px;margin-left:8px" id="olt-cfg-count"></span>
+      </div>
+      <div id="olt-cfg" style="max-height:420px;overflow-y:auto;padding-right:4px"></div>
+      <button class="btn bg bsm" style="margin-top:9px" onclick="addOltCfg()">+ OLT</button>
+    </div>
+  </div>
+  <div id="cfg-inc" class="cfg-sub h"><div id="cfg-inc-body"></div></div>
+  <div id="cfg-rogue-c" class="cfg-sub h">
+    <div class="card"><div class="ct">Unconfigured ONU</div>
+      <div class="fr">
+        <div class="fg"><label class="fl">Интервал (сек)</label><input class="fc" type="number" id="c-ri" min="60" step="30" value="300"></div>
+        <div style="margin-top:14px"><label class="chk-row"><input type="checkbox" id="c-ren"> Автопроверка</label></div>
+      </div>
+      <div style="margin-top:8px">
+        <label class="chk-row" style="font-size:11px">
+          <input type="checkbox" id="c-notify-uncfg">
+          Браузерное уведомление при появлении новых незарег. ONU
+        </label>
+      </div>
+    </div>
+  </div>
+  <!-- ESB tab -->
+  <div id="cfg-esb" class="cfg-sub h">
+    <div class="card">
+      <div class="ct">ESB — биллинговая интеграция</div>
+      <div style="font-size:10px;color:var(--txt3);margin-bottom:10px">
+        Внешний API для поиска абонентов по логину и серийному номеру ONU.
+        Токен доступен только администраторам.
+      </div>
+      <div class="fg">
+        <label class="fl">Bearer токен</label>
+        <input class="fc" type="password" id="c-esb-token" placeholder="Bearer токен ESB API"
+               autocomplete="new-password">
+      </div>
+    </div>
+    <button class="btn bp bsm" style="margin-top:10px" onclick="cfgSave()">💾 Сохранить</button>
+  </div>
+
+  <!-- API Keys tab -->
+  <div id="cfg-apikeys" class="cfg-sub h">
+    <div class="card">
+      <div class="ct">API ключи
+        <span style="font-size:10px;color:var(--txt3);font-weight:400">для /api/v1/ — заголовок X-API-Key</span>
+      </div>
+      <div class="fr" style="margin-bottom:12px;gap:6px">
+        <div class="fg"><label class="fl">Название ключа</label>
+          <input class="fc" id="apikey-name" placeholder="monitoring, grafana..."></div>
+        <div class="fg" style="max-width:120px"><label class="fl">Роль</label>
+          <select class="fc" id="apikey-role">
+            <option value="user">user</option>
+            <option value="admin">admin</option>
+          </select></div>
+        <button class="btn bok bsm" onclick="apiKeyCreate()" style="margin-top:14px">+ Создать</button>
+      </div>
+      <!-- Created key display -->
+      <div class="h" id="apikey-new-wrap" style="margin-bottom:12px;padding:10px;background:var(--s3);border-radius:6px;border:1px solid var(--ok)">
+        <div style="font-size:10px;color:var(--ok);margin-bottom:5px">✅ Ключ создан — сохраните, он больше не будет показан:</div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <code id="apikey-new-val" style="font-family:var(--mono);font-size:11px;color:var(--txt);word-break:break-all;flex:1"></code>
+          <button class="btn bg bsm bic" onclick="cpText(document.getElementById('apikey-new-val').textContent)">📋</button>
+        </div>
+      </div>
+      <!-- Keys list -->
+      <div class="ct" style="margin-top:4px">Существующие ключи <button class="btn bg bsm bic" onclick="apiKeysLoad()" style="margin-left:4px">🔄</button></div>
+      <div class="tw"><table><thead><tr><th>Название</th><th>Роль</th><th>Создан</th><th>Статус</th><th>Ключ (первые 8)</th><th></th></tr></thead>
+      <tbody id="apikeys-tbody"></tbody></table></div>
+    </div>
+  </div>
+
+  <div style="margin-top:16px">
+    <button class="btn bok" id="btn-cfg-save" onclick="cfgSave()">💾 Сохранить</button>
+  </div>
+
+  <!-- Connections tab -->
+  <div id="cfg-pools" class="cfg-sub h">
+    <div class="card"><div class="ct">Пул соединений</div>
+      <div class="fr">
+        <div class="fg" style="max-width:200px">
+          <label class="fl">Сессий на BRAS</label>
+          <input class="fc" type="number" id="c-bras-pool" min="1" max="5" value="1">
+          <div style="font-size:10px;color:var(--txt3);margin-top:3px">1 = одно постоянное соединение</div>
+        </div>
+        <div class="fg" style="max-width:200px">
+          <label class="fl">Сессий на OLT</label>
+          <input class="fc" type="number" id="c-olt-pool" min="1" max="10" value="2">
+          <div style="font-size:10px;color:var(--txt3);margin-top:3px">2 = рекомендуется (keepalive + запрос)</div>
+        </div>
+      </div>
+      <div style="font-size:10px;color:var(--warn);margin-top:8px">⚠️ Изменение вступит в силу после перезапуска или при новом подключении к OLT</div>
+    </div>
+    <button class="btn bp bsm" style="margin-top:10px" onclick="cfgSave()">💾 Сохранить</button>
+  </div>
+
+  <!-- Zabbix tab -->
+  <div id="cfg-zabbix" class="cfg-sub h">
+    <div class="card" style="margin-bottom:8px">
+      <div class="ct">Мониторинг (NAGTECH / NMS)</div>
+      <div class="fg">
+        <label class="fl">URL системы мониторинга</label>
+        <input class="fc" id="c-monitor-url" placeholder="http://nms.example.com">
+        <div style="font-size:10px;color:var(--txt3);margin-top:3px">
+          При двойном клике на MAC NAGTECH LLC — открывается страница устройства.
+          URL формат: <code>http://host</code> (без завершающего /)
+        </div>
+      </div>
+    </div>
+    <div class="card"><div class="ct">Импорт OLT из Zabbix</div>
+      <div class="fr" style="margin-bottom:9px">
+        <div class="fg" style="flex:2"><label class="fl">Zabbix URL</label>
+          <input class="fc" id="c-zbx-url" placeholder="http://zabbix.example.com"></div>
+        <div class="fg" style="flex:2"><label class="fl">API Token</label>
+          <input class="fc" id="c-zbx-token" type="password" placeholder="xxxxxxxx"></div>
+      </div>
+      <div class="fg" style="margin-bottom:9px">
+        <label class="fl">Модели OLT (через запятую, точное совпадение в sysDescr)</label>
+        <input class="fc" id="c-zbx-models" placeholder="C320, C300, C600">
+        <div style="font-size:10px;color:var(--txt3);margin-top:3px">
+          Вендор определяется автоматически по модели. C3xx/C6xx → ZTE, MA5xxx → Huawei, P3xxx → BDCOM.
+        </div>
+      </div>
+      <div class="fr" style="gap:6px;margin-bottom:10px">
+        <button class="btn bg bsm" id="btn-zbx-preview" onclick="zabbixPreview()">🔍 Предпросмотр</button>
+        <select class="fc" id="zbx-mode" style="max-width:180px">
+          <option value="add_or_update">Новые + обновить IP существующих</option>
+          <option value="add_new">Только добавить новые</option>
+          <option value="update_ip">Только обновить IP существующих</option>
+        </select>
+        <button class="btn bok bsm" id="btn-zbx-import" onclick="zabbixImport()" disabled>📥 Импортировать выбранные</button>
+      </div>
+      <!-- Preview table -->
+      <div class="h" id="zbx-preview-wrap">
+        <div style="font-size:11px;color:var(--txt3);margin-bottom:6px">
+          <span id="zbx-preview-count"></span>
+          — выберите OLT для импорта:
+          <button class="btn bg bsm bic" onclick="zbxCheckAll(true)">Все</button>
+          <button class="btn bg bsm bic" onclick="zbxCheckAll(false)">Ничего</button>
+        </div>
+        <div class="tw" style="max-height:300px;overflow-y:auto">
+          <table><thead><tr><th><input type="checkbox" onchange="zbxCheckAll(this.checked)"></th>
+            <th>Имя OLT<br><span style="font-weight:400;font-size:9px;color:var(--txt3)">можно изменить</span></th><th>IP</th><th>Вендор</th><th>Модель</th><th>sysDescr</th></tr></thead>
+          <tbody id="zbx-tbody"></tbody></table>
+        </div>
+      </div>
+    </div>
+    <button class="btn bp bsm" style="margin-top:10px" onclick="cfgSave()">💾 Сохранить</button>
+  </div>
+
+
+  <!-- Oxidized config sub-panel -->
+  <div class="cfg-sub h" id="cfg-oxidized">
+    <div class="card"><div class="ct">Oxidized</div>
+      <div class="fg" style="margin-bottom:9px">
+        <label class="fl">URL</label>
+        <input class="fc" id="c-oxd-url" placeholder="http://10.21.250.26:8888">
+      </div>
+      <div class="fg" style="margin-bottom:9px">
+        <label class="fl">Модели OLT <span style="color:var(--txt3);font-size:9px">— через запятую, например: ZTEOLT, ZTEOLT620, BDCOMOLT, CDATA</span></label>
+        <input class="fc" id="c-oxd-model" placeholder="ZTEOLT, ZTEOLT620, BDCOMOLT, CDATA">
+      </div>
+      <div class="fr" style="gap:12px;margin-bottom:9px;align-items:center">
+        <label class="chk-row">
+          <input type="checkbox" id="c-oxd-auto"> Автосинхронизация
+        </label>
+        <div class="fg" style="max-width:160px">
+          <label class="fl">Интервал (сек)</label>
+          <input class="fc" type="number" id="c-oxd-interval" value="3600" min="300" step="300">
+        </div>
+      </div>
+      <div class="fr" style="gap:16px;margin-bottom:10px;flex-wrap:wrap">
+        <label class="chk-row" title="При каждой автосинхронизации обновлять IP OLT если он изменился в Oxidized">
+          <input type="checkbox" id="c-oxd-auto-ip"> Авто-обновление IP при синхронизации
+        </label>
+        <label class="chk-row" title="При каждой автосинхронизации добавлять новые OLT найденные в Oxidized">
+          <input type="checkbox" id="c-oxd-auto-add"> Авто-добавление новых OLT при синхронизации
+        </label>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:0">
+        <button class="btn bp bsm" onclick="cfgSave()">💾 Сохранить</button>
+        <button class="btn bg bsm" id="btn-oxd-sync-cfg" onclick="oxdSync(false)">🔄 Синхронизировать</button>
+        <button class="btn be bsm" onclick="oxdSync(true)" title="Перечитать все конфиги без проверки mtime">🔃 Принудительно</button>
+        <button class="btn bg bsm" onclick="oxdImportPreview()" title="Импорт OLT из Oxidized по hostname">📥 Импорт OLT</button>
+        <button class="btn bg bsm" onclick="oxdSyncIPs()" title="Обновить IP всех OLT из Oxidized nodes.json">🌐 Обновить IP</button>
+      </div>
+      <div class="h" id="oxd-sync-result" style="margin-top:10px;font-size:11px;padding:8px;background:var(--s3);border-radius:6px"></div>
+    </div>
+  </div>
+
+  <!-- ONU model → type mapping sub-panel -->
+  <div class="cfg-sub h" id="cfg-onu-map">
+    <div class="card"><div class="ct">Маппинг модели ONU → тип регистрации</div>
+      <div style="font-size:10px;color:var(--txt3);margin-bottom:10px">
+        Используется при автоопределении типа ONU из <code>sh pon onu uncfg</code>.
+        Подстрока модели (без учёта регистра) + тип для команды <code>onu N type TYPE</code>.
+      </div>
+      <div id="cfg-onu-map-list" style="margin-bottom:10px"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+        <button class="btn bg bsm" onclick="modelMapAdd()">+ добавить</button>
+        <button class="btn bp bsm" onclick="cfgSave()">💾 Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Address book cfg sub-panel -->
+  <div class="cfg-sub h" id="cfg-addrbook">
+    <div class="card"><div class="ct">Адресная книга</div>
+      <span id="addr-stats-cfg" style="font-size:11px;color:var(--txt3)"></span>
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn bg bsm" onclick="addrImportModal()">📥 Импорт Telegram</button>
+        <button class="btn bg bsm" onclick="addrAutoFixModal()">🔧 Авто-исправление SN</button>
+        <button class="btn bg bsm" onclick="nav('addr',document.querySelector('.ni[onclick*=addr]'))">📒 Открыть справочник</button>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<!-- ═══ OXIDIZED ═══ -->
+<div class="panel" id="p-oxd">
+  <div class="sh">
+    <div class="st">Oxidized</div>
+    <div class="ss" id="oxd-stat-line">кэш не загружен — нажмите 🔄 в Настройках → Oxidized</div>
+  </div>
+  <div class="stabs" id="oxd-tabs">
+    <div class="stab act" onclick="oxdTab('search',this)">Поиск по SN</div>
+    <div class="stab"     onclick="oxdTab('dups',this)">Дубликаты</div>
+  </div>
+
+  <!-- ПОИСК -->
+  <div id="osub-search" class="audit-sub">
+    <div class="card">
+      <div class="fr" style="gap:8px;align-items:flex-end">
+        <div class="fg">
+          <label class="fl">Серийный номер (полный или часть, мин. 4 символа)</label>
+          <div style="position:relative">
+            <input class="fc" id="oxd-sn-q" placeholder="ZTEGC1025A2C или ZTEGC..."
+              onkeydown="if(event.key==='Enter')oxdSearch()"
+              oninput="oxdSearchDebounced()"
+              style="padding-right:24px">
+            <span onclick="gv2('oxd-sn-q','');document.getElementById('oxd-search-results').classList.add('h')"
+              style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
+          </div>
+        </div>
+        <button class="btn bp bsm" id="btn-oxd-search" onclick="oxdSearch()">🔍 Найти</button>
+      </div>
+    </div>
+    <!-- OLT list with ONU counts (shown when cache has data, hidden during search) -->
+    <div class="card h" id="oxd-olt-list-wrap">
+      <input class="fc" id="oxd-olt-filter" placeholder="Фильтр по OLT..."
+        oninput="oxdFilterOlts()" style="margin-bottom:8px;font-size:11px">
+      <div id="oxd-olt-list" style="max-height:360px;overflow-y:auto;padding:0 4px"></div>
+    </div>
+    <div class="card h" id="oxd-search-results">
+      <div class="tw"><table><thead><tr>
+        <th>SN</th><th>OLT</th><th>ONU</th><th>Тип</th><th>Обновлено</th><th></th>
+      </tr></thead>
+      <tbody id="oxd-search-tbody"></tbody></table></div>
+    </div>
+  </div>
+
+  <!-- ДУБЛИКАТЫ -->
+  <div id="osub-dups" class="audit-sub h">
+    <div class="card">
+      <div class="fr" style="justify-content:space-between;align-items:center">
+        <span style="font-size:11px;color:var(--txt2)">ONU с одинаковым SN зарегистрированы на нескольких OLT</span>
+        <div style="display:flex;gap:6px">
+          <button class="btn bg bsm" id="btn-oxd-dups" onclick="oxdLoadDups()">🔄 Загрузить</button>
+          <button class="btn bw bsm h" id="btn-oxd-dups-check" onclick="oxdCheckDups()">📡 Опросить состояние</button>
+          <button class="btn berr bsm h" id="btn-oxd-dups-delete-all" onclick="oxdDeleteAllChecked()">🗑️ Удалить все отмеченные</button>
+        </div>
+      </div>
+    </div>
+    <div class="card h" id="oxd-dups-card">
+      <div class="tw" style="max-height:600px;overflow-y:auto">
+        <table><thead><tr>
+          <th>SN</th><th>OLT / интерфейс</th><th></th>
+        </tr></thead>
+        <tbody id="oxd-dups-tbody"></tbody></table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ ADDRESS BOOK ═══ -->
+<div class="panel" id="p-esb">
+  <div class="sh"><div class="st">🔎 Поиск абонента</div></div>
+
+  <div class="card" style="max-width:500px;padding:10px">
+    <div class="fr" style="gap:6px">
+      <input class="fc" id="esb-q" placeholder="Логин или SN ONU"
+             style="flex:1" onkeydown="if(event.key==='Enter')esbSearch()">
+      <button class="btn bok bsm" id="btn-esb-search" onclick="esbSearch()">🔍</button>
+    </div>
+  </div>
+
+  <div class="card h" id="esb-result-card" style="max-width:500px;padding:10px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <span style="font-size:11px;font-weight:600;color:var(--txt2)">Результат</span>
+      <span id="esb-cache-badge" class="h" style="font-size:10px;padding:2px 6px;border-radius:10px;background:var(--acc2,#2a3a2a);color:var(--acc);margin-left:6px">📦 кэш</span>
+      <button class="btn bg bsm bic" title="Обновить (минуя кэш)" onclick="esbSearch(true)">🔄</button>
+      <button class="btn bg bsm bic" title="Копировать"
+        onclick="cpText(document.getElementById('esb-result-text').innerText)">📋</button>
+    </div>
+    <div id="esb-result-text">
+      <div class="dg" id="esb-result-grid" style="font-size:11px"></div>
+      <div id="esb-bras-wrap" class="h" style="margin-top:6px;padding-top:6px;border-top:1px solid var(--brd)">
+        <div style="font-size:10px;font-weight:600;color:var(--txt3);margin-bottom:4px">🌐 BRAS</div>
+        <div class="dg" id="esb-bras-grid" style="font-size:11px"></div>
+      </div>
+    </div>
+    <div id="esb-actions" style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap"></div>
+  </div>
+
+  <div class="card h" id="esb-error-card" style="max-width:500px;padding:8px;border-color:var(--err)">
+    <div id="esb-error-text" style="color:var(--err);font-size:11px"></div>
+  </div>
+
+  <!-- Batch MAC lookup -->
+  <div class="card" style="max-width:500px;padding:10px;margin-top:10px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <span style="font-size:11px;font-weight:600;color:var(--txt2)">📋 Пакетный поиск по MAC</span>
+      <span style="font-size:10px;color:var(--txt3)">aaaa.bbbb.cccc — каждый с новой строки</span>
+    </div>
+    <textarea id="esb-batch-input" class="fc" rows="4"
+      style="width:100%;resize:vertical;font-family:monospace;font-size:11px"
+      placeholder="50ff.207b.3b00&#10;9c9d.7e8b.fdf9&#10;..."></textarea>
+    <div style="display:flex;gap:6px;margin-top:6px">
+      <button class="btn bok bsm" id="btn-esb-batch" onclick="esbBatchSearch()">🔍 Найти</button>
+      <button class="btn bg bsm h" id="btn-esb-batch-copy" onclick="esbBatchCopy()">📋 Копировать логины</button>
+    </div>
+  </div>
+
+  <div class="card h" id="esb-batch-result" style="max-width:500px;padding:10px;margin-top:6px">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+      <span style="font-size:11px;font-weight:600;color:var(--txt2)">Результат пакетного поиска</span>
+      <span id="esb-batch-stats" style="font-size:10px;color:var(--txt3)"></span>
+    </div>
+    <div id="esb-batch-table" style="font-size:11px;font-family:monospace;white-space:pre;overflow-x:auto"></div>
+  </div>
+</div>
+
+<div class="panel" id="p-addr">
+  <div class="sh">
+    <div class="st">📒 Адресная книга</div>
+    <span id="addr-stats" style="font-size:10px;color:var(--txt3)"></span>
+    <button class="btn bg bsm" onclick="addrBookLoad()" title="Обновить">🔄</button>
+  </div>
+  <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+    <input class="fc" id="addr-search" placeholder="Поиск по SN / логину / адресу..."
+      oninput="addrSearchDebounced()" style="max-width:340px">
+    <button class="btn bg bsm" id="addr-import-btn" onclick="addrImportModal()">📥 Импорт Telegram</button>
+    <button class="btn bg bsm" id="addr-autofix-btn" onclick="addrAutoFixModal()">🔧 Авто-исправление SN</button>
+  </div>
+  <div id="addr-results-card" class="card h">
+    <div class="ct">Результаты поиска</div>
+    <div class="tw" style="max-height:300px;overflow-y:auto">
+      <table style="width:100%"><thead><tr>
+        <th>SN</th><th>Логин</th><th>Адрес</th><th></th>
+      </tr></thead>
+      <tbody id="addr-search-tbody"></tbody>
+    </table></div>
+  </div>
+  <div id="addr-list-wrap" class="tw" style="max-height:500px;overflow-y:auto;margin-top:8px">
+    <table style="width:100%"><thead><tr>
+      <th>SN</th><th>Логин</th><th>Адрес</th><th>Обновлено</th><th></th>
+    </tr></thead>
+    <tbody id="addr-tbody"></tbody>
+  </table></div>
+  <div class="mbk h" id="addr-edit-modal">
+    <div class="modal" style="min-width:340px">
+      <div class="mt">✏️ Редактировать запись</div>
+      <div class="fg"><label class="fl">SN</label><input class="fc" id="addr-edit-sn"></div>
+      <div class="fg"><label class="fl">Логин</label><input class="fc" id="addr-edit-login"></div>
+      <div class="fg"><label class="fl">Адрес</label><input class="fc" id="addr-edit-address"></div>
+      <div class="mf">
+        <button class="btn be bsm" onclick="addrEditDelete()" style="margin-right:auto">🗑 Удалить</button>
+        <button class="btn bg bsm" onclick="closeModal('addr-edit-modal')">Отмена</button>
+        <button class="btn bok" onclick="addrEditSave()">💾 Сохранить</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══ USERS ═══ -->
+<div class="panel" id="p-users">
+  <div class="sh"><div class="st">Пользователи</div></div>
+  <div class="card">
+    <div class="ct">Добавить пользователя</div>
+    <div class="fr">
+      <div class="fg"><label class="fl">Логин</label><input class="fc" id="u-name" placeholder="ivanov"></div>
+      <div class="fg"><label class="fl">Пароль</label><input class="fc" type="password" id="u-pass" placeholder=""></div>
+      <div class="fg"><label class="fl">Роль</label>
+        <select class="fc" id="u-role"><option value="user">user</option><option value="admin">admin</option></select>
+      </div>
+      <button class="btn bok bsm" onclick="userAdd()" style="margin-top:14px">+ Добавить</button>
+    </div>
+  </div>
+  <div class="card">
+    <div class="ct">Список пользователей</div>
+    <div class="tw"><table><thead><tr><th>Логин</th><th>Роль</th><th>Пароль</th><th></th></tr></thead>
+    <tbody id="users-tbody"></tbody></table></div>
+  </div>
+</div>
+
+</main>
+</div><!-- shell -->
+
+<div id="toasts"></div>
+
+<!-- FLAP MODAL -->
+<div class="mbk h" id="flap-modal">
+  <div class="modal">
+    <div class="mt">⚡ Flap ETH портов</div>
+    <div style="display:flex;flex-wrap:wrap;gap:10px" id="flap-ports">
+      <label class="chk-row"><input type="checkbox" value="1" checked> eth 1</label>
+      <label class="chk-row"><input type="checkbox" value="2"> eth 2</label>
+      <label class="chk-row"><input type="checkbox" value="3"> eth 3</label>
+      <label class="chk-row"><input type="checkbox" value="4"> eth 4</label>
+    </div>
+    <div class="mf" style="margin-top:12px">
+      <button class="btn bg" onclick="closeModal('flap-modal')">Отмена</button>
+      <span style="font-size:11px;color:var(--txt3)">lock → 1 сек → unlock</span>
+      <button class="btn bw" onclick="diagFlap()">⚡ Flap</button>
+    </div>
+  </div>
+</div>
+<!-- EDIT ONU MODAL -->
+<div class="mbk h" id="edit-modal">
+  <div class="modal" style="min-width:480px">
+    <div class="mt">✏️ ONU <span id="edit-sn-lbl" style="color:var(--acc);font-size:12px"></span></div>
+    <div class="g2" style="margin-bottom:9px">
+      <div class="fg"><label class="fl">SN</label><input class="fc" id="edit-sn"></div>
+      <div class="fg"><label class="fl">Тип</label><input class="fc" id="edit-type"></div>
+    </div>
+    <div class="fg" style="margin-bottom:9px"><label class="fl">Profile</label><input class="fc" id="edit-prof"></div>
+    <div class="fg" style="margin-bottom:9px"><label class="fl">Interface lines</label>
+      <textarea class="edit-lines" id="edit-iface" rows="5"></textarea></div>
+    <div class="fg" style="margin-bottom:9px"><label class="fl">pon-onu-mng lines</label>
+      <textarea class="edit-lines" id="edit-pon" rows="4"></textarea></div>
+    <div class="mf">
+      <button class="btn bg" onclick="closeModal('edit-modal')">Отмена</button>
+      <button class="btn bp" onclick="editSave()">💾 Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<!-- GLOBAL VLAN MODAL -->
+<div class="mbk h" id="gvlan-modal">
+  <div class="modal" style="min-width:320px">
+    <div class="mt">🎨 Сменить VLAN у всех выбранных ONU</div>
+    <div class="fg" style="margin-bottom:16px">
+      <label class="fl">Новый VLAN (заменится во всех interface_lines и pon_mng_lines)</label>
+      <input class="fc" id="gvlan-val" placeholder="200">
+    </div>
+    <div class="mf">
+      <button class="btn bg" onclick="closeModal('gvlan-modal')">Отмена</button>
+      <button class="btn bp" onclick="gvlanApply()">Применить</button>
+    </div>
+  </div>
+</div>
+
+<!-- CHANGE PASSWORD MODAL -->
+<div class="mbk h" id="pw-modal">
+  <div class="modal" style="min-width:300px">
+    <div class="mt">🔑 Смена пароля: <span id="pw-user-lbl" style="color:var(--acc)"></span></div>
+    <div class="fg" style="margin-bottom:14px">
+      <label class="fl">Новый пароль</label>
+      <input class="fc" type="password" id="pw-new">
+    </div>
+    <div class="mf">
+      <button class="btn bg" onclick="closeModal('pw-modal')">Отмена</button>
+      <button class="btn bp" onclick="userChangePw()">Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<script src="{{ url_for('static', filename='js/main.js') }}?v={{ ver_js }}"></script>
+
+<div class="mbk h" id="addr-import-modal">
+    <div class="modal" style="min-width:380px">
+      <div class="mt">📥 Импорт из Telegram JSON</div>
+      <div class="fg"><label class="fl">Файл экспорта Telegram</label>
+        <input type="file" class="fc" id="addr-import-file" accept=".json"></div>
+      <div style="margin:8px 0">
+        <label class="chk-row" id="addr-import-full-wrap"><input type="checkbox" id="addr-import-full"> Полный (с нуля)</label>
+      </div>
+      <div id="addr-import-status" style="font-size:11px;color:var(--txt3);min-height:20px"></div>
+      <div class="mf">
+        <button class="btn bg" onclick="closeModal('addr-import-modal')">Закрыть</button>
+        <button class="btn bok" onclick="addrImport(document.getElementById('addr-import-file'),document.getElementById('addr-import-full').checked)">📥 Импортировать</button>
+      </div>
+    </div>
+  </div>
+<div class="mbk h" id="addr-autofix-modal">
+    <div class="modal" style="min-width:400px">
+      <div class="mt">🔧 Авто-исправление SN</div>
+      <div class="fg"><label class="fl">Логины (по одному на строку)</label>
+        <textarea class="fc" id="addr-autofix-logins" rows="6" style="font-family:monospace;font-size:11px"></textarea>
+      </div>
+      <div id="addr-autofix-status" style="font-size:11px;min-height:20px;margin:6px 0"></div>
+      <div class="mf">
+        <button class="btn bg" onclick="closeModal('addr-autofix-modal')">Закрыть</button>
+        <button class="btn bg bsm" id="btn-autofix-check" onclick="addrAutoFixCheck()">🔍 Проверить</button>
+        <button class="btn bok h" id="btn-autofix-apply" onclick="addrAutoFixApply()">✅ Применить</button>
+      </div>
+    </div>
+</div>
+<div class="mbk h" id="bras-addr-modal">
+  <div class="modal" style="min-width:380px">
+    <div class="mt">📒 Адресная книга</div>
+    <div id="bras-addr-info" style="font-size:11px;color:var(--txt3);margin-bottom:10px"></div>
+    <div class="fg"><label class="fl">SN (CPE)</label>
+      <div style="display:flex;gap:6px;align-items:center">
+        <input class="fc" id="bras-addr-sn" style="font-family:monospace">
+        <span id="bras-addr-sn-cur" style="font-size:10px;color:var(--ok);white-space:nowrap"></span>
+      </div>
+      <button class="btn bg bsm h" id="bras-addr-upd-sn" onclick="brasAddrUpdSn()" style="margin-top:4px">🔄 Обновить SN в справочнике</button>
+      <input type="hidden" id="bras-addr-sn-old">
+    </div>
+    <div class="fg"><label class="fl">Адрес</label>
+      <input class="fc" id="bras-addr-address" placeholder="ул. Пушкина, д. 1"></div>
+    <div class="fg"><label class="fl">Логин</label>
+      <input class="fc" id="bras-addr-login" readonly style="color:var(--txt3)"></div>
+    <div class="mf">
+      <button class="btn bg" onclick="closeModal('bras-addr-modal')">Закрыть</button>
+      <button class="btn bok" onclick="brasAddrSave()">💾 Сохранить</button>
+    </div>
+  </div>
+</div>
+
+<div class="mbk h" id="oxd-import-modal">
+  <div class="modal" style="min-width:600px;max-width:90vw">
+    <div class="mt">📥 Импорт OLT из Oxidized</div>
+    <div id="oxd-import-status" style="font-size:11px;color:var(--txt3);margin-bottom:8px"></div>
+    <div style="display:flex;gap:8px;margin-bottom:8px;align-items:center;flex-wrap:wrap">
+      <label class="chk-row"><input type="checkbox" id="oxd-import-all" onchange="oxdImportToggleAll(this)"> Выбрать все</label>
+      <select class="fc" id="oxd-import-mode" style="max-width:220px;padding:3px 6px">
+        <option value="add_or_update">Новые + обновить IP существующих</option>
+        <option value="add_new">Только добавить новые</option>
+        <option value="update_ip">Только обновить IP существующих</option>
+      </select>
+      <button class="btn bok bsm" id="btn-oxd-import-apply" onclick="oxdImportApply()">✅ Применить выбранные</button>
+      <button class="btn bg bsm" onclick="closeModal('oxd-import-modal')">Закрыть</button>
+    </div>
+    <div class="tw" style="max-height:440px;overflow-y:auto">
+      <table style="width:100%"><thead><tr>
+        <th><input type="checkbox" id="oxd-import-all" onchange="oxdImportToggleAll(this)"></th>
+        <th>Hostname (из конфига)</th><th>IP</th><th>Oxidized name</th><th>Статус</th>
+      </tr></thead>
+      <tbody id="oxd-import-tbody"></tbody></table>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

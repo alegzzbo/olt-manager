@@ -1,0 +1,1140 @@
+"""ONU diagnostics routes — /api/diag/"""
+import re
+import logging
+import threading
+log = logging.getLogger(__name__)
+_olt_state_locks: dict = {}
+_olt_state_locks_lock = threading.Lock()
+
+def _get_olt_state_lock(olt_name: str) -> threading.Lock:
+    with _olt_state_locks_lock:
+        if olt_name not in _olt_state_locks:
+            _olt_state_locks[olt_name] = threading.Lock()
+        return _olt_state_locks[olt_name]
+
+from flask import Blueprint, jsonify, request
+from auth import login_required
+from validators import safe_onu_iface as _safe_onu_iface
+try:
+    from app import safe_error
+except ImportError:
+    def safe_error(e): return str(e)
+from olt_driver import olt_run, olt_run_write, get_olt_config, cmd as vcmd
+from parsers import (
+    parse_onu_detail_info, parse_signals, parse_mac_table,
+    parse_eth_interfaces, parse_onu_state, parse_port_signals, _mac_vendor,
+    onu_status_from_history,
+)
+from logger import audit, get_current_user
+
+diag_bp = Blueprint('diag', __name__, url_prefix='/api/diag')
+_RE_ONU     = re.compile(r'gpon-onu_(\d+/\d+/\d+):(\d+)')
+_RE_OLT_PORT = re.compile(r'^gpon-olt_\d+/\d+/\d+$')
+
+
+def _onu_parts(onu_addr: str):
+    """Return (port_path, onu_id, olt_port) from gpon-onu_X/X/X:Y"""
+    m = _RE_ONU.match(onu_addr)
+    if not m:
+        return None, None, None
+    return m.group(1), m.group(2), f'gpon-olt_{m.group(1)}'
+
+
+@diag_bp.post('/onu')
+@login_required
+def onu():
+    d = request.json or {}
+    olt_name = d.get('olt', '')
+    onu_addr = d.get('onu_addr', '').strip()
+    try:
+        onu_addr = _safe_onu_iface(onu_addr)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    if not olt_name or not onu_addr:
+        return jsonify({'error': 'Укажите OLT и ONU'}), 400
+    if not _RE_ONU.match(onu_addr):
+        return jsonify({'error': f'Неверный формат: {onu_addr}  (ожидается gpon-onu_X/X/X:Y)'}), 400
+
+    port_path, onu_id, olt_port = _onu_parts(onu_addr)
+    try:
+        cfg = get_olt_config(olt_name)
+        prompt   = cfg['prompt']
+        community = cfg.get('community', '')
+        is_zte   = cfg.get('vendor', 'zte') in ('zte', 'zte_c620')
+
+        # For ZTE with SNMP — MAC via SNMP, signals via telnet
+        if is_zte and community:
+            commands = [
+                (vcmd(cfg, 'detail_info',   onu=onu_addr), prompt),
+                (vcmd(cfg, 'signal',         onu=onu_addr), prompt),
+                (vcmd(cfg, 'eth_interfaces', onu=onu_addr), prompt),
+            ]
+            outs = olt_run(olt_name, commands, 30)
+            detail_raw = outs[0] if len(outs) > 0 else ''
+            signal_raw = outs[1] if len(outs) > 1 else ''
+            eth_raw    = outs[2] if len(outs) > 2 else ''
+            signals    = parse_signals(signal_raw)
+
+            # MAC via SNMP, fallback to telnet if empty
+            try:
+                from snmp import snmp_onu_macs_sync
+                snmp_macs = snmp_onu_macs_sync(cfg['host'], community, onu_addr, timeout=10.0)
+                if snmp_macs:
+                    macs = [{'mac': m['mac'], 'vlan': str(m['vlan']),
+                             'vendor': _mac_vendor(m.get('mac_std', m['mac'])), 'source': 'snmp'}
+                            for m in snmp_macs]
+                else:
+                    # SNMP returned empty — FDB may not be populated yet, try telnet
+                    outs2 = olt_run(olt_name, [(vcmd(cfg, 'mac_table', onu=onu_addr), prompt)], 20)
+                    macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'telnet'}
+                            for m in parse_mac_table(outs2[0] if outs2 else '')]
+            except Exception as _e:
+                import logging as _log
+                _log.getLogger(__name__).debug(f'diag SNMP MAC fallback: {_e}')
+                outs2 = olt_run(olt_name, [(vcmd(cfg, 'mac_table', onu=onu_addr), prompt)], 20)
+                macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'telnet'}
+                        for m in parse_mac_table(outs2[0] if outs2 else '')]
+        else:
+            commands = [
+                (vcmd(cfg, 'detail_info',    onu=onu_addr), prompt),
+                (vcmd(cfg, 'signal',          onu=onu_addr), prompt),
+                (vcmd(cfg, 'mac_table',       onu=onu_addr), prompt),
+                (vcmd(cfg, 'eth_interfaces',  onu=onu_addr), prompt),
+            ]
+            outs = olt_run(olt_name, commands, 30)
+            detail_raw = outs[0] if len(outs) > 0 else ''
+            signal_raw = outs[1] if len(outs) > 1 else ''
+            eth_raw    = outs[3] if len(outs) > 3 else ''
+            macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'telnet'}
+                    for m in parse_mac_table(outs[2] if len(outs) > 2 else '')]
+            signals = parse_signals(signal_raw)
+
+        info, history = parse_onu_detail_info(detail_raw)
+        if info.get('_olt_error'):
+            return jsonify({'error': f'OLT: {info["_olt_error"]}'}), 404
+        eth_ifaces    = parse_eth_interfaces(eth_raw)
+        onu_status = onu_status_from_history(history, info)
+        offline_cause, port_summary = '', None
+        if onu_status['status'] not in ('working', 'unknown'):
+            offline_cause = onu_status['status']
+            try:
+                from incidents import port_offline_summary
+                port_summary = port_offline_summary(cfg, olt_port, timeout=4.0)
+            except Exception as _e:
+                log.debug(f'port_offline_summary: {_e}')
+        return jsonify({
+            'offline_cause': offline_cause,
+            'port_causes': port_summary,   # {total, causes, mass, ratio} | None
+            'mass_dying_gasp': bool(port_summary and port_summary.get('mass') == 'DyingGasp'),
+            'info': info, 'history': history, 'signals': signals,
+            'macs': macs, 'eth_ifaces': eth_ifaces,
+            'raw_detail': detail_raw, 'raw_signal': signal_raw,
+            'vendor': cfg['vendor'],
+            'onu_status': onu_status['status'],
+            'last_change': onu_status['last_change'],
+        })
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/signal_poll')
+@login_required
+def signal_poll():
+    d = request.json or {}
+    olt_name = d.get('olt')
+    onu_addr = d.get('onu_addr', '')
+    if onu_addr:
+        try: onu_addr = _safe_onu_iface(onu_addr)
+        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    if not _RE_ONU.match(onu_addr):
+        return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg = get_olt_config(olt_name)
+        outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_addr), cfg['prompt'])], 15)
+        raw  = outs[0] if outs else ''
+        sigs = parse_signals(raw)
+        return jsonify({'signals': sigs, 'online': bool(sigs), 'raw': raw})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/port_delete_onu')
+@login_required
+def port_delete_onu():
+    """
+    Delete one or more ONU from a PON port, or clear all.
+
+    Body:
+      olt      — OLT name
+      olt_port — 'gpon-olt_1/1/2'
+      onu_nums — list of ONU numbers to delete ['1','5','12']
+      clear_all — bool: use 'clear' command instead of 'no onu N'
+    """
+    d = request.json or {}
+    olt_name  = d.get('olt', '')
+    olt_port  = d.get('olt_port', '')
+    onu_nums  = d.get('onu_nums', [])
+    clear_all = bool(d.get('clear_all', False))
+
+    if not olt_name or not olt_port:
+        return jsonify({'error': 'olt и olt_port обязательны'}), 400
+    if not _RE_OLT_PORT.match(olt_port):
+        return jsonify({'error': 'Неверный формат olt_port'}), 400
+    # Validate onu_nums - must be integers only
+    try:
+        onu_nums = [str(int(n)) for n in onu_nums]
+    except (ValueError, TypeError):
+        return jsonify({'error': 'onu_nums должны быть числами'}), 400
+    if not clear_all and not onu_nums:
+        return jsonify({'error': 'onu_nums обязателен если clear_all=false'}), 400
+
+    try:
+        cfg  = get_olt_config(olt_name)
+        p    = cfg['prompt']
+        C    = 'config'
+
+        if clear_all:
+            cmds = [
+                (C,           p),
+                (f'interface {olt_port}', p),
+                ('clear',     p),
+                ('!',         p),
+                ('exit',      p),
+            ]
+        else:
+            no_cmds = [(f'no onu {n}', p) for n in onu_nums]
+            cmds = (
+                [(C, p), (f'interface {olt_port}', p)]
+                + no_cmds
+                + [('!', p), ('exit', p)]
+            )
+
+        outs = olt_run_write(olt_name, cmds, 30)
+        raw  = '\n'.join(outs)
+
+        from auth import get_current_user
+        from logger import audit
+        user = get_current_user()
+        detail = f'clear_all' if clear_all else f'onu_nums={onu_nums}'
+        audit(user, 'delete_onu', olt_name, f'port={olt_port} {detail}')
+
+        if clear_all:
+            result = f'Все ONU с порта {olt_port} удалены'
+        else:
+            result = f'Удалено {len(onu_nums)} ONU с порта {olt_port}: {", ".join(onu_nums)}'
+        return jsonify({'ok': True, 'result': result, 'raw': raw})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/port_state')
+@login_required
+def port_state():
+    d = request.json or {}
+    olt_name = d.get('olt')
+    onu_addr = d.get('onu_addr', '')
+    if onu_addr:
+        try: onu_addr = _safe_onu_iface(onu_addr)
+        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    _, _, olt_port = _onu_parts(onu_addr)
+    if not olt_port:
+        return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg = get_olt_config(olt_name)
+        p = cfg['prompt']
+
+        # Get ONU state via telnet
+        outs = olt_run(olt_name, [(vcmd(cfg, 'onu_state', olt_port=olt_port), p)], 30)
+        states = parse_onu_state(outs[0] if outs else '', '')
+
+        # Get SNs via SNMP (faster than sh gpon baseinfo)
+        community = cfg.get('community', '')
+        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
+            try:
+                from snmp import get_port_onus_snmp_sync
+                snmp_onus = get_port_onus_snmp_sync(cfg['host'], community, olt_port, timeout=5.0)
+                sn_map = {o['lead']: o['sn'] for o in snmp_onus}
+                for s in states:
+                    try:
+                        lead = int(str(s.get('idx', '')).rsplit(':', 1)[-1])
+                        if lead in sn_map:
+                            s['sn'] = sn_map[lead]
+                    except Exception:
+                        pass
+            except Exception as e:
+                log.debug(f'port_state SNMP SN: {e}')
+                # Fallback to telnet baseinfo
+                outs2 = olt_run(olt_name, [(vcmd(cfg, 'baseinfo', olt_port=olt_port), p)], 30)
+                states = parse_onu_state(outs[0] if outs else '', outs2[0] if outs2 else '')
+        else:
+            # No SNMP — use telnet baseinfo
+            outs2 = olt_run(olt_name, [(vcmd(cfg, 'baseinfo', olt_port=olt_port), p)], 30)
+            states = parse_onu_state(outs[0] if outs else '', outs2[0] if outs2 else '')
+
+        return jsonify({'states': states})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/port_signals')
+@login_required
+def port_signals():
+    d = request.json or {}
+    olt_name = d.get('olt')
+    onu_addr = d.get('onu_addr', '')
+    if onu_addr:
+        try: onu_addr = _safe_onu_iface(onu_addr)
+        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    _, _, olt_port = _onu_parts(onu_addr)
+    if not olt_port:
+        return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg       = get_olt_config(olt_name)
+        community = cfg.get('community', '')
+
+        # SNMP-first for ZTE
+        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
+            try:
+                from snmp import snmp_port_signals_sync, get_port_onus_snmp_sync
+                entries = snmp_port_signals_sync(cfg['host'], community, olt_port, timeout=20.0)
+                log.info(f'port_signals SNMP {olt_port}: {len(entries)} entries, first={entries[0] if entries else None}')
+                if entries:
+                    # Enrich with SN
+                    snmp_onus = get_port_onus_snmp_sync(cfg['host'], community, olt_port, timeout=5.0)
+                    sn_map = {o['lead']: o['sn'] for o in snmp_onus}
+                    for e in entries:
+                        try:
+                            lead = int(str(e.get('onu_iface', '')).rsplit(':', 1)[-1])
+                            if lead in sn_map:
+                                e['sn'] = sn_map[lead]
+                        except Exception:
+                            pass
+                    return jsonify({'entries': entries, 'source': 'snmp'})
+            except Exception as e:
+                log.warning(f'port_signals SNMP error: {e}, falling back to telnet')
+
+        # Telnet fallback
+        outs = olt_run(olt_name, [(vcmd(cfg, 'port_signal_rx', olt_port=olt_port), cfg['prompt'])], 30)
+        entries = parse_port_signals(outs[0] if outs else '')
+        return jsonify({'entries': entries, 'source': 'telnet'})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/port_action')
+@login_required
+def port_action():
+    d = request.json or {}
+    olt_name = d.get('olt')
+    action   = d.get('action')
+    onu_addr = d.get('onu_addr', '')
+    if onu_addr:
+        try: onu_addr = _safe_onu_iface(onu_addr)
+        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    ports    = d.get('ports', [])
+    user     = get_current_user()
+
+    _, onu_id, olt_port = _onu_parts(onu_addr)
+
+    try:
+        cfg = get_olt_config(olt_name)
+        # Flap handled separately — needs server-side pause between lock/unlock
+        if action == 'flap':
+            if not onu_addr or not ports:
+                return jsonify({'error': 'onu_addr and ports required'}), 400
+            result = _flap_ports(olt_name, cfg, onu_addr, ports)
+            audit(user, 'port_action:flap', olt_name,
+                  f'onu={onu_addr} ports={ports} pause=1s')
+            return jsonify({'result': result})
+        cmds = _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports)
+        if cmds is None:
+            return jsonify({'error': f'Неизвестное действие: {action}'}), 400
+        outs = olt_run_write(olt_name, cmds, 30)
+        audit(user, f'port_action:{action}', olt_name,
+              f'onu={onu_addr}' + (f' ports={ports}' if ports else ''))
+        return jsonify({'result': '\n'.join(o for o in outs if o)})
+    except Exception as e:
+        audit(user, f'port_action:{action}', olt_name,
+              f'onu={onu_addr}', result=f'error: {e}')
+        return jsonify({'error': safe_error(e)}), 500
+
+
+def _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports):
+    """Build command list for port actions, vendor-aware."""
+    v = cfg['vendor']
+    C = '(config)#' if v != 'huawei' else 'config'
+    G = 'pon-onu-mng'
+    p = cfg['prompt']
+    if v == 'zte_c620':
+        C = G = p       # C620 sub-mode prompt names unverified → generic '#'
+    conf = vcmd(cfg, 'conf_t')
+
+    if action == 'disable_onu':
+        # disable on gpon-onu interface (not shutdown)
+        return [(conf, C), (f'interface {onu_addr}', p),
+                ('disable', p), ('!', p), ('exit', p)]
+    if action == 'enable_onu':
+        # enable on gpon-onu interface
+        return [(conf, C), (f'interface {onu_addr}', p),
+                ('enable', p), ('!', p), ('exit', p)]
+    if action == 'shutdown_onu':
+        # shutdown on gpon-onu interface
+        return [(conf, C), (f'interface {onu_addr}', p),
+                ('shutdown', p), ('!', p), ('exit', p)]
+    if action == 'no_shutdown_onu':
+        # no shutdown on gpon-onu interface
+        return [(conf, C), (f'interface {onu_addr}', p),
+                ('no shutdown', p), ('!', p), ('exit', p)]
+    if action == 'shutdown' and olt_port:
+        return [(conf, C), (f'interface {olt_port}', p),
+                ('shutdown', p), ('!', p), ('exit', p)]
+    if action == 'enable' and olt_port:
+        return [(conf, C), (f'interface {olt_port}', p),
+                ('no shutdown', p), ('!', p), ('exit', p)]
+    if action == 'reset' and olt_port:
+        return [(conf, C), (f'interface {olt_port}', p),
+                ('reset', p), ('!', p), ('exit', p)]
+    if action == 'reboot':
+        return [(conf, C), (f'pon-onu-mng {onu_addr}', G),
+                ('reboot', 'yes/no'), ('yes', G), ('!', p), ('exit', p)]
+    if action == 'delete' and olt_port and onu_id:
+        return [(conf, C), (f'interface {olt_port}', p),
+                (f'no onu {onu_id}', p), ('!', p), ('exit', p)]
+    if action == 'save':
+        return [(vcmd(cfg, 'write'), p)]
+    return None
+
+
+def _flap_ports(olt_name: str, cfg: dict, onu_addr: str, ports: list,
+                pause: int = 1) -> str:
+    """Lock ETH ports, sleep 1s (fixed), unlock. Returns combined output."""
+    import time as _time
+    v = cfg['vendor']
+    C = '(config)#' if v != 'huawei' else 'config'
+    G = 'pon-onu-mng'
+    p = cfg['prompt']
+    if v == 'zte_c620':
+        C = G = p
+    conf = vcmd(cfg, 'conf_t')
+
+    lock_cmds = [(conf, C), (f'pon-onu-mng {onu_addr}', G)]
+    for port in ports:
+        lock_cmds.append((f'interface eth eth_0/{port} state lock', G))
+    lock_cmds += [('!', p), ('exit', p)]
+
+    unlock_cmds = [(conf, C), (f'pon-onu-mng {onu_addr}', G)]
+    for port in ports:
+        unlock_cmds.append((f'interface eth eth_0/{port} state unlock', G))
+    unlock_cmds += [('!', p), ('exit', p)]
+
+    log.info(f'flap {onu_addr} ports={ports}: locking...')
+    out1 = olt_run_write(olt_name, lock_cmds, 30)
+    log.info(f'flap {onu_addr} lock result: {str(out1)[:200]}')
+    _time.sleep(1)
+    out2 = olt_run_write(olt_name, unlock_cmds, 30)
+    log.info(f'flap {onu_addr} unlock result: {str(out2)[:200]}')
+    return '\n'.join(o for o in (out1 or []) + (out2 or []) if o)
+
+
+@diag_bp.post('/onu_interface')
+@login_required
+def onu_interface():
+    """sh interface <onu> — rates/bandwidth for ONU interface"""
+    d = request.json or {}
+    olt_name = d.get('olt'); onu_addr = d.get('onu_addr', '')
+    if onu_addr:
+        try: onu_addr = _safe_onu_iface(onu_addr)
+        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg  = get_olt_config(olt_name)
+        outs = olt_run(olt_name, [(f'sh interface {onu_addr}', cfg['prompt'])], 20)
+        return jsonify({'raw': outs[0] if outs else '', 'stats': _parse_interface_stats(outs[0] if outs else '')})
+    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/port_interface')
+@login_required
+def port_interface():
+    """
+    OLT port interface stats via telnet (sh interface gpon-olt_X/X/X).
+    Telnet gives rates, peaks, drops — richer than SNMP counters.
+    """
+    d = request.json or {}
+    olt_name = d.get('olt'); onu_addr = d.get('onu_addr', '')
+    if onu_addr:
+        try: onu_addr = _safe_onu_iface(onu_addr)
+        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    _, _, olt_port = _onu_parts(onu_addr)
+    if not olt_port:
+        return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg  = get_olt_config(olt_name)
+        outs = olt_run(olt_name, [(f'sh interface {olt_port}', cfg['prompt'])], 20)
+        raw  = outs[0] if outs else ''
+        return jsonify({'raw': raw,
+                        'stats': _parse_interface_stats(raw, port=True),
+                        'source': 'telnet'})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/onu_config')
+@login_required
+def onu_config():
+    """sh onu running config <onu>"""
+    d = request.json or {}
+    olt_name = d.get('olt'); onu_addr = d.get('onu_addr', '')
+    if onu_addr:
+        try: onu_addr = _safe_onu_iface(onu_addr)
+        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg  = get_olt_config(olt_name)
+        if cfg['vendor'] == 'zte_c620':
+            # interface gpon_onu + pon-onu-mng ('$'-terminated) and vport (service-port)
+            outs = olt_run(olt_name, [(vcmd(cfg, 'run_onu', onu=onu_addr), cfg['prompt']),
+                                      (vcmd(cfg, 'run_vport', onu=onu_addr), cfg['prompt'])], 20)
+            raw = '\n'.join(o for o in outs if o and o.strip())
+            return jsonify({'raw': raw})
+        outs = olt_run(olt_name, [(f'sh onu running config {onu_addr}', cfg['prompt'])], 15)
+        return jsonify({'raw': outs[0] if outs else ''})
+    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/iface_config')
+@login_required
+def iface_config():
+    """sh running interface <onu>"""
+    d = request.json or {}
+    olt_name = d.get('olt'); onu_addr = d.get('onu_addr', '')
+    if onu_addr:
+        try: onu_addr = _safe_onu_iface(onu_addr)
+        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg  = get_olt_config(olt_name)
+        if cfg['vendor'] == 'zte_c620':
+            outs = olt_run(olt_name, [(vcmd(cfg, 'run_onu', onu=onu_addr), cfg['prompt'])], 15)
+        else:
+            outs = olt_run(olt_name, [(f'sh running interface {onu_addr}', cfg['prompt'])], 15)
+        return jsonify({'raw': outs[0] if outs else ''})
+    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/apply_cfg')
+@login_required
+def apply_cfg():
+    """Apply interface and/or pon-onu-mng commands to an ONU.
+
+    Body:
+      olt, onu_addr,
+      iface_cmds   — newline-separated lines for 'interface <onu>' section
+      pon_mng_cmds — newline-separated lines for 'pon-onu-mng <onu>' section
+      do_write     — bool, whether to run 'write' after applying
+    """
+    d = request.json or {}
+    olt_name = d.get('olt', '').strip()
+    onu_addr = d.get('onu_addr', '').strip()
+    iface_lines   = [l.strip() for l in (d.get('iface_cmds') or '').splitlines() if l.strip()]
+    pon_mng_lines = [l.strip() for l in (d.get('pon_mng_cmds') or '').splitlines() if l.strip()]
+    do_write = bool(d.get('do_write', False))
+
+    if not olt_name or not onu_addr:
+        return jsonify({'error': 'olt and onu_addr required'}), 400
+    if not iface_lines and not pon_mng_lines:
+        return jsonify({'error': 'Нет команд для применения'}), 400
+    try:
+        onu_addr = _safe_onu_iface(onu_addr)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    if not _RE_ONU.match(onu_addr):
+        return jsonify({'error': 'bad onu_addr'}), 400
+
+    try:
+        cfg  = get_olt_config(olt_name)
+        p    = cfg['prompt']
+        C    = '(config)#'
+        G    = 'pon-onu-mng'
+        if cfg['vendor'] == 'zte_c620':
+            C = G = p
+
+        cmds = [('conf t', C)]
+
+        if iface_lines:
+            cmds.append((f'interface {onu_addr}', p))
+            for line in iface_lines:
+                cmds.append((line, p))
+            cmds.append(('!', p))
+
+        if pon_mng_lines:
+            cmds.append((f'pon-onu-mng {onu_addr}', G))
+            for line in pon_mng_lines:
+                cmds.append((line, G))
+            cmds.append(('!', p))
+
+        cmds.append(('exit', p))
+
+        if do_write:
+            write_cmd = vcmd(cfg, 'write')
+            cmds.append((write_cmd, p))
+            outs = olt_run_write(olt_name, cmds, 90)
+        else:
+            outs = olt_run(olt_name, cmds, 30)
+
+        from logger import audit, get_current_user
+        audit(get_current_user(), 'apply_cfg', olt_name,
+              f'{onu_addr} iface={len(iface_lines)} pon={len(pon_mng_lines)} write={do_write}')
+
+        return jsonify({'raw': '\n'.join(o for o in outs if o), 'ok': True})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/olt_clock')
+@login_required
+def olt_clock():
+    """show clock + set clock to current time"""
+    d = request.json or {}
+    olt_name = d.get('olt'); action = d.get('action', 'show')
+    try:
+        cfg = get_olt_config(olt_name); p = cfg['prompt']
+        if action == 'set':
+            import time as _time, datetime as _dt
+            lt = _time.localtime()
+            now = _dt.datetime(lt.tm_year, lt.tm_mon, lt.tm_mday,
+                               lt.tm_hour, lt.tm_min, lt.tm_sec)
+            ts = now.strftime('%H:%M:%S %b ') + str(now.day) + now.strftime(' %Y')
+            log.info(f'clock set command: "clock set {ts}"')
+            outs = olt_run(olt_name, [(f'clock set {ts}', p)], 10)
+            log.info(f'clock set result: {outs}')
+        else:
+            outs = olt_run(olt_name, [('show clock', p)], 10)
+        return jsonify({'raw': outs[0] if outs else ''})
+    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/olt_uptime')
+@login_required
+def olt_uptime():
+    """
+    OLT uptime — SNMP first (sysUpTime, single GET, fast),
+    falls back to telnet 'sh system-group' if SNMP fails or community missing.
+    """
+    d = request.json or {}
+    olt_name = d.get('olt')
+    try:
+        cfg = get_olt_config(olt_name)
+        community = cfg.get('community', '')
+        if community:
+            from snmp import snmp_uptime_sync
+            result = snmp_uptime_sync(cfg['host'], community, timeout=5.0)
+            if 'error' not in result:
+                return jsonify({'raw': result['uptime_str'],
+                                'uptime': result['uptime_str'],
+                                'source': 'snmp'})
+        # Telnet fallback
+        outs = olt_run(olt_name, [('sh system-group', cfg['prompt'])], 10)
+        raw  = outs[0] if outs else ''
+        import re as _re
+        m = _re.search(r'Started before:\s*(.+)', raw)
+        return jsonify({'raw': raw,
+                        'uptime': m.group(1).strip() if m else 'N/A',
+                        'source': 'telnet'})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/olt_signals')
+@login_required
+def olt_signals_all():
+    """OLT TX signals for all active GPON ports (like diag.py olt_signals)"""
+    import re as _re
+    _RE_CARD = _re.compile(
+        r'^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+\S*\s+(\d+)\s+.*?(INSERVICE)', _re.M)
+    _RE_POWER = _re.compile(r'(-?\d+\.?\d*)\(dbm\)')
+    d = request.json or {}
+    olt_name = d.get('olt')
+    try:
+        cfg  = get_olt_config(olt_name); p = cfg['prompt']
+        outs = olt_run(olt_name, [('sh card', p)], 15)
+        card_raw = outs[0] if outs else ''
+        slots = []
+        for rack,shelf,slot,cfg_name,ports,_ in _RE_CARD.findall(card_raw):
+            # C300: GTGH/GTGO…; C620/C600: GFBH/GFCL… (add-card … GFBH in OLT config)
+            gpon_prefix = ('GT', 'GF') if cfg['vendor'] == 'zte_c620' else ('GT',)
+            if int(ports) > 0 and cfg_name.startswith(gpon_prefix):
+                slots.append((shelf, slot, int(ports)))
+        cmds = []
+        ifaces = []
+        for shelf, slot, port_count in slots:
+            for x in range(1, port_count + 1):
+                iface = f'gpon-olt_{shelf}/{slot}/{x}'
+                cmds.append((f'sh pon power olt-tx {iface}', p))
+                ifaces.append(iface)
+        results = []
+        if cmds:
+            outs2 = olt_run(olt_name, cmds, 30)
+            for iface, out in zip(ifaces, outs2):
+                m = _RE_POWER.search(out)
+                results.append({'iface': iface, 'power': m.group(1) if m else 'N/A'})
+        return jsonify({'signals': results})
+    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+
+
+def _parse_interface_stats(raw: str, port: bool = False) -> dict:
+    import re as _re
+    r = {}
+
+    # ── Input/Output rate — ZTE format: "Input rate : 12345 Bps 67 pps"
+    for key, pat in [
+        ('input_rate_bps',  r'Input\s+rate\s*:\s*(\d+)\s+Bps\s+(\d+)\s+pps'),
+        ('output_rate_bps', r'Output\s+rate\s*:\s*(\d+)\s+Bps\s+(\d+)\s+pps'),
+        ('input_peak_bps',  r'Input\s+peak\s+rate\s*:\s*(\d+)\s+Bps\s+(\d+)\s+pps'),
+        ('output_peak_bps', r'Output\s+peak\s+rate\s*:\s*(\d+)\s+Bps\s+(\d+)\s+pps'),
+    ]:
+        m = _re.search(pat, raw, _re.IGNORECASE)
+        if m:
+            r[key] = int(m.group(1))
+            r[key.replace('_bps', '_pps')] = int(m.group(2))
+
+    # ── Alternative format: "X bits/sec, Y packets/sec" (BDCOM/CDATA/Huawei)
+    if 'input_rate_bps' not in r:
+        m = _re.search(r'input.*?(\d+)\s+bits/sec.*?(\d+)\s+packets/sec', raw, _re.IGNORECASE)
+        if m:
+            r['input_rate_bps'] = int(m.group(1)) // 8  # bits→bytes
+            r['input_rate_pps'] = int(m.group(2))
+    if 'output_rate_bps' not in r:
+        m = _re.search(r'output.*?(\d+)\s+bits/sec.*?(\d+)\s+packets/sec', raw, _re.IGNORECASE)
+        if m:
+            r['output_rate_bps'] = int(m.group(1)) // 8
+            r['output_rate_pps'] = int(m.group(2))
+
+    # ── Alternative: "X Kbps / Y Kbps" 
+    if 'input_rate_bps' not in r:
+        m = _re.search(r'(\d+)\s*[Kk]bps.*?(\d+)\s*[Kk]bps', raw)
+        if m:
+            r['input_rate_bps']  = int(m.group(1)) * 1000 // 8
+            r['output_rate_bps'] = int(m.group(2)) * 1000 // 8
+
+    if port:
+        # ── Bandwidth throughput (ZTE)
+        for key, pat in [
+            ('input_bw_inst',  r'Input\s+Instantaneous\s+bandwidth\s+throughput\s*:\s*([\d.]+%)'),
+            ('output_bw_inst', r'Output\s+Instantaneous\s+bandwidth\s+throughput\s*:\s*([\d.]+%)'),
+            ('input_bw_avg',   r'Input\s+Average\s+bandwidth\s+throughput\s*:\s*([\d.]+%)'),
+            ('output_bw_avg',  r'Output\s+Average\s+bandwidth\s+throughput\s*:\s*([\d.]+%)'),
+        ]:
+            m = _re.search(pat, raw, _re.IGNORECASE)
+            if m:
+                r[key] = m.group(1)
+
+        # ── Drop packets
+        drops = _re.findall(r'DropPackets\s*:\s*(\d+)', raw)
+        if drops:
+            r['input_drops']  = int(drops[0])
+            r['output_drops'] = int(drops[1]) if len(drops) >= 2 else 0
+
+        # ── Multicast
+        m = _re.search(r'Output\s+Multicast\s+Instantaneous\s+rate\s*:\s*(\d+)\s+Bps\s+(\d+)\s+pps', raw, _re.IGNORECASE)
+        if m:
+            r['multicast_bps'] = int(m.group(1))
+            r['multicast_pps'] = int(m.group(2))
+
+        # ── Error counters (universal)
+        m = _re.search(r'Input\s+errors\s*:\s*(\d+)', raw, _re.IGNORECASE)
+        if m: r['input_errors'] = int(m.group(1))
+        m = _re.search(r'Output\s+errors\s*:\s*(\d+)', raw, _re.IGNORECASE)
+        if m: r['output_errors'] = int(m.group(1))
+
+    return r
+
+
+@diag_bp.post('/port_state_time')
+@login_required
+def port_state_time():
+    """
+    Get last offline time for offline ONU via SNMP (single walk).
+    Falls back to telnet detail-info if SNMP not available.
+    Body: {olt, onu_addr, idx_list: ['1/1/3:1', ...]}
+    """
+    d = request.json or {}
+    olt_name = d.get('olt')
+    onu_addr = d.get('onu_addr', '')
+    if onu_addr:
+        try: onu_addr = _safe_onu_iface(onu_addr)
+        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    idx_list = d.get('idx_list', [])
+    _, _, olt_port = _onu_parts(onu_addr)
+    if not olt_port:
+        return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg = get_olt_config(olt_name)
+        community = cfg.get('community', '')
+
+        # Try SNMP first — one walk for entire port
+        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
+            from snmp import get_port_offline_info_snmp_sync
+            offline_map = get_port_offline_info_snmp_sync(
+                cfg['host'], community, olt_port, timeout=10.0)
+            if offline_map is not None:
+                times = {}
+                for idx in idx_list:
+                    try:
+                        lead = int(str(idx).rsplit(':', 1)[-1])
+                        info = offline_map.get(lead, {})
+                        t     = info.get('time', '')
+                        cause = info.get('cause', '')
+                        times[idx] = {'time': t or 'N/A', 'cause': cause}
+                    except Exception:
+                        times[idx] = {'time': 'N/A', 'cause': ''}
+                return jsonify({'times': times, 'source': 'snmp'})
+
+        # Fallback: telnet sh gpon onu detail-info per ONU
+        p = cfg['prompt']
+        cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in idx_list]
+        if not cmds:
+            return jsonify({'times': {}})
+        outs = olt_run(olt_name, cmds, 15)
+        times = {}
+        for idx, raw in zip(idx_list, outs):
+            _, history = parse_onu_detail_info(raw)
+            offline_times = [
+                h['OfflineTime'] for h in history
+                if h['OfflineTime'] != '0000-00-00 00:00:00'
+            ]
+            times[idx] = max(offline_times) if offline_times else 'N/A'
+        return jsonify({'times': times, 'source': 'telnet'})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/olt_state_all')
+@login_required
+def olt_state_all():
+    """
+    Global 'sh gpon onu state' — all ONU on OLT.
+    SNs enriched via SNMP per port where possible.
+    """
+    d = request.json or {}
+    olt_name = d.get('olt')
+    lock = _get_olt_state_lock(olt_name or '')
+    if not lock.acquire(blocking=False):
+        return jsonify({'error': 'Запрос уже выполняется для этого OLT'}), 429
+    try:
+        if not olt_name:
+            lock.release()
+            return jsonify({'error': 'olt required'}), 400
+        cfg  = get_olt_config(olt_name)
+        p    = cfg['prompt']
+        outs = olt_run(olt_name, [('sh gpon onu state', p)], 60)
+        raw  = outs[0] if outs else ''
+        states   = parse_onu_state(raw, '')
+        total    = len(states)
+        working  = sum(1 for s in states if s['phase'] == 'working')
+        los      = sum(1 for s in states if s['phase'] == 'LOS')
+        dying    = sum(1 for s in states if s['phase'] == 'DyingGasp')
+        offline  = sum(1 for s in states if s['phase'] == 'OffLine')
+        disabled = sum(1 for s in states if s['admin'].lower() == 'disable')
+
+        # SN enrichment: Oxidized cache first, SNMP bulk walk only for missing
+        import re as _re
+        _re_idx = _re.compile(r'^\d+/(\d+)/(\d+):(\d+)$')
+        def _key(s):
+            m = _re_idx.match(s.get('idx', ''))
+            return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+        try:
+            from olt_profiles import get_cached_sn_map
+            cache_map = get_cached_sn_map(olt_name)
+            for s in states:
+                k = _key(s)
+                if k and k in cache_map:
+                    s['sn'] = cache_map[k]
+        except Exception as e:
+            log.debug(f'olt_state_all oxidized SN: {e}')
+        community = cfg.get('community', '')
+        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620') \
+                and any(not s.get('sn') for s in states):
+            try:
+                from snmp import get_all_onus_snmp_sync
+                sn_map = get_all_onus_snmp_sync(cfg['host'], community, timeout=10.0)
+                for s in states:
+                    if not s.get('sn'):
+                        k = _key(s)
+                        if k and k in sn_map:
+                            s['sn'] = sn_map[k]
+            except Exception as e:
+                log.debug(f'olt_state_all SNMP SN enrichment: {e}')
+
+        return jsonify({
+            'states': states,
+            'summary': {
+                'total': total, 'working': working,
+                'los': los, 'dying': dying, 'offline': offline, 'disabled': disabled,
+            }
+        })
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+    finally:
+        lock.release()
+
+
+@diag_bp.post('/olt_state_time')
+@login_required
+def olt_state_time():
+    """
+    Get last offline time for a list of ONU indices (whole OLT, not per-port).
+    Body: {olt, idx_list: ['1/1/2:5', ...]}  — only offline ONU passed.
+    """
+    d = request.json or {}
+    olt_name = d.get('olt')
+    idx_list = d.get('idx_list', [])
+    if not idx_list:
+        return jsonify({'times': {}})
+    try:
+        cfg  = get_olt_config(olt_name)
+        p    = cfg['prompt']
+        cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in idx_list]
+        outs = olt_run(olt_name, cmds, max(30, len(cmds) * 3))
+        times = {}
+        for idx, raw in zip(idx_list, outs):
+            _, history = parse_onu_detail_info(raw)
+            offline_times = [
+                h['OfflineTime'] for h in history
+                if h.get('OfflineTime', '0000-00-00 00:00:00') != '0000-00-00 00:00:00'
+            ]
+            times[idx] = max(offline_times) if offline_times else 'N/A'
+        return jsonify({'times': times})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/search_by_sn')
+@login_required
+def search_by_sn():
+    """sh gpon onu by sn <sn> — find ONU interface(s) across OLT."""
+    d = request.json or {}
+    olt_name = d.get('olt')
+    sn_raw = d.get('sn', '').strip()
+    if not sn_raw:
+        return jsonify({'error': 'sn required'}), 400
+    try:
+        from validators import safe_sn, safe_onu_iface
+        sn = safe_sn(sn_raw)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    try:
+        cfg  = get_olt_config(olt_name)
+        outs = olt_run(olt_name, [(f'sh gpon onu by sn {sn}', cfg['prompt'])], 20)
+        raw  = outs[0] if outs else ''
+        import re as _re
+        found = _re.findall(r'gpon-onu_\d+/\d+/\d+:\d+', raw)
+        return jsonify({'found': list(dict.fromkeys(found)), 'raw': raw})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/search_by_mac')
+@login_required
+def search_by_mac():
+    """Find ONU by MAC (any format: aa:bb.., aabb.., aa-bb.., plain) — SNMP MAC table walk."""
+    d = request.json or {}
+    olt_name = d.get('olt')
+    import re as _re
+    mac = _re.sub(r'[^0-9a-fA-F]', '', d.get('mac', '') or '').lower()
+    if len(mac) != 12:
+        return jsonify({'error': 'bad mac: нужно 12 hex-символов'}), 400
+    try:
+        cfg = get_olt_config(olt_name)
+        community = cfg.get('community', '')
+        if not community or cfg.get('vendor', 'zte') not in ('zte', 'zte_c620'):
+            return jsonify({'error': 'Поиск по MAC доступен только для ZTE с SNMP'}), 400
+        from snmp import find_onu_by_mac_sync
+        rows = find_onu_by_mac_sync(cfg['host'], community, mac, timeout=60.0)
+        found = list(dict.fromkeys(r['onu_iface'] for r in rows))
+        return jsonify({'found': found, 'rows': rows, 'mac': f'{mac[:4]}.{mac[4:8]}.{mac[8:]}'})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+# ─── Per-card refresh endpoints ───────────────────────────────────────────────
+
+@diag_bp.post('/card/signal')
+@login_required
+def card_signal():
+    """Refresh signal only — sh pon power attenuation <onu>"""
+    d = request.json or {}
+    olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
+    if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg  = get_olt_config(olt_name)
+        outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_addr), cfg['prompt'])], 15)
+        raw  = outs[0] if outs else ''
+        return jsonify({'signals': parse_signals(raw), 'raw_signal': raw})
+    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/card/mac')
+@login_required
+def card_mac():
+    """Refresh MACs — SNMP-first (ZTE), telnet fallback."""
+    d = request.json or {}
+    olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
+    if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg       = get_olt_config(olt_name)
+        community = cfg.get('community', '')
+        macs      = []
+
+        # SNMP: ZTE private MIB MAC table (fast, structured)
+        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
+            try:
+                from snmp import snmp_onu_macs_sync
+                snmp_macs = snmp_onu_macs_sync(cfg['host'], community, onu_addr, timeout=10.0)
+                if snmp_macs:
+                    macs = [{
+                        'mac':    m['mac'],
+                        'vlan':   str(m['vlan']),
+                        'vendor': _mac_vendor(m.get('mac_std', m['mac'])),
+                        'source': 'snmp',
+                    } for m in snmp_macs]
+                    return jsonify({'macs': macs, 'source': 'snmp'})
+                # SNMP empty — fall through to telnet
+            except Exception as e:
+                import logging as _log
+                _log.getLogger(__name__).debug(f'card_mac SNMP failed, telnet fallback: {e}')
+
+        # Telnet fallback
+        outs = olt_run(olt_name, [(vcmd(cfg, 'mac_table', onu=onu_addr), cfg['prompt'])], 20)
+        raw  = outs[0] if outs else ''
+        macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'telnet'}
+                for m in parse_mac_table(raw)]
+        return jsonify({'macs': macs, 'source': 'telnet'})
+    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/card/eth')
+@login_required
+def card_eth():
+    """Refresh ETH interfaces only — sh gpon remote-onu interface eth <onu>"""
+    d = request.json or {}
+    olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
+    if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg  = get_olt_config(olt_name)
+        outs = olt_run(olt_name, [(vcmd(cfg, 'eth_interfaces', onu=onu_addr), cfg['prompt'])], 15)
+        return jsonify({'eth_ifaces': parse_eth_interfaces(outs[0] if outs else '')})
+    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/card/info')
+@login_required
+def card_info():
+    """Refresh detail-info + history only — sh gpon onu detail-info <onu>"""
+    d = request.json or {}
+    olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
+    if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        cfg  = get_olt_config(olt_name)
+        outs = olt_run(olt_name, [(vcmd(cfg, 'detail_info', onu=onu_addr), cfg['prompt'])], 15)
+        raw  = outs[0] if outs else ''
+        info, history = parse_onu_detail_info(raw)
+        onu_status = onu_status_from_history(history, info)
+        return jsonify({'info': info, 'history': history, 'raw_detail': raw,
+                        'onu_status': onu_status['status'], 'last_change': onu_status['last_change']})
+    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/snmp/sysinfo')
+@login_required
+def snmp_sysinfo():
+    """
+    Fetch OLT system info via SNMP (sysName, sysDescr, uptime).
+    Body: {olt}  — looks up host+community from settings
+    """
+    d = request.json or {}
+    olt_name = d.get('olt', '')
+    try:
+        cfg = get_olt_config(olt_name)
+        from snmp import snmp_sys_info_sync
+        info = snmp_sys_info_sync(cfg['host'], cfg['community'])
+        return jsonify(info)
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/snmp/interfaces')
+@login_required
+def snmp_interfaces():
+    """
+    Combined: interface metadata + two-poll traffic measurement.
+    Body: {olt, interval}  — interval in seconds (3-30, default 5)
+    Returns interfaces sorted by ifName with in_bps/out_bps/in_pct/out_pct.
+    """
+    d = request.json or {}
+    olt_name = d.get('olt', '')
+    try:
+        interval = max(3.0, min(30.0, float(d.get('interval', 5))))
+        cfg = get_olt_config(olt_name)
+        community = cfg.get('community', '')
+        if not community:
+            return jsonify({'error': 'SNMP community не настроен для этого OLT'}), 400
+        from snmp import snmp_interfaces_with_traffic_sync
+        ifaces = snmp_interfaces_with_traffic_sync(cfg['host'], community, interval)
+        return jsonify({'interfaces': ifaces, 'total': len(ifaces), 'interval': interval})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500
+
+
+@diag_bp.post('/snmp/walk_debug')
+@login_required
+def snmp_walk_debug():
+    """
+    Debug: walk any OID and return raw results.
+    Body: {olt, oid}
+    """
+    d = request.json or {}
+    olt_name = d.get('olt', '')
+    oid      = d.get('oid', '').strip()
+    if not oid:
+        return jsonify({'error': 'oid required'}), 400
+    # Basic OID format check
+    import re as _re
+    if not _re.match(r'^[\d.]+$', oid):
+        return jsonify({'error': 'invalid OID format'}), 400
+    try:
+        cfg = get_olt_config(olt_name)
+        community = cfg.get('community', '')
+        if not community:
+            return jsonify({'error': 'community not configured'}), 400
+
+        import asyncio
+        from gufo.snmp import SnmpSession
+
+        async def _walk():
+            results = []
+            async with SnmpSession(addr=cfg['host'], community=community, timeout=15.0) as s:
+                async for full_oid, val in s.getnext(oid):
+                    # Stop if walked out of subtree
+                    if not full_oid.startswith(oid):
+                        break
+                    suffix = full_oid[len(oid)+1:] if full_oid.startswith(oid+'.') else full_oid
+                    # Decode value for display
+                    if isinstance(val, (bytes, bytearray)):
+                        hex_str = val.hex(' ').upper()
+                        try:
+                            ascii_str = val.decode('ascii', errors='replace')
+                        except Exception:
+                            ascii_str = ''
+                        display = f'Hex-STRING: {hex_str}'
+                        if ascii_str.strip():
+                            display += f'  (ASCII: {ascii_str!r})'
+                    else:
+                        display = str(val)
+                    results.append({'oid': full_oid, 'suffix': suffix, 'value': display, 'raw_type': type(val).__name__})
+            return results
+
+        rows = asyncio.run(_walk())
+        return jsonify({'oid': oid, 'host': cfg['host'], 'rows': rows, 'count': len(rows)})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500

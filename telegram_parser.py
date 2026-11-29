@@ -1,0 +1,268 @@
+"""Parse Telegram chat export JSON to build address book: {sn -> (login, address)}"""
+import re
+import logging
+
+log = logging.getLogger(__name__)
+
+_SERIAL_RE = re.compile(
+    r'\b(?:GP[O0]N|G[O0][O0]N|ZTEG[CcС]|ZTEC|HWTC|ZXHN)[A-Z0-9]+\b', re.I)
+_LOGIN_RE  = re.compile(r'\b(?:155\d{5}|355\d{5})\b')
+
+# Cyrillic lookalikes
+_CYR_MAP = str.maketrans('СсОоВвАа', 'CcOoBbAa')
+
+def _fix_sn(sn: str) -> str:
+    """Normalize common typos in serial number."""
+    s = sn.upper().translate(_CYR_MAP)
+    # Prefix fixes: GOON/G0ON/G00N/GP0N → GPON
+    if s[:4] in ('GOON', 'G0ON', 'G00N'):
+        s = 'GPON' + s[4:]
+    elif s[:4] == 'GP0N':
+        s = 'GPON' + s[4:]
+    elif s[:5] == 'ZTEGС':  # кириллическая С
+        s = 'ZTEGC' + s[5:]
+    # Fix O→0 in hex part (after prefix: GPON=4, ZTEGC=5, HWTC=4, ZXHN=4)
+    prefixes = [('GPON', 4), ('ZTEGC', 5), ('HWTC', 4), ('ZXHN', 4)]
+    for pfx, plen in prefixes:
+        if s.startswith(pfx):
+            s = pfx + s[plen:].replace('O', '0')
+            break
+    return s
+
+_MONTHS = (
+    r'января|февраля|марта|апреля|мая|июня|июля|августа|'
+    r'сентября|октября|ноября|декабря'
+)
+_DAYS = (
+    r'понедельник|вторник|среда|четверг|пятница|суббота|воскресенье|'
+    r'понед|втор|сред|четв|пятн|суб|воск|вск'
+)
+_STOP_PATTERNS = [
+    r'\bподкл\b', r'\bаб\b', r'\bна\s+счет\b', r'\bсчет\b',
+    r'\bпароль\b', r'\bлогин\b', r'\butm\b', r'\bмб\b',
+    r'\bап\b', r'\bмо\s+чс\b', r'\bплатная\s+точка\b',
+]
+
+
+def _normalize(text) -> str:
+    if isinstance(text, str):
+        return text
+    if isinstance(text, list):
+        parts = []
+        for p in text:
+            if isinstance(p, str):
+                parts.append(p)
+            elif isinstance(p, dict):
+                parts.append(p.get('text', ''))
+        return ''.join(parts)
+    return ''
+
+
+def _clean_address(text: str) -> str:
+    if not text:
+        return ''
+    text = text.replace('""', '"')
+    text = re.sub(r'(\+7|8)[\s-]?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}', '', text)
+    text = re.split(rf'\d+\s+(?:{_MONTHS})', text, flags=re.I)[0]
+    for pat in _STOP_PATTERNS:
+        text = re.split(pat, text, flags=re.I)[0]
+    text = re.sub(rf'(?<=[\s,.\-\u2013\u2014])({_DAYS}).*$', '', text, flags=re.I)
+    text = re.sub(r'[\s,.\-]+\d{{1,2}}(?:\s*-\s*\d{{1,2}})?$', '', text)
+    text = re.split(
+        r'\b(переоформление|переоформить|подкл|подключение)\b(?!\s+на\b).*',
+        text, flags=re.I)[0]
+    text = re.sub(r'\s+', ' ', text)
+    text = re.sub(r',\s*,', ',', text)
+    return text.strip(' ,.\n-')
+
+
+def _chain_lookup(old_sn: str, sn_db: dict, replacements: dict):
+    """Walk replacement chain backwards to find address entry."""
+    visited = set()
+    sn = old_sn
+    while sn not in visited:
+        if sn in sn_db:
+            return sn_db[sn]
+        visited.add(sn)
+        found = False
+        for k, v in replacements.items():
+            if v == sn and k not in visited:
+                sn = k; found = True; break
+        if not found:
+            break
+    return None
+
+
+def _db_lookup(old_sn: str):
+    """Look up SN in address book DB — fallback for incremental import."""
+    try:
+        from db import db_conn, fetchone
+        with db_conn() as conn:
+            row = fetchone(conn,
+                'SELECT login, address FROM address_book WHERE sn=?',
+                (old_sn,))
+        if row:
+            return (row.get('login') or '', row.get('address') or '')
+    except Exception:
+        pass
+    return None
+
+
+def parse_telegram(path: str, since_id: int = 0) -> tuple:
+    """
+    Parse Telegram JSON export. Logic identical to original script.
+    since_id: skip new message processing for id <= since_id.
+              addr_map always built for ALL messages for reply lookup.
+    Returns (dict{sn: (login, address)}, max_message_id).
+    """
+    import json
+
+    with open(path, encoding='utf-8-sig') as f:
+        data = json.load(f)
+
+    messages = data.get('messages', [])
+    max_id = max((m['id'] for m in messages), default=0)
+    log.info(f'telegram_parser: {len(messages)} messages, max_id={max_id}, since_id={since_id}')
+
+    sn_db        = {}
+    replacements = {}
+    addr_map     = {}
+    sn_messages  = {}
+
+    # ── Pass 1: SN + ADDRESS ─────────────────────────────────────────────────
+    for msg in messages:
+        mid  = msg['id']
+        text = _normalize(msg.get('text', ''))
+
+        # Build addr_map for ALL messages (needed for reply lookup)
+        addr_map[mid] = text
+
+        # since_id=0 means full import (no filter)
+        # IDs can be negative in some Telegram exports
+        if since_id != 0 and mid <= since_id:
+            continue
+
+        sns = [_fix_sn(s) for s in _SERIAL_RE.findall(text)]
+
+        if len(sns) >= 2:
+            for i in range(len(sns) - 1):
+                replacements[sns[i]] = sns[i + 1]
+
+        if not sns:
+            continue
+
+        reply = msg.get('reply_to_message_id')
+        if not reply:
+            continue
+
+        addr = _clean_address(addr_map.get(reply, ''))
+        if not addr:
+            continue
+
+        # Save ALL SNs from message (original: "ВАЖНО: сохраняем ВСЕ SN")
+        for sn in sns:
+            sn_messages[mid] = sn_messages.get(mid, [])
+            sn_messages[mid].append((sn, addr))
+
+    # ── После Pass 1: сохраняем все SN+адрес (логин необязателен) ───────────
+    for mid, pairs in sn_messages.items():
+        for sn, addr in pairs:
+            sn_db[sn] = ('', addr)
+
+    # ── Pass 2: LOGIN — обогащаем логином где есть ────────────────────────────
+    for msg in messages:
+        if since_id != 0 and msg['id'] <= since_id:
+            continue
+
+        text  = _normalize(msg.get('text', ''))
+        m     = _LOGIN_RE.search(text)
+        if not m:
+            continue
+
+        login = m.group(0)
+        reply = msg.get('reply_to_message_id')
+        mid   = msg['id']
+
+        # Case 1: login message replies to SN message
+        if reply in sn_messages:
+            for sn, addr in sn_messages[reply]:
+                sn_db[sn] = (login, addr)
+
+        # Case 2: login + SN in same message, reply = address message
+        sns_here = [_fix_sn(s) for s in _SERIAL_RE.findall(text)]
+        if sns_here and reply:
+            addr = _clean_address(addr_map.get(reply, ''))
+            if addr:
+                for sn in sns_here:
+                    sn_db[sn] = (login, addr)
+                    sn_messages[mid] = sn_messages.get(mid, [])
+                    sn_messages[mid].append((sn, addr))
+
+        # Case 3: replacement message without reply (2+ SNs, no reply)
+        if sns_here and len(sns_here) >= 2 and not reply:
+            old_sn = sns_here[0]
+            entry  = (sn_db.get(old_sn)
+                      or _chain_lookup(old_sn, sn_db, replacements)
+                      or _db_lookup(old_sn))
+            if entry:
+                old_login, addr = entry
+                # If no login in current message — inherit from old SN record
+                eff_login = login if login else old_login
+                sn_db[sns_here[-1]] = (eff_login, addr)
+
+    # ── Resolve replacement chains ────────────────────────────────────────────
+    def resolve(sn):
+        visited = set()
+        while sn in replacements and sn not in visited:
+            visited.add(sn)
+            sn = replacements[sn]
+        return sn
+
+    final_db = {}
+    for sn, entry in sn_db.items():
+        final_db[resolve(sn)] = entry
+
+    log.info(f'telegram_parser: {len(final_db)} SN resolved')
+    return final_db, max_id
+
+
+def save_address_book(db: dict) -> int:
+    from db import db_conn, execute, upsert_sql
+    import datetime
+    now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+    count = 0
+    sql = upsert_sql('address_book', ['sn', 'login', 'address', 'updated_at'], 'sn')
+    with db_conn() as conn:
+        for sn, (login, address) in db.items():
+            execute(conn, sql, (sn, login, address, now))
+            count += 1
+    return count
+
+
+def lookup_address(sn: str) -> dict:
+    from db import db_conn, fetchone
+    try:
+        with db_conn() as conn:
+            row = fetchone(conn,
+                'SELECT login, address FROM address_book WHERE sn=?',
+                (sn.upper(),))
+        if row:
+            return {'login': row['login'], 'address': row['address']}
+    except Exception:
+        pass
+    return {}
+
+
+def lookup_addresses(sns: list) -> dict:
+    if not sns:
+        return {}
+    from db import db_conn, fetchall
+    try:
+        placeholders = ','.join('?' * len(sns))
+        with db_conn() as conn:
+            rows = fetchall(conn,
+                f'SELECT sn, login, address FROM address_book WHERE sn IN ({placeholders})',
+                [s.upper() for s in sns])
+        return {r['sn']: {'login': r['login'], 'address': r['address']} for r in rows}
+    except Exception:
+        return {}

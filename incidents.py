@@ -1,0 +1,950 @@
+"""
+Incident management (Этап 1): приём алертов Alertmanager, дедупликация, уведомления.
+
+Настройки (settings['incidents'], все опционально):
+  label_olt          имя label с OLT            (default 'olt')
+  label_port         имя label с PON-портом     (default 'pon_port')
+  skip_alertname_re  алерты, которые игнорируем (default 'start|recover')
+  mass_ratio         доля ONU с одной причиной  (default 0.6)
+  mass_min           минимум ONU с причиной     (default 5)
+  window_min         окно давности отключения   (default 15)
+  telegram_token, telegram_chat_id, notify_url  — каналы уведомления ТП
+  vlogs_url, vlogs_user, vlogs_password, vl_*   — VictoriaLogs (Этап 2/3), см. DEFAULTS
+  topology           — {"olts": {OLT: {"uplink": SW, "site": "..."}},
+                        "switches": {SW: {"ip": "...", "parent": SW2, "syslog": ["host",..]}}}
+"""
+from __future__ import annotations
+
+import datetime
+import json
+import logging
+import re
+import subprocess
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+from db import db_conn, db_type, execute, fetchall, fetchone, load_settings
+
+log = logging.getLogger(__name__)
+
+ACTIVE = ('active', 'partial')
+DEDUP = ACTIVE + ('merged',)        # merged = дочерняя авария внутри мастера (Этап 4)
+_lock = threading.RLock()           # один воркер — достаточно process-lock
+_pool = ThreadPoolExecutor(6, thread_name_prefix='inc')
+_RE_PORT = re.compile(r'(\d+/\d+/\d+)')
+
+_DDL_SQLITE = '''
+CREATE TABLE IF NOT EXISTS incidents (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    dedup_key      TEXT NOT NULL,
+    scope          TEXT NOT NULL DEFAULT 'port',
+    olt            TEXT NOT NULL,
+    port           TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'active',
+    severity       TEXT NOT NULL DEFAULT '',
+    cause_tag      TEXT NOT NULL DEFAULT '',
+    cause_note     TEXT NOT NULL DEFAULT '',
+    cause_json     TEXT NOT NULL DEFAULT '',
+    affected_ports TEXT NOT NULL DEFAULT '[]',
+    peak_stops     INTEGER NOT NULL DEFAULT 0,
+    last_stops     INTEGER NOT NULL DEFAULT 0,
+    alerts_count   INTEGER NOT NULL DEFAULT 1,
+    started_at     TEXT NOT NULL,
+    last_signal_at TEXT NOT NULL,
+    analyzed_at    TEXT NOT NULL DEFAULT '',
+    closed_at      TEXT NOT NULL DEFAULT '',
+    closed_by      TEXT NOT NULL DEFAULT '',
+    close_reason   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_inc_key    ON incidents(dedup_key, status);
+CREATE INDEX IF NOT EXISTS idx_inc_status ON incidents(status, started_at);
+CREATE TABLE IF NOT EXISTS incident_alerts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    am_status   TEXT NOT NULL DEFAULT '',
+    alertname   TEXT NOT NULL DEFAULT '',
+    starts_at   TEXT NOT NULL DEFAULT '',
+    stops       INTEGER NOT NULL DEFAULT 0,
+    labels      TEXT NOT NULL DEFAULT '{}',
+    annotations TEXT NOT NULL DEFAULT '{}',
+    received_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inca_inc ON incident_alerts(incident_id);
+CREATE TABLE IF NOT EXISTS incident_sessions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL,
+    skey        TEXT NOT NULL,
+    login       TEXT NOT NULL DEFAULT '',
+    mac         TEXT NOT NULL DEFAULT '',
+    onu         TEXT NOT NULL DEFAULT '',
+    port        TEXT NOT NULL DEFAULT '',
+    cause       TEXT NOT NULL DEFAULT '',
+    stopped_at  TEXT NOT NULL DEFAULT '',
+    started_at  TEXT NOT NULL DEFAULT '',
+    recovered   INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (incident_id, skey)
+);
+CREATE TABLE IF NOT EXISTS incident_logs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    incident_id INTEGER NOT NULL,
+    ts          TEXT NOT NULL DEFAULT '',
+    host        TEXT NOT NULL DEFAULT '',
+    msg         TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_incl_inc ON incident_logs(incident_id);
+'''
+
+_DDL_MARIADB = [
+'''CREATE TABLE IF NOT EXISTS incidents (
+    id             INT AUTO_INCREMENT PRIMARY KEY,
+    dedup_key      VARCHAR(255) NOT NULL,
+    scope          VARCHAR(8)   NOT NULL DEFAULT 'port',
+    olt            VARCHAR(128) NOT NULL,
+    port           VARCHAR(64)  NOT NULL DEFAULT '',
+    status         VARCHAR(16)  NOT NULL DEFAULT 'active',
+    severity       VARCHAR(32)  NOT NULL DEFAULT '',
+    cause_tag      VARCHAR(32)  NOT NULL DEFAULT '',
+    cause_note     VARCHAR(512) NOT NULL DEFAULT '',
+    cause_json     TEXT,
+    affected_ports TEXT,
+    peak_stops     INT NOT NULL DEFAULT 0,
+    last_stops     INT NOT NULL DEFAULT 0,
+    alerts_count   INT NOT NULL DEFAULT 1,
+    started_at     VARCHAR(19) NOT NULL,
+    last_signal_at VARCHAR(19) NOT NULL,
+    analyzed_at    VARCHAR(19) NOT NULL DEFAULT '',
+    closed_at      VARCHAR(19) NOT NULL DEFAULT '',
+    closed_by      VARCHAR(64) NOT NULL DEFAULT '',
+    close_reason   VARCHAR(512) NOT NULL DEFAULT '',
+    KEY idx_inc_key (dedup_key, status),
+    KEY idx_inc_status (status, started_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4''',
+'''CREATE TABLE IF NOT EXISTS incident_alerts (
+    id          INT AUTO_INCREMENT PRIMARY KEY,
+    incident_id INT NOT NULL,
+    fingerprint VARCHAR(64)  NOT NULL DEFAULT '',
+    am_status   VARCHAR(16)  NOT NULL DEFAULT '',
+    alertname   VARCHAR(128) NOT NULL DEFAULT '',
+    starts_at   VARCHAR(32)  NOT NULL DEFAULT '',
+    stops       INT NOT NULL DEFAULT 0,
+    labels      TEXT,
+    annotations TEXT,
+    received_at VARCHAR(19) NOT NULL,
+    KEY idx_inca_inc (incident_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4''',
+'''CREATE TABLE IF NOT EXISTS incident_sessions (
+    id          INT AUTO_INCREMENT PRIMARY KEY,
+    incident_id INT NOT NULL,
+    skey        VARCHAR(190) NOT NULL,
+    login       VARCHAR(128) NOT NULL DEFAULT '',
+    mac         VARCHAR(32)  NOT NULL DEFAULT '',
+    onu         VARCHAR(64)  NOT NULL DEFAULT '',
+    port        VARCHAR(64)  NOT NULL DEFAULT '',
+    cause       VARCHAR(64)  NOT NULL DEFAULT '',
+    stopped_at  VARCHAR(19)  NOT NULL DEFAULT '',
+    started_at  VARCHAR(19)  NOT NULL DEFAULT '',
+    recovered   TINYINT NOT NULL DEFAULT 0,
+    UNIQUE KEY uq_inc_skey (incident_id, skey)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4''',
+'''CREATE TABLE IF NOT EXISTS incident_logs (
+    id          INT AUTO_INCREMENT PRIMARY KEY,
+    incident_id INT NOT NULL,
+    ts          VARCHAR(19)  NOT NULL DEFAULT '',
+    host        VARCHAR(128) NOT NULL DEFAULT '',
+    msg         VARCHAR(512) NOT NULL DEFAULT '',
+    KEY idx_incl_inc (incident_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4''',
+]
+
+# колонки, добавляемые миграцией (Этапы 2–4)
+_NEW_COLS = {
+    'parent_id':         ('INTEGER NOT NULL DEFAULT 0', 'INT NOT NULL DEFAULT 0'),
+    'olt_reach':         ("TEXT NOT NULL DEFAULT ''", "VARCHAR(16) NOT NULL DEFAULT ''"),
+    'term_json':         ("TEXT NOT NULL DEFAULT ''", 'TEXT'),
+    'rca_json':          ("TEXT NOT NULL DEFAULT ''", 'TEXT'),
+    'enrich_error':      ("TEXT NOT NULL DEFAULT ''", "VARCHAR(255) NOT NULL DEFAULT ''"),
+    'sessions_total':    ('INTEGER NOT NULL DEFAULT 0', 'INT NOT NULL DEFAULT 0'),
+    'sessions_recovered': ('INTEGER NOT NULL DEFAULT 0', 'INT NOT NULL DEFAULT 0'),
+    'recovery_pct':      ('INTEGER NOT NULL DEFAULT -1', 'INT NOT NULL DEFAULT -1'),
+}
+
+
+def _add_cols(c) -> None:
+    maria = db_type() == 'mariadb'
+    rows = fetchall(c, 'SHOW COLUMNS FROM incidents' if maria else 'PRAGMA table_info(incidents)')
+    have = {r['Field'] if maria else r['name'] for r in rows}
+    for col, (lite, mdb) in _NEW_COLS.items():
+        if col not in have:
+            execute(c, f'ALTER TABLE incidents ADD COLUMN {col} {mdb if maria else lite}')
+
+
+
+def ensure_tables() -> None:
+    with db_conn() as c:
+        if db_type() == 'mariadb':
+            for stmt in _DDL_MARIADB:
+                execute(c, stmt)
+        else:
+            c.executescript(_DDL_SQLITE)
+        _add_cols(c)
+
+
+def _now() -> str:
+    return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+
+DEFAULTS = {
+    'label_olt': 'olt', 'label_port': 'pon_port',
+    'label_switch': 'switch,device', 'label_iface': 'ifname,interface', 'skip_alertname_re': 'start|recover',
+    # причина отключения (SNMP): массовый DyingGasp/LOS
+    'mass_ratio': 0.6, 'mass_min': 5, 'window_min': 15,
+    # общее
+    'notify_delay_sec': 15, 'enrich_throttle_sec': 120, 'recheck_sec': 120,
+    'enrich_before_min': 2, 'syslog_before_min': 10,
+    'recovery_full_pct': 100,
+    # VictoriaLogs
+    'vlogs_url': '', 'vlogs_user': '', 'vlogs_password': '', 'vlogs_timeout': 20,
+    'vl_radius_filter': '', 'vl_f_status': 'Acct-Status-Type', 'vl_stop_value': 'Stop',
+    'vl_start_value': 'Start', 'vl_f_login': 'User-Name', 'vl_f_mac': 'Calling-Station-Id',
+    'vl_f_cause': 'Acct-Terminate-Cause', 'vl_f_circuit': 'Agent-Circuit-Id',
+    'vl_syslog_filter': '', 'vl_f_host': 'hostname',
+    'vl_syslog_re': (r'link.?down|dying.?gasp|\blos\b|loss of signal|sfp|transceiver|'
+                     r'power|reboot|restart|boot|fan|temperat|uplink|port.*down|lacp|stp'),
+    # RCA
+    'rca_window_min': 15, 'rca_port_min': 3, 'rca_olt_min': 2, 'topology': {},
+}
+
+
+def cfg() -> dict:
+    d = dict(DEFAULTS)
+    d.update({k: v for k, v in (load_settings().get('incidents') or {}).items()
+              if v not in (None, '')})
+    for k in ('mass_ratio',):
+        d[k] = float(d[k])
+        if d[k] > 1:                       # в UI вводят проценты
+            d[k] /= 100
+    for k in ('mass_min', 'window_min', 'notify_delay_sec', 'enrich_throttle_sec',
+              'recheck_sec', 'enrich_before_min', 'syslog_before_min', 'recovery_full_pct',
+              'rca_window_min', 'rca_port_min', 'rca_olt_min'):
+        d[k] = int(d[k])
+    if isinstance(d['topology'], str):
+        try:
+            d['topology'] = json.loads(d['topology'])
+        except ValueError:
+            d['topology'] = {}
+    return d
+
+
+_cfg = cfg   # обратная совместимость
+
+
+def _ago(sec: int) -> str:
+    return (datetime.datetime.now() - datetime.timedelta(seconds=sec)).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _norm_port(p: str) -> str:
+    m = _RE_PORT.search(p or '')
+    return f'gpon-olt_{m.group(1)}' if m else ''
+
+
+def _to_int(v) -> int:
+    try:
+        return int(float(str(v).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+# ─── WEBHOOK ─────────────────────────────────────────────────────────────────
+
+def process_webhook(payload: dict) -> dict:
+    """Alertmanager webhook v4 → инциденты. Возвращает сводку."""
+    c = cfg()
+    skip_re = re.compile(c['skip_alertname_re'], re.I) if c['skip_alertname_re'] else None
+    res = {'created': [], 'updated': [], 'skipped': 0, 'recovery_checks': []}
+    touched: set = set()
+    recov: set = set()
+
+    for al in payload.get('alerts') or []:
+        labels = al.get('labels') or {}
+        ann = al.get('annotations') or {}
+        olt = _pick(labels, c['label_olt'])
+        kind = 'olt'
+        if not olt:
+            olt, kind = _pick(labels, c['label_switch']), 'switch'
+        if not olt:
+            res['skipped'] += 1
+            continue
+        port = (_pick(labels, c['label_iface']) if kind == 'switch'
+                else _norm_port(labels.get(c['label_port'], '')))
+        if skip_re and skip_re.search(labels.get('alertname', '')):
+            recov.update(_find_ids(olt, port))          # Этап 3: массовые Start
+            continue
+        stops = _to_int(ann.get('stops') or ann.get('value') or labels.get('stops'))
+        am_status = al.get('status') or payload.get('status') or 'firing'
+        with _lock:
+            inc_id, created = _upsert_incident(olt, port, labels, stops, am_status, al, ann, kind)
+        if not inc_id:
+            continue
+        if am_status != 'firing':
+            recov.add(inc_id)                           # Stop-алерт погас → сверка
+            continue
+        (res['created'] if created else res['updated']).append(inc_id)
+        touched.add(inc_id)
+    res['recovery_checks'] = sorted(recov)
+    if touched or recov:
+        threading.Thread(target=_post, args=(list(res['created']), sorted(touched), sorted(recov)),
+                         daemon=True, name='inc-post').start()
+    return res
+
+
+def _pick(labels: dict, names: str) -> str:
+    """Первый непустой label из списка имён через запятую."""
+    for n in (names or '').split(','):
+        v = (labels.get(n.strip()) or '').strip()
+        if v:
+            return v
+    return ''
+
+
+def _find_ids(olt: str, port: str) -> list[int]:
+    with db_conn() as c:
+        rows = fetchall(c, f"SELECT id, port FROM incidents WHERE olt=? AND scope!='rca' "
+                           f"AND status IN (?,?,?)", (olt, *DEDUP))
+    return [r['id'] for r in rows if not port or r['port'] in ('', port)]
+
+
+def _upsert_incident(olt, port, labels, stops, am_status, al, ann, kind='olt'):
+    """kind='olt': уровни olt/port. kind='switch': оба уровня scope='switch' (port = интерфейс)."""
+    now = _now()
+    firing = am_status == 'firing'
+    sc_dev, sc_port = ('switch', 'switch') if kind == 'switch' else ('olt', 'port')
+    with db_conn() as c:
+        q = 'SELECT * FROM incidents WHERE status IN (?,?,?) AND olt=? AND scope=? '
+        inc = fetchone(c, q + "AND port='' ORDER BY id DESC LIMIT 1", (*DEDUP, olt, sc_dev)) \
+            if kind == 'switch' else \
+            fetchone(c, q + 'ORDER BY id DESC LIMIT 1', (*DEDUP, olt, 'olt'))
+        if not inc and port:
+            inc = fetchone(c, q + 'AND port=? ORDER BY id DESC LIMIT 1',
+                           (*DEDUP, olt, sc_port, port))
+        created = False
+        if not inc:
+            if not firing:           # resolved-алерт без аварии — игнор
+                return 0, False
+            scope = sc_port if port else sc_dev
+            key = (f'sw|{olt}|{port}' if kind == 'switch' else (f'{olt}|{port}' if port else olt))
+            iid = execute(c, 'INSERT INTO incidents (dedup_key,scope,olt,port,severity,'
+                             'affected_ports,peak_stops,last_stops,started_at,last_signal_at) '
+                             'VALUES (?,?,?,?,?,?,?,?,?,?)',
+                          (key, scope, olt, port, labels.get('severity', ''),
+                           json.dumps([port] if port else []), stops, stops, now, now))
+            created = True
+        else:
+            iid = inc['id']
+            ports = json.loads(inc['affected_ports'] or '[]')
+            if port and port not in ports:
+                ports.append(port)
+            if firing:
+                execute(c, 'UPDATE incidents SET last_signal_at=?, last_stops=?, '
+                           'peak_stops=?, alerts_count=alerts_count+1, affected_ports=? WHERE id=?',
+                        (now, stops, max(stops, inc['peak_stops']), json.dumps(sorted(ports)), iid))
+        execute(c, 'INSERT INTO incident_alerts (incident_id,fingerprint,am_status,alertname,'
+                   'starts_at,stops,labels,annotations,received_at) VALUES (?,?,?,?,?,?,?,?,?)',
+                (iid, al.get('fingerprint', ''), am_status, labels.get('alertname', ''),
+                 al.get('startsAt', ''), stops, json.dumps(labels, ensure_ascii=False),
+                 json.dumps(ann, ensure_ascii=False), now))
+    if inc and inc.get('parent_id'):
+        _refresh_master(inc['parent_id'])
+    return iid, created
+
+
+def _post(created: list, touched: list, recov: list) -> None:
+    """Фон после вебхука: обогащение → RCA/группировка → уведомления → сверка Start."""
+    try:
+        time.sleep(cfg()['notify_delay_sec'])           # дать шторму собраться
+        list(_pool.map(_safe(enrich), touched))
+        from incident_rca import run_rca
+        masters = run_rca()
+        for mid in masters:
+            _notify_new(mid)
+        for iid in created:
+            inc = _get(iid)
+            if inc and inc['status'] in ACTIVE and not inc['parent_id']:
+                _notify_new(iid)
+        for iid in recov:
+            _safe(check_recovery)(iid)
+    except Exception:
+        log.exception('incident post-processing')
+
+
+def _safe(fn):
+    def w(*a, **k):
+        try:
+            return fn(*a, **k)
+        except Exception as e:
+            log.warning(f'{fn.__name__}{a}: {e}')
+    return w
+
+
+def _get(iid: int) -> dict | None:
+    with db_conn() as c:
+        return fetchone(c, 'SELECT * FROM incidents WHERE id=?', (iid,))
+
+
+def _emit_update(iid: int, **kw) -> None:
+    _emit('incident_update', {'id': iid, **kw})
+
+
+# ─── ДОСТУПНОСТЬ УЗЛА ────────────────────────────────────────────────────────
+
+def host_alive(host: str, ports=(23, 22, 80, 443), timeout: float = 2.0) -> bool:
+    """TCP (accept или refused = жив) → ping. Блокирует не дольше ~4с."""
+    import asyncio
+
+    async def one(p):
+        try:
+            _r, w = await asyncio.wait_for(asyncio.open_connection(host, p), timeout)
+            w.close()
+            return True
+        except ConnectionRefusedError:
+            return True
+        except Exception:
+            return False
+
+    async def tcp():
+        return any(await asyncio.gather(*[one(p) for p in ports]))
+
+    try:
+        if asyncio.run(tcp()):
+            return True
+    except Exception as e:
+        log.debug(f'host_alive tcp {host}: {e}')
+    try:
+        return subprocess.run(['ping', '-c', '1', '-W', '2', host],
+                              capture_output=True, timeout=5).returncode == 0
+    except Exception:
+        return False
+
+
+# ─── ПРИЧИНА ОТКЛЮЧЕНИЯ ONU (SNMP), МАССОВЫЙ DyingGasp ───────────────────────
+
+def summarize_causes(offline: dict, since: str = '', conf: dict | None = None) -> dict:
+    """offline: {key: {'time','cause'}}. Фильтр по времени ≥ since, подсчёт причин."""
+    conf = conf or cfg()
+    causes: dict = {}
+    for v in offline.values():
+        t, cz = v.get('time', ''), v.get('cause', '') or 'Unknown'
+        if not t or (since and t < since):
+            continue
+        causes[cz] = causes.get(cz, 0) + 1
+    total = sum(causes.values())
+    out = {'total': total, 'causes': causes, 'mass': '', 'ratio': 0.0}
+    if total:
+        top, n = max(causes.items(), key=lambda kv: kv[1])
+        out['ratio'] = round(n / total, 2)
+        if n >= conf['mass_min'] and n / total >= conf['mass_ratio']:
+            out['mass'] = top
+    return out
+
+
+def port_offline_summary(olt_cfg: dict, olt_port: str, window_min: int | None = None,
+                         timeout: float = 5.0) -> dict | None:
+    """Свод причин отключения ONU на PON-порту. None — SNMP недоступен."""
+    comm = olt_cfg.get('community')
+    if not comm or olt_cfg.get('vendor', 'zte') not in ('zte', 'zte_c620'):
+        return None
+    from snmp import get_port_offline_info_snmp_sync
+    data = get_port_offline_info_snmp_sync(olt_cfg['host'], comm, olt_port, timeout)
+    if not data:
+        return None
+    w = window_min or cfg()['window_min']
+    since = (datetime.datetime.now() - datetime.timedelta(minutes=w)).strftime('%Y-%m-%d %H:%M:%S')
+    return summarize_causes(data, since)
+
+
+def _snmp_summary(inc: dict, ocfg: dict, c: dict) -> dict | None:
+    from snmp import get_port_offline_info_snmp_sync, get_olt_offline_info_snmp_sync
+    ports = json.loads(inc['affected_ports'] or '[]')
+    since = (datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
+             - datetime.timedelta(minutes=c['window_min'])).strftime('%Y-%m-%d %H:%M:%S')
+    data: dict = {}
+    if ports and len(ports) <= 8:
+        for p in ports:
+            for lead, v in get_port_offline_info_snmp_sync(
+                    ocfg['host'], ocfg['community'], p, 5.0).items():
+                data[(p, lead)] = v
+    else:
+        data = get_olt_offline_info_snmp_sync(ocfg['host'], ocfg['community'], 10.0)
+    return summarize_causes(data, since, c)
+
+
+# ─── ЭТАП 2: ОБОГАЩЕНИЕ ─────────────────────────────────────────────────────
+
+def _olt_names(olt: str, ocfg: dict | None) -> list[str]:
+    names = [olt]
+    if ocfg:
+        al = ocfg.get('aliases') or []
+        if isinstance(al, str):
+            al = [a.strip() for a in al.split(',') if a.strip()]
+        names += list(al)
+    return list(dict.fromkeys(n for n in names if n))
+
+
+def enrich(iid: int, force: bool = False) -> None:
+    """Доступность OLT, причины отключения (SNMP), Radius Stop-сессии и Syslog."""
+    c = cfg()
+    inc = _get(iid)
+    if not inc or inc['status'] not in DEDUP or inc['scope'] == 'rca':
+        return
+    if not force and inc['analyzed_at'] and inc['analyzed_at'] > _ago(c['enrich_throttle_sec']):
+        return
+    if inc['scope'] == 'switch':
+        return _enrich_switch(inc, c)
+    from olt_driver import get_olt_config
+    from incident_vlogs import enabled
+    olt = inc['olt']
+    try:
+        ocfg = get_olt_config(olt)
+    except ValueError:
+        ocfg = None
+    reach = 'unknown_olt' if not ocfg else ('up' if host_alive(ocfg['host']) else 'down')
+
+    snmp = None
+    if reach == 'up' and ocfg.get('community'):
+        try:
+            snmp = _snmp_summary(inc, ocfg, c)
+        except Exception as e:
+            log.warning(f'snmp summary #{iid}: {e}')
+
+    err, term, dg_syslog = '', None, 0
+    if enabled(c):
+        try:
+            term = _enrich_vlogs(inc, ocfg, c)
+            dg_syslog = term.pop('_dg', 0)
+        except Exception as e:
+            err = f'VictoriaLogs: {e}'[:250]
+            log.warning(f'vlogs enrich #{iid}: {e}')
+
+    tag, note = '', ''
+    if reach == 'down':
+        tag, note = 'olt_unreachable', ('OLT не отвечает (TCP 23/22/80/443 и ping) — вероятно, '
+                                        'пропало питание или связь с узлом')
+    elif snmp and snmp['mass'] == 'DyingGasp':
+        tag = 'mass_dying_gasp'
+        note = (f"Массовый DyingGasp: {snmp['causes']['DyingGasp']} из {snmp['total']} ONU "
+                f"({int(snmp['ratio'] * 100)}%) — вероятно, пропало питание")
+    elif snmp and snmp['mass'] in ('LOS', 'LOSi'):
+        tag = 'mass_los'
+        note = (f"Массовый {snmp['mass']}: {snmp['causes'][snmp['mass']]} из {snmp['total']} ONU "
+                f"({int(snmp['ratio'] * 100)}%) — вероятно, обрыв/авария ВОЛС")
+    elif dg_syslog >= c['mass_min']:
+        tag = 'mass_dying_gasp'
+        note = f'Syslog: {dg_syslog} сообщений DyingGasp с OLT — вероятно, пропало питание'
+    elif reach == 'unknown_olt':
+        note = f'OLT «{olt}» не найдена в настройках OLTman — проверка доступности невозможна'
+
+    with db_conn() as cn:
+        execute(cn, 'UPDATE incidents SET cause_tag=?, cause_note=?, cause_json=?, term_json=?, '
+                    'olt_reach=?, enrich_error=?, analyzed_at=? WHERE id=?',
+                (tag, note, json.dumps(snmp, ensure_ascii=False) if snmp else '',
+                 json.dumps(term, ensure_ascii=False) if term else '', reach, err, _now(), iid))
+    _emit_update(iid, cause_tag=tag, cause_note=note)
+
+
+def _device_ip(name: str, iid: int) -> str:
+    """IP коммутатора: топология → label алерта (ip/instance/address) → само имя."""
+    sw = ((cfg().get('topology') or {}).get('switches') or {}).get(name) or {}
+    if sw.get('ip'):
+        return sw['ip']
+    with db_conn() as cn:
+        row = fetchone(cn, 'SELECT labels FROM incident_alerts WHERE incident_id=? '
+                           'ORDER BY id DESC LIMIT 1', (iid,))
+    lab = json.loads(row['labels']) if row else {}
+    for k in ('ip', 'address', 'instance'):
+        v = (lab.get(k) or '').strip()
+        if v:
+            return v.rsplit(':', 1)[0] if v.count(':') == 1 else v
+    return name
+
+
+def _sw_names(name: str) -> list[str]:
+    sw = ((cfg().get('topology') or {}).get('switches') or {}).get(name) or {}
+    al = sw.get('aliases') or []
+    if isinstance(al, str):
+        al = [a.strip() for a in al.split(',') if a.strip()]
+    return list(dict.fromkeys([name, *al]))
+
+
+def _enrich_switch(inc: dict, c: dict) -> None:
+    """Коммутатор (FTTH, нет в OLTman): доступность, Radius Stop-сессии, syslog."""
+    import incident_vlogs as vl
+    name, iid = inc['olt'], inc['id']
+    ip = _device_ip(name, iid)
+    reach = 'up' if host_alive(ip) else 'down'
+    sw = ((cfg().get('topology') or {}).get('switches') or {}).get(name) or {}
+    err = ''
+    if vl.enabled(c):
+        try:
+            hosts = list(dict.fromkeys([name, ip, *(sw.get('syslog') or [])]))
+            t0 = datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
+            start = (t0 - datetime.timedelta(minutes=c['syslog_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
+            end = (datetime.datetime.now() + datetime.timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
+            _store_sessions(iid, vl.fetch_sessions(
+                c, _sw_names(name), inc['port'], 'stop', start, end, iface=True))
+            logs = vl.fetch_syslog(c, hosts, start, end, 300)
+            with db_conn() as cn:
+                rows = fetchall(cn, 'SELECT cause, COUNT(*) AS n FROM incident_sessions '
+                                    'WHERE incident_id=? GROUP BY cause', (iid,))
+                tot = fetchone(cn, 'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM '
+                                   'incident_sessions WHERE incident_id=?', (iid,))
+                n, r = tot['n'] or 0, int(tot['r'] or 0)
+                execute(cn, 'UPDATE incidents SET sessions_total=?, sessions_recovered=?, '
+                            'recovery_pct=?, term_json=? WHERE id=?',
+                        (n, r, int(r * 100 / n) if n else -1,
+                         json.dumps({'terminate': {(x['cause'] or '—'): x['n'] for x in rows}},
+                                    ensure_ascii=False), iid))
+                execute(cn, 'DELETE FROM incident_logs WHERE incident_id=?', (iid,))
+                for r in logs[:200]:
+                    execute(cn, 'INSERT INTO incident_logs (incident_id,ts,host,msg) VALUES (?,?,?,?)',
+                            (iid, r['ts'], r['host'][:128], r['msg'][:500]))
+        except Exception as e:
+            err = f'VictoriaLogs: {e}'[:250]
+    tag, note = ('switch_down', f'Коммутатор {name} ({ip}) не отвечает (TCP/ping)') if reach == 'down' else ('', '')
+    with db_conn() as cn:
+        execute(cn, 'UPDATE incidents SET cause_tag=?, cause_note=?, olt_reach=?, enrich_error=?, '
+                    'analyzed_at=? WHERE id=?', (tag, note, reach, err, _now(), iid))
+    _emit_update(iid, cause_tag=tag, cause_note=note)
+
+
+def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict) -> dict:
+    import incident_vlogs as vl
+    names = _olt_names(inc['olt'], ocfg)
+    t0 = datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
+    end = (datetime.datetime.now() + datetime.timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
+    start = (t0 - datetime.timedelta(minutes=c['enrich_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
+    sessions = vl.fetch_sessions(c, names, inc['port'], 'stop', start, end)
+    _store_sessions(inc['id'], sessions)
+
+    hosts = names + ([ocfg['host']] if ocfg and ocfg.get('host') else [])
+    s_start = (t0 - datetime.timedelta(minutes=c['syslog_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
+    logs = vl.fetch_syslog(c, hosts, s_start, end, 300)
+    with db_conn() as cn:
+        execute(cn, 'DELETE FROM incident_logs WHERE incident_id=?', (inc['id'],))
+        for r in logs[:200]:
+            execute(cn, 'INSERT INTO incident_logs (incident_id,ts,host,msg) VALUES (?,?,?,?)',
+                    (inc['id'], r['ts'], r['host'][:128], r['msg'][:500]))
+        rows = fetchall(cn, 'SELECT cause, COUNT(*) AS n FROM incident_sessions '
+                            'WHERE incident_id=? GROUP BY cause', (inc['id'],))
+        tot = fetchone(cn, 'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM incident_sessions '
+                           'WHERE incident_id=?', (inc['id'],))
+        n, r = tot['n'] or 0, int(tot['r'] or 0)
+        execute(cn, 'UPDATE incidents SET sessions_total=?, sessions_recovered=?, recovery_pct=? '
+                    'WHERE id=?', (n, r, int(r * 100 / n) if n else -1, inc['id']))
+    dg = sum(1 for r in logs if re.search(r'dying.?gasp', r['msg'], re.I))
+    return {'terminate': {(r['cause'] or '—'): r['n'] for r in rows}, '_dg': dg}
+
+
+def _store_sessions(iid: int, sessions: list[dict]) -> None:
+    with db_conn() as cn:
+        have = {r['skey'] for r in fetchall(
+            cn, 'SELECT skey FROM incident_sessions WHERE incident_id=?', (iid,))}
+        for s in sessions:
+            if s['skey'] in have:
+                continue
+            execute(cn, 'INSERT INTO incident_sessions (incident_id,skey,login,mac,onu,port,cause,'
+                        'stopped_at) VALUES (?,?,?,?,?,?,?,?)',
+                    (iid, s['skey'][:190], s['login'][:128], s['mac'][:32], s['onu'][:64],
+                     s['port'][:64], s['cause'][:64], s['ts']))
+
+
+# ─── ЭТАП 3: ВОССТАНОВЛЕНИЕ ─────────────────────────────────────────────────
+
+def check_recovery(iid: int) -> None:
+    """Сверка упавших сессий со Start-пакетами; статусы recovered / partial."""
+    c = cfg()
+    import incident_vlogs as vl
+    inc = _get(iid)
+    if not inc or inc['status'] not in DEDUP:
+        return
+    if inc['scope'] == 'rca':
+        _rollup(iid)
+        return
+    is_sw = inc['scope'] == 'switch'
+    if not vl.enabled(c) and not is_sw:
+        return
+    if not inc['sessions_total'] and vl.enabled(c):
+        enrich(iid, force=True)
+        inc = _get(iid)
+    if not inc['sessions_total']:
+        if is_sw and _all_resolved(iid):          # нет Radius-данных: закрываем по resolved
+            _apply_recovery_status(iid, 100)
+        return
+    from olt_driver import get_olt_config
+    try:
+        ocfg = None if is_sw else get_olt_config(inc['olt'])
+    except ValueError:
+        ocfg = None
+    t0 = datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
+    start = (t0 - datetime.timedelta(minutes=c['enrich_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
+    end = (datetime.datetime.now() + datetime.timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
+    starts = {s['skey']: s for s in vl.fetch_sessions(
+        c, _sw_names(inc['olt']) if is_sw else _olt_names(inc['olt'], ocfg),
+        inc['port'], 'start', start, end, iface=is_sw)}
+    with _lock, db_conn() as cn:
+        rows = fetchall(cn, 'SELECT id, skey, stopped_at, recovered FROM incident_sessions '
+                            'WHERE incident_id=?', (iid,))
+        for r in rows:
+            s = starts.get(r['skey'])
+            if s and not r['recovered'] and (not r['stopped_at'] or s['ts'] >= r['stopped_at']):
+                execute(cn, 'UPDATE incident_sessions SET recovered=1, started_at=? WHERE id=?',
+                        (s['ts'], r['id']))
+        tot = fetchone(cn, 'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM incident_sessions '
+                           'WHERE incident_id=?', (iid,))
+        n, rec = tot['n'] or 0, int(tot['r'] or 0)
+        pct = int(rec * 100 / n) if n else -1
+        execute(cn, 'UPDATE incidents SET sessions_total=?, sessions_recovered=?, recovery_pct=? '
+                    'WHERE id=?', (n, rec, pct, iid))
+    _apply_recovery_status(iid, pct)
+    if inc['parent_id']:
+        _rollup(inc['parent_id'])
+
+
+def _all_resolved(iid: int) -> bool:
+    """Все алерты аварии (по fingerprint) в последнем состоянии resolved."""
+    with db_conn() as cn:
+        rows = fetchall(cn, 'SELECT fingerprint, labels, am_status FROM incident_alerts '
+                            'WHERE incident_id=? ORDER BY id', (iid,))
+    last = {(r['fingerprint'] or r['labels']): r['am_status'] for r in rows}
+    return bool(last) and all(v != 'firing' for v in last.values())
+
+
+def _apply_recovery_status(iid: int, pct: int) -> None:
+    """Меняет статус аварии по проценту восстановления (дочерние остаются merged)."""
+    c = cfg()
+    inc = _get(iid)
+    if not inc or inc['status'] not in ACTIVE or pct < 0:
+        return
+    if pct >= c['recovery_full_pct']:
+        with db_conn() as cn:
+            execute(cn, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
+                        "close_reason=? WHERE id=?", (_now(), 'Восстановлено', iid))
+            _close_children(cn, iid, 'recovered', 'auto', 'Восстановлено')
+        _emit_update(iid, status='recovered')
+        threading.Thread(target=_send, args=(f"✅ Авария #{iid} ({_title(inc)}) восстановлена",), daemon=True).start()
+    elif pct > 0 and inc['status'] != 'partial':
+        with db_conn() as cn:
+            execute(cn, "UPDATE incidents SET status='partial' WHERE id=?", (iid,))
+        _emit_update(iid, status='partial')
+
+
+def _close_children(cn, pid: int, status: str, who: str, reason: str) -> None:
+    for k in fetchall(cn, 'SELECT id FROM incidents WHERE parent_id=? AND status IN (?,?,?)',
+                      (pid, *DEDUP)):
+        execute(cn, 'UPDATE incidents SET status=?, closed_at=?, closed_by=?, close_reason=? '
+                    'WHERE id=?', (status, _now(), who, reason, k['id']))
+        _close_children(cn, k['id'], status, who, reason)
+
+
+def _rollup(pid: int) -> None:
+    """Агрегаты мастера (Этап 4) + статус по суммарному восстановлению детей."""
+    _refresh_master(pid)
+    inc = _get(pid)
+    if inc:
+        _apply_recovery_status(pid, inc['recovery_pct'])
+
+
+def _refresh_master(pid: int) -> None:
+    with _lock, db_conn() as cn:
+        kids = fetchall(cn, 'SELECT * FROM incidents WHERE parent_id=?', (pid,))
+        if not kids:
+            return
+        ports: set = set()
+        for k in kids:
+            if k['scope'] == 'rca':
+                ports.update(json.loads(k['affected_ports'] or '[]'))
+            else:
+                ps = json.loads(k['affected_ports'] or '[]')
+                ports.update(f"{k['olt']} {p}".strip() for p in ps) if ps else ports.add(k['olt'])
+        tot = sum(k['sessions_total'] for k in kids)
+        rec = sum(k['sessions_recovered'] for k in kids)
+        own = fetchone(cn, 'SELECT scope, started_at, affected_ports FROM incidents WHERE id=?', (pid,))
+        started = min(k['started_at'] for k in kids)
+        if own['scope'] == 'rca':
+            execute(cn, 'UPDATE incidents SET peak_stops=?, last_stops=?, alerts_count=?, started_at=?, '
+                        'last_signal_at=?, affected_ports=?, sessions_total=?, sessions_recovered=?, '
+                        'recovery_pct=? WHERE id=?',
+                    (sum(k['peak_stops'] for k in kids), sum(k['last_stops'] for k in kids),
+                     sum(k['alerts_count'] for k in kids), started,
+                     max(k['last_signal_at'] for k in kids), json.dumps(sorted(ports)),
+                     tot, rec, int(rec * 100 / tot) if tot else -1, pid))
+        else:       # OLT/коммутатор как родитель: свои счётчики сохраняем
+            execute(cn, 'UPDATE incidents SET sessions_total=?, sessions_recovered=?, recovery_pct=? '
+                        'WHERE id=?', (tot, rec, int(rec * 100 / tot) if tot else -1, pid))
+    parent = _get(pid)
+    if parent and parent['parent_id']:
+        _refresh_master(parent['parent_id'])
+
+
+# фоновая сверка (Start-алерт может прийти один раз, сессии поднимаются долго)
+_bg_started = False
+
+
+def start_background() -> None:
+    global _bg_started
+    if _bg_started:
+        return
+    _bg_started = True
+
+    def loop():
+        while True:
+            time.sleep(max(30, cfg()['recheck_sec']))
+            try:
+                with db_conn() as cn:
+                    ids = [r['id'] for r in fetchall(
+                        cn, "SELECT id FROM incidents WHERE status IN (?,?,?) AND scope!='rca' "
+                            "AND sessions_total>0", DEDUP)]
+                for i in ids:
+                    _safe(check_recovery)(i)
+            except Exception:
+                log.exception('incident recheck loop')
+
+    threading.Thread(target=loop, daemon=True, name='inc-recheck').start()
+
+
+# ─── УВЕДОМЛЕНИЯ ─────────────────────────────────────────────────────────────
+
+def _emit(event: str, data: dict) -> None:
+    try:
+        from connection_manager import cm
+        if cm._sio:
+            cm._sio.emit(event, data)
+    except Exception as e:
+        log.debug(f'emit {event}: {e}')
+
+
+_KIND = {'switch': 'Коммутатор', 'site': 'Узел', 'olt': 'OLT'}
+
+
+def _title(inc: dict) -> str:
+    if inc['scope'] == 'rca':
+        k = (json.loads(inc['rca_json'] or '{}')).get('kind', '')
+        return f"{_KIND.get(k, 'Узел')} {inc['olt']}"
+    if inc['scope'] == 'switch':
+        return f"Коммутатор {inc['olt']} {inc['port']}".strip()
+    return f"{inc['olt']} {inc['port']}".strip()
+
+
+def _send(text: str) -> None:
+    c = cfg()
+    try:
+        import requests
+        if c.get('telegram_token') and c.get('telegram_chat_id'):
+            requests.post(f"https://api.telegram.org/bot{c['telegram_token']}/sendMessage",
+                          json={'chat_id': c['telegram_chat_id'], 'text': text}, timeout=5)
+        if c.get('notify_url'):
+            requests.post(c['notify_url'], json={'text': text}, timeout=5)
+    except Exception as e:
+        log.warning(f'notify: {e}')
+
+
+def _notify_new(inc_id: int) -> None:
+    inc = _get(inc_id)
+    if not inc:
+        return
+    lines = [f"🚨 Авария #{inc['id']}: {_title(inc)}"]
+    if inc['scope'] == 'rca':
+        lines.append('Первопричина найдена, дочерних аварий объединено: '
+                     f"{len(json.loads(inc['affected_ports'] or '[]'))} объектов")
+    if inc['cause_note']:
+        lines.append(inc['cause_note'])
+    lines += [f"Упало сессий (Stop): {inc['peak_stops']}", f"Начало: {inc['started_at']}"]
+    text = '\n'.join(lines)
+    _emit('incident_new', {'id': inc['id'], 'olt': inc['olt'], 'port': inc['port'],
+                           'stops': inc['peak_stops'], 'text': text})
+    _send(text)
+
+
+# ─── API ─────────────────────────────────────────────────────────────────────
+
+def list_incidents(archive: bool = False, limit: int = 200) -> list[dict]:
+    with db_conn() as c:
+        if archive:
+            rows = fetchall(c, 'SELECT * FROM incidents WHERE status NOT IN (?,?,?) '
+                               'ORDER BY id DESC LIMIT ?', (*DEDUP, limit))
+        else:
+            rows = fetchall(c, 'SELECT * FROM incidents WHERE status IN (?,?) AND parent_id=0 '
+                               'ORDER BY id DESC LIMIT ?', (*ACTIVE, limit))
+    return [_row(r) for r in rows]
+
+
+def _descendants(c, iid: int) -> list[int]:
+    out, stack = [iid], [iid]
+    while stack:
+        kids = fetchall(c, 'SELECT id FROM incidents WHERE parent_id=?', (stack.pop(),))
+        for k in kids:
+            out.append(k['id'])
+            stack.append(k['id'])
+    return out
+
+
+def get_incident(inc_id: int) -> dict | None:
+    with db_conn() as c:
+        r = fetchone(c, 'SELECT * FROM incidents WHERE id=?', (inc_id,))
+        if not r:
+            return None
+        ids = _descendants(c, inc_id)
+        ph = ','.join('?' * len(ids))
+        alerts = fetchall(c, 'SELECT id,incident_id,am_status,alertname,starts_at,stops,labels,'
+                             f'received_at FROM incident_alerts WHERE incident_id IN ({ph}) '
+                             'ORDER BY id DESC LIMIT 100', tuple(ids))
+        sessions = fetchall(c, 'SELECT incident_id,login,mac,onu,port,cause,stopped_at,started_at,'
+                               f'recovered FROM incident_sessions WHERE incident_id IN ({ph}) '
+                               'ORDER BY recovered ASC, stopped_at LIMIT 1000', tuple(ids))
+        logs = fetchall(c, f'SELECT incident_id,ts,host,msg FROM incident_logs '
+                           f'WHERE incident_id IN ({ph}) ORDER BY ts DESC LIMIT 300', tuple(ids))
+        kids = fetchall(c, 'SELECT * FROM incidents WHERE parent_id=? ORDER BY id', (inc_id,))
+    d = _row(r)
+    d.update(alerts=alerts, sessions=sessions, logs=logs, children=[_row(k) for k in kids])
+    d['title'] = _title(r)
+    return d
+
+
+def _row(r: dict) -> dict:
+    d = dict(r)
+    d['affected_ports'] = json.loads(d.get('affected_ports') or '[]')
+    d['cause'] = json.loads(d['cause_json']) if d.get('cause_json') else None
+    d['terminate'] = json.loads(d['term_json']).get('terminate') if d.get('term_json') else None
+    d['rca'] = json.loads(d['rca_json']) if d.get('rca_json') else None
+    d['title'] = _title(r)
+    for k in ('cause_json', 'term_json', 'rca_json'):
+        d.pop(k, None)
+    return d
+
+
+def close_incident(inc_id: int, user: str, reason: str = '') -> bool:
+    with _lock, db_conn() as c:
+        inc = fetchone(c, 'SELECT status, parent_id FROM incidents WHERE id=?', (inc_id,))
+        if not inc or inc['status'] not in DEDUP:
+            return False
+        execute(c, "UPDATE incidents SET status='closed', closed_at=?, closed_by=?, "
+                   "close_reason=? WHERE id=?", (_now(), user, reason[:500], inc_id))
+        _close_children(c, inc_id, 'closed', user, reason[:500])
+    if inc['parent_id']:
+        _refresh_master(inc['parent_id'])
+    _emit('incident_closed', {'id': inc_id})
+    return True
+
+
+def refresh_incident(inc_id: int) -> bool:
+    """Ручное «обновить»: обогащение + сверка Start (оператор из карточки)."""
+    inc = _get(inc_id)
+    if not inc or inc['status'] not in DEDUP:
+        return False
+    kids = [inc_id]
+    with db_conn() as c:
+        kids = _descendants(c, inc_id)
+    for i in kids:
+        _safe(enrich)(i, True)
+        _safe(check_recovery)(i)
+    return True

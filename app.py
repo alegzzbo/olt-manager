@@ -1,0 +1,382 @@
+"""
+OLT Manager — Flask application factory.
+
+Deployment options:
+  1. Development:   python app.py
+  2. Production:    gunicorn -k gthread -w 1 --threads 8 -b 0.0.0.0:5000 'app:create_app()'
+
+Why gthread and NOT gevent/eventlet:
+  - ConnectionManager uses a real asyncio event loop in a daemon thread.
+  - gevent monkey-patches asyncio and breaks the CM loop.
+  - gthread (OS threads) + async_mode='threading' works cleanly with CM.
+  - Only 1 worker process — CM is a process-level singleton with live Telnet sessions.
+"""
+import hashlib
+import os
+import threading
+
+from flask import Flask
+from flask_socketio import SocketIO
+from config import SECRET_KEY
+
+socketio = SocketIO()
+
+
+_static_hashes: dict = {}  # cached at startup
+
+def _file_hash(path: str, length: int = 8) -> str:
+    try:
+        mt = os.stat(path).st_mtime_ns
+    except Exception:
+        return 'dev'
+    c = _static_hashes.get(path)
+    if c and c[0] == mt:                 # file unchanged → cached hash
+        return c[1]
+    try:
+        with open(path, 'rb') as f:
+            h = hashlib.md5(f.read(), usedforsecurity=False).hexdigest()[:length]
+    except Exception:
+        h = 'dev'
+    _static_hashes[path] = (mt, h)
+    return h
+
+
+# ─── Simple API rate limiter ─────────────────────────────────────────────────
+import collections as _collections
+import time as _time_m
+_api_rl: dict = {}  # {ip: deque of timestamps}
+_api_rl_lock = __import__('threading').Lock()
+_api_rl_req_count = 0          # total requests seen (for periodic cleanup)
+_API_RL_MAX     = 60           # requests
+_API_RL_WIN     = 60           # per N seconds
+_API_RL_CLEANUP = 200          # run cleanup every N requests regardless of map size
+
+def check_api_rate_limit(ip: str) -> bool:
+    """Returns True if request is allowed."""
+    global _api_rl_req_count
+    now = _time_m.time()
+    with _api_rl_lock:
+        _api_rl_req_count += 1
+        # Periodic cleanup: remove IPs with no recent activity every 200 requests
+        # (previously only ran when map exceeded 1000 entries, allowing unbounded growth)
+        if _api_rl_req_count % _API_RL_CLEANUP == 0:
+            stale = [k for k, v in _api_rl.items() if not v or now - v[-1] > _API_RL_WIN * 2]
+            for k in stale:
+                del _api_rl[k]
+        dq = _api_rl.setdefault(ip, _collections.deque())
+        while dq and now - dq[0] > _API_RL_WIN:
+            dq.popleft()
+        if len(dq) >= _API_RL_MAX:
+            return False
+        dq.append(now)
+        return True
+
+
+def safe_error(e: Exception) -> str:
+    """In debug mode return full error, in production return generic message."""
+    import os
+    try:
+        from connection_manager import OltUnreachable
+        if isinstance(e, OltUnreachable):
+            return str(e)          # понятное сообщение, не прячем
+    except ImportError:
+        pass
+    if os.environ.get('FLASK_DEBUG') or os.environ.get('OLT_DEBUG'):
+        return str(e)
+    # Log full error but return safe message
+    import logging
+    logging.getLogger(__name__).debug(f'Suppressed error detail: {e}')
+    return 'Внутренняя ошибка сервера'
+
+
+def _get_or_create_secret() -> str:
+    """Load SECRET_KEY from DB or env, generating one if absent."""
+    import os, secrets
+    # Env var takes priority (for Docker/production)
+    env_key = os.environ.get('OLT_SECRET', '')
+    if env_key and env_key != 'olt-mgr-v4-change-me':
+        return env_key
+    # Try DB
+    try:
+        from db import load_settings, save_settings
+        s = load_settings()
+        if s.get('_secret_key'):
+            return s['_secret_key']
+        # Generate new key
+        key = secrets.token_hex(32)
+        s['_secret_key'] = key
+        save_settings(s)
+        return key
+    except Exception:
+        return secrets.token_hex(32)
+
+
+def create_app() -> Flask:
+    from db import load_settings
+    from connection_manager import cm
+
+    # ── Logging setup ─────────────────────────────────────────────────────────
+    import logging as _logging
+    from config import LOG_LEVEL
+    _logging.basicConfig(
+        level=LOG_LEVEL,
+        format='%(asctime)s %(levelname)s %(name)s: %(message)s',
+        datefmt='%Y-%m-%d %H:%M:%S',
+    )
+    _logging.getLogger('werkzeug').setLevel(_logging.WARNING)
+    _logging.getLogger('engineio').setLevel(_logging.WARNING)
+    _logging.getLogger('socketio').setLevel(_logging.WARNING)
+
+    app = Flask(__name__)
+    # Auto-generate and persist SECRET_KEY so sessions survive restarts
+    app.secret_key = _get_or_create_secret()
+
+    app.config['SESSION_COOKIE_HTTPONLY'] = True
+    app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+    app.config['TEMPLATES_AUTO_RELOAD'] = True    # index.html changes apply without restart
+    # Set OLT_HTTPS=1 in environment when the app is served behind HTTPS
+    app.config['SESSION_COOKIE_SECURE'] = os.environ.get('OLT_HTTPS', '0') == '1'
+
+    # ZTE C620 naming (gpon_onu-1/1/1:1) → canonical (gpon-onu_1/1/1:1) for every
+    # request: JSON body, query string and URL path args. Routes/validators then
+    # only ever see the canonical form; conversion back happens at the OLT boundary.
+    @app.before_request
+    def _canon_iface_names():
+        from flask import request
+        from validators import canon_iface
+
+        def walk(o):
+            if isinstance(o, str):
+                return canon_iface(o)
+            if isinstance(o, list):
+                for i, v in enumerate(o):
+                    o[i] = walk(v)
+            elif isinstance(o, dict):
+                for k, v in list(o.items()):
+                    o[k] = walk(v)
+            return o
+
+        if request.view_args:
+            for k, v in list(request.view_args.items()):
+                request.view_args[k] = canon_iface(v)
+        if request.is_json:
+            body = request.get_json(silent=True)
+            if isinstance(body, (dict, list)):
+                walk(body)          # in place — get_json() result is cached
+        if request.args:
+            try:
+                args = request.args.copy()
+                for k in list(args.keys()):
+                    args.setlist(k, [canon_iface(v) for v in args.getlist(k)])
+                request.args = args
+            except Exception:
+                pass
+
+    # API rate limiting
+    @app.before_request
+    def _rate_limit():
+        from flask import request, jsonify
+        # Exempt login and SSE streams
+        exempt = ('/api/auth/login',)
+        if request.path.startswith('/api/') and request.path not in exempt:
+            # API key requests are exempt from rate limit and CSRF
+            if request.headers.get('X-API-Key'):
+                return
+            ip = request.headers.get('X-Forwarded-For', request.remote_addr or '').split(',')[0].strip()
+            if not check_api_rate_limit(ip):
+                return jsonify({'error': 'Слишком много запросов'}), 429
+
+    @app.before_request
+    def _csrf_check():
+        """CSRF protection: browser requests must send X-Requested-With header."""
+        from flask import request, jsonify
+        if request.method not in ('POST', 'PUT', 'DELETE', 'PATCH'):
+            return
+        # Only check /api/ routes, not socket.io or other paths
+        if not request.path.startswith('/api/'):
+            return
+        # Exempt login endpoint
+        if request.path in ('/api/auth/login',):
+            return
+        # API key requests exempt
+        if request.headers.get('X-API-Key'):
+            return
+        # Browser requests must include X-Requested-With
+        if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
+            return jsonify({'error': 'CSRF check failed'}), 403
+
+    # Security headers
+    @app.after_request
+    def _security_headers(response):
+        response.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+        response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+        response.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+        response.headers.setdefault('Content-Security-Policy',
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+            "connect-src 'self' ws: wss:;")
+        # Long-lived cache for versioned static assets (main.js?v=..., style.css?v=...)
+        # The ?v=hash cache-buster ensures clients always get fresh content after deploys.
+        path = response.request.path if hasattr(response, 'request') else ''
+        if path.startswith('/static/') and response.status_code == 200:
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+        return response
+    app.config['PERMANENT_SESSION_LIFETIME'] = __import__('datetime').timedelta(hours=24)
+    app.config['MAX_CONTENT_LENGTH'] = 256 * 1024 * 1024  # 256MB for Telegram JSON import; restrict other endpoints in nginx
+
+    # Warn loudly if default SECRET_KEY is in use (production must set OLT_SECRET)
+    if SECRET_KEY == 'olt-mgr-v4-change-me':
+        import warnings
+        warnings.warn(
+            '\n' + '='*70 +
+            '\n  SECURITY: Default SECRET_KEY is in use!'
+            '\n  Set OLT_SECRET environment variable in production.'
+            '\n  Generate one with: python3 -c "import secrets; print(secrets.token_hex(32))"'
+            '\n' + '='*70,
+            RuntimeWarning, stacklevel=2
+        )
+
+    cm._sio = socketio
+
+    base = os.path.dirname(os.path.abspath(__file__))
+
+    @app.context_processor
+    def static_ver():
+        return {
+            'ver_js':  _file_hash(os.path.join(base, 'static', 'js',  'main.js')),
+            'ver_css': _file_hash(os.path.join(base, 'static', 'css', 'style.css')),
+        }
+
+    @app.get('/api/version')
+    def _api_version():
+        return {
+            'js':   _file_hash(os.path.join(base, 'static', 'js', 'main.js')),
+            'css':  _file_hash(os.path.join(base, 'static', 'css', 'style.css')),
+            'html': _file_hash(os.path.join(base, 'templates', 'index.html')),
+        }
+
+    from routes.address     import address_bp
+    from routes.esb         import esb_bp
+    from routes.bras       import bras_bp
+    from routes.diag       import diag_bp
+    from routes.reg        import reg_bp
+    from routes.copy_onu   import copy_bp
+    from routes.rogue      import rogue_bp
+    from routes.migrations import mig_bp
+    from routes.settings   import settings_bp
+    from routes.pages      import pages_bp
+    from routes.api_v1     import api_v1
+    from routes.zabbix     import zabbix_bp
+    from routes.oxidized   import oxidized_bp
+    from routes.incidents  import incidents_bp
+    from auth import auth_bp
+
+    for bp in (auth_bp, address_bp, esb_bp, bras_bp, diag_bp, reg_bp, copy_bp,
+               rogue_bp, mig_bp, settings_bp, pages_bp, api_v1, zabbix_bp,
+               oxidized_bp, incidents_bp):
+        app.register_blueprint(bp)
+
+    # ── One-time background init (safe under gunicorn --preload or not) ──────
+    _do_background_init(cm, load_settings)
+
+    # ── SocketIO — threading mode, compatible with CM asyncio loop ───────────
+    from flask import jsonify as _jsonify
+
+    @app.errorhandler(400)
+    def err_400(e): return _jsonify(error=str(e.description)), 400
+
+    @app.errorhandler(401)
+    def err_401(e): return _jsonify(error='Unauthorized'), 401
+
+    @app.errorhandler(403)
+    def err_403(e): return _jsonify(error='Forbidden'), 403
+
+    @app.errorhandler(404)
+    def err_404(e): return _jsonify(error='Not found'), 404
+
+    @app.errorhandler(500)
+    def err_500(e):
+        import logging as _logging
+        _logging.getLogger(__name__).exception('Unhandled 500')
+        return _jsonify(error='Внутренняя ошибка сервера'), 500
+
+    # CORS: allow same origin + any origins configured via OLT_CORS_ORIGINS env
+    _cors_origins = os.environ.get('OLT_CORS_ORIGINS', '').strip()
+    _cors_list = [o.strip() for o in _cors_origins.split(',') if o.strip()] if _cors_origins else []
+    socketio.init_app(
+        app,
+        cors_allowed_origins=_cors_list or None,  # None = same origin only
+        async_mode='threading',   # must match gunicorn worker: gthread
+    )
+
+    return app
+
+
+_init_done = threading.Event()
+
+log = __import__('logging').getLogger(__name__)
+
+def _do_background_init(cm, load_settings):
+    """
+    Run DB init + BRAS/OLT warm-up in a daemon thread so gunicorn
+    doesn't time out waiting for first worker request.
+    Guard with Event so only one worker does it (under --preload it
+    runs once in the master; without --preload each worker runs once —
+    that's fine since they each have their own CM instance).
+    """
+    def _init():
+        try:
+            from db import init_db, migrate_db, ensure_default_users
+            init_db()
+            migrate_db()
+            ensure_default_users()
+            from incidents import ensure_tables, start_background
+            ensure_tables()
+            start_background()
+
+            s = load_settings()
+
+            if s.get('bras'):
+                try:
+                    cm.init_bras(s['bras'])
+                except Exception as e:
+                    log.warning(f'BRAS init: {e}')
+
+            from olt_driver import get_olt_config
+            olt_cfgs = []
+            for olt in s.get('olts', []):
+                try:
+                    olt_cfgs.append(get_olt_config(olt['name']))
+                except Exception:
+                    pass
+            if olt_cfgs:
+                cm.warm_olt_pool(olt_cfgs)
+
+            if s.get('rogue_enabled'):
+                cm.start_rogue_timer(
+                    s.get('rogue_check_interval', 300),
+                )
+
+            oxd = s.get('oxidized', {})
+            if oxd.get('auto_sync') and oxd.get('url'):
+                cm.start_oxidized_timer(
+                    int(oxd.get('auto_sync_interval', 3600))
+                )
+        except Exception as e:
+            log.error(f'background_init: {e}')
+        finally:
+            _init_done.set()
+
+    threading.Thread(target=_init, daemon=True, name='bg-init').start()
+
+
+def main():
+    """Direct run — development only."""
+    app = create_app()
+    _init_done.wait(timeout=30)
+    socketio.run(app, host='0.0.0.0', port=5000, debug=False,
+                 allow_unsafe_werkzeug=True)
+
+
+if __name__ == '__main__':
+    main()

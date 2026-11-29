@@ -1,0 +1,169 @@
+"""Settings + audit log routes — /api/settings, /api/olts, /api/audit"""
+from flask import Blueprint, jsonify, request
+from auth import login_required, admin_required, csrf_protected
+from connection_manager import cm
+try:
+    from app import safe_error
+except ImportError:
+    def safe_error(e): return str(e)
+from db import load_settings, save_settings, invalidate_settings_cache, get_db, fetchall, test_db_connection
+
+settings_bp = Blueprint('settings', __name__)
+
+
+@settings_bp.get('/api/settings')
+@login_required
+def settings_get():
+    from flask import session
+    from db import load_users
+    import json as _j
+    s = _j.loads(_j.dumps(load_settings()))  # deep copy — avoid mutating cache
+    # Never expose secret key to anyone
+    s.pop('_secret_key', None)
+    # Non-admins get masked passwords and no SNMP community
+    user = load_users().get(session.get('user', ''), {})
+    if user.get('role') != 'admin':
+        # Mask OLT/BRAS credentials
+        creds = s.get('olt_credentials', {})
+        if creds.get('password'):  creds = dict(creds); creds['password']  = '***'; s['olt_credentials'] = creds
+        if creds.get('community'): creds = dict(creds); creds['community'] = '***'; s['olt_credentials'] = creds
+        for olt in s.get('olts', []):
+            if olt.get('password'): olt['password'] = '***'
+            if olt.get('community'): olt['community'] = '***'
+        for b in s.get('bras', []):
+            if b.get('password'): b['password'] = '***'
+        # Mask API tokens — Zabbix, Oxidized
+        if s.get('zabbix', {}).get('token'):
+            s['zabbix'] = dict(s['zabbix']); s['zabbix']['token'] = '***'
+        if s.get('oxidized', {}).get('token'):
+            s['oxidized'] = dict(s['oxidized']); s['oxidized']['token'] = '***'
+        if s.get('incidents'):
+            s['incidents'] = dict(s['incidents'])
+            for k in ('telegram_token', 'vlogs_password'):
+                if s['incidents'].get(k): s['incidents'][k] = '***'
+        # Mask any top-level token/api_key fields
+        for key in ('oxidized_token', 'zabbix_token', 'api_key', 'api_token'):
+            if s.get(key): s[key] = '***'
+        # Non-admins see no API keys at all
+        s.pop('api_keys', None)
+    else:
+        # Admins see keys masked to first 8 chars (full key only shown on creation)
+        s['api_keys'] = [
+            {**k, 'key': k['key'][:8] + '…'} for k in s.get('api_keys', [])
+        ]
+    return jsonify(s)
+
+
+@settings_bp.post('/api/settings')
+@csrf_protected
+@login_required
+@admin_required
+def settings_post():
+    d = request.json or {}
+    if not d:
+        return jsonify({'error': 'Empty request'}), 400
+    d.pop('_secret_key', None)  # never allow client to overwrite secret key
+    old = load_settings()
+
+    # Preserve original api_keys — client only gets masked versions (key[:8]+'…')
+    # so we must not overwrite with masked values
+    incoming_keys = d.get('api_keys', [])
+    if any('…' in str(k.get('key', '')) for k in incoming_keys):
+        d['api_keys'] = old.get('api_keys', [])  # keep originals from DB
+    save_settings(d)
+    invalidate_settings_cache()
+
+    # Reset pools for OLTs whose credentials changed
+    old_creds_global = old.get('olt_credentials', {})
+    new_creds_global = d.get('olt_credentials', {})
+    global_changed = (old_creds_global.get('username') != new_creds_global.get('username') or
+                      old_creds_global.get('password') != new_creds_global.get('password'))
+
+    old_olts = {o['host']: o for o in old.get('olts', []) if o.get('host')}
+    for olt in d.get('olts', []):
+        host = olt.get('host', '')
+        if not host:
+            continue
+        old_olt = old_olts.get(host, {})
+        # Check if per-OLT or global credentials changed
+        pw_changed = olt.get('password') != old_olt.get('password')
+        user_changed = olt.get('username') != old_olt.get('username')
+        if pw_changed or user_changed or (global_changed and not olt.get('password')):
+            cm.reset_olt_pool(host)
+
+    # Close pools for OLTs removed from settings
+    current_hosts = [o['host'] for o in d.get('olts', []) if o.get('host')]
+    cm.close_removed_olt_pools(current_hosts)
+    cm.stop_rogue_timer()
+    if d.get('rogue_enabled'):
+        cm.start_rogue_timer(d.get('rogue_check_interval', 300))
+    # Oxidized auto-sync timer
+    cm.stop_oxidized_timer()
+    oxd = d.get('oxidized', {})
+    if oxd.get('auto_sync') and oxd.get('url'):
+        cm.start_oxidized_timer(int(oxd.get('auto_sync_interval', 3600)))
+    return jsonify({'ok': True})
+
+
+@settings_bp.get('/api/olts')
+@login_required
+def olts_list():
+    s = load_settings()
+    return jsonify({'olts': [{'name': o['name'], 'host': o['host']} for o in s['olts']]})
+
+
+@settings_bp.post('/api/db/test')
+@login_required
+@admin_required
+def db_test():
+    """Test current DB connection from settings."""
+    ok, msg = test_db_connection()
+    return jsonify({'ok': ok, 'message': msg})
+
+
+# ─── AUDIT LOG ────────────────────────────────────────────────────────────────
+
+@settings_bp.get('/api/audit')
+@login_required
+@admin_required
+def audit_list():
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+        per  = min(500, max(1, int(request.args.get('per_page', 100))))
+    except (TypeError, ValueError):
+        page, per = 1, 100
+    search = request.args.get('search', '')
+    user_f = request.args.get('username', '')
+    action_f = request.args.get('action', '')
+    olt_f  = request.args.get('olt', '')
+    df     = request.args.get('date_from', '')
+    dt_    = request.args.get('date_to', '')
+
+    where, params = [], []
+    if search:
+        where.append('(username LIKE ? OR action LIKE ? OR olt LIKE ? OR detail LIKE ?)')
+        params += [f'%{search}%'] * 4
+    if user_f:
+        where.append('username=?'); params.append(user_f)
+    if action_f:
+        where.append('action LIKE ?'); params.append(f'%{action_f}%')
+    if olt_f:
+        where.append('olt LIKE ?'); params.append(f'%{olt_f}%')
+    if df:
+        where.append('timestamp>=?'); params.append(df)
+    if dt_:
+        where.append('timestamp<=?'); params.append(dt_ + ' 23:59:59')
+
+    ws = ('WHERE ' + ' AND '.join(where)) if where else ''
+
+    try:
+        db    = get_db()
+        total_row = fetchall(db, f'SELECT COUNT(*) AS n FROM audit_log {ws}', params)
+        total = total_row[0]['n'] if total_row else 0
+        rows  = fetchall(db,
+            f'SELECT * FROM audit_log {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+            params + [per, (page - 1) * per])
+        db.close()
+        return jsonify({'total': total, 'page': page, 'per_page': per, 'items': rows})
+    except Exception as e:
+        return jsonify({'error': safe_error(e)}), 500

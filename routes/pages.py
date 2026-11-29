@@ -1,0 +1,22 @@
+"""HTML page routes."""
+from flask import Blueprint, render_template, redirect, url_for, session, request
+from auth import login_required
+
+pages_bp = Blueprint('pages', __name__)
+
+
+@pages_bp.get('/login')
+def login_page():
+    if 'user' in session:
+        nxt = request.args.get('next', '')
+        # only same-site relative paths (no open redirect)
+        if nxt.startswith('/') and not nxt.startswith('//') and '\\' not in nxt:
+            return redirect(nxt)
+        return redirect(url_for('pages.index'))
+    return render_template('login.html')
+
+
+@pages_bp.get('/')
+@login_required
+def index():
+    return render_template('index.html')

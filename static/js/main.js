@@ -1,0 +1,6723 @@
+// ════════════════════════════════════
+// THEME
+// ════════════════════════════════════
+
+function themeApply(t) {
+  const theme = t || localStorage.getItem('theme') || 'dark';
+  // Avoid writing to S before it's defined (called very early)
+  //S.theme = theme;
+  document.documentElement.setAttribute('data-theme', theme);
+  localStorage.setItem('theme', theme);
+  const btn = document.getElementById('btn-theme');
+  if(btn) btn.textContent = theme === 'light' ? '☀️' : '🌙';
+}
+
+// Apply theme immediately from localStorage — before any network request
+// This prevents flash of wrong theme on page load
+(function(){ themeApply(localStorage.getItem('theme') || 'dark'); })();
+
+async function themeToggle() {
+  const cur = localStorage.getItem('theme') || 'dark';
+  const next = cur === 'dark' ? 'light' : 'dark';
+  themeApply(next);
+  POST('/auth/prefs', {key: 'theme', value: next}).catch(()=>{});
+}
+
+async function themeLoad() {
+  // Already applied from localStorage — just sync from server in background
+  try {
+    const d = await GET('/auth/prefs');
+    const serverTheme = d.theme || 'dark';
+    if(serverTheme !== (localStorage.getItem('theme') || 'dark')) {
+      themeApply(serverTheme);
+    }
+    // Merge all prefs into S.settings.user_prefs
+    if(typeof S !== 'undefined') {
+      if(!S.settings) S.settings = {};
+      S.settings.user_prefs = d;
+      // Request notification permission if user enabled it
+      if(d.notify_uncfg && 'Notification' in window && Notification.permission === 'default') {
+        Notification.requestPermission();
+      }
+    }
+  } catch(e) {
+    // 401 or network error — keep localStorage value, already applied
+  }
+}
+
+// ════════════════════════════════════
+// STATE
+// ════════════════════════════════════
+const S = {
+  settings: null, role: 'user', user: '',
+  selSess: null,
+  diagOlt: null, diagOnu: null, diagMacs: [], diagInfoData: {}, diagSigData: {},
+  copyOnus: [], editIdx: null,
+  migPage: 1,
+  regPollTimer: null, regOnuIface: null, regOlt: null,
+  theme: localStorage.getItem('theme') || 'dark',
+  pwTarget: null,
+  gemRowCount: 0,
+};
+
+// ════════════════════════════════════
+// Hot-reload: poll /api/version every 30s
+// CSS reloads silently, JS/HTML shows update notification
+(function() {
+  let _ver = null;
+  async function _checkVersion() {
+    try {
+      const v = await fetch('/api/version').then(r => r.json());
+      if(!_ver) { _ver = v; return; }
+      // CSS changed — reload silently
+      if(v.css !== _ver.css) {
+        const link = document.querySelector('link[href*="style.css"]');
+        if(link) {
+          const url = new URL(link.href);
+          url.searchParams.set('v', v.css);
+          link.href = url.toString();
+          _ver.css = v.css;
+        }
+      }
+      // JS or HTML changed — show notification
+      if(v.js !== _ver.js || v.html !== _ver.html) {
+        _ver = v;
+        _showUpdateToast();
+      }
+    } catch(e) {}
+  }
+  function _showUpdateToast() {
+    const id = 'hot-reload-toast';
+    if(document.getElementById(id)) return;
+    const el = document.createElement('div');
+    el.id = id;
+    el.style.cssText = 'position:fixed;bottom:70px;right:16px;z-index:9999;background:var(--acc);color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.4)';
+    el.innerHTML = '🔄 Доступно обновление — нажмите для применения';
+    el.onclick = () => location.reload();
+    document.body.appendChild(el);
+  }
+  setInterval(_checkVersion, 30000);
+})();
+document.addEventListener('visibilitychange', () => {
+  S.tabVisible = !document.hidden;
+});
+S.tabVisible = !document.hidden;
+
+document.addEventListener('DOMContentLoaded', async () => {
+  themeLoad();
+  try {
+    const me = await GET('/auth/me');
+    S.user = me.user; S.role = me.role;
+    document.getElementById('cur-user').textContent = `${me.user} (${me.role})`;
+    if (me.role === 'admin') {
+      document.getElementById('ni-users').classList.remove('h');
+      document.getElementById('ni-cfg').classList.remove('h');
+    } else {
+      // Non-admins: hide settings entirely
+      document.getElementById('ni-cfg')?.classList.add('h');
+    }
+  } catch(e) { window.location.href = '/login'; return; }
+
+  await loadSettings();
+  fillDropdowns();
+  rogueLoad();
+  if(S.settings?.rogue_enabled) _startUncfgPoll();
+  document.getElementById('srv-dot').className = 'dot ok';
+  document.getElementById('srv-txt').textContent = 'Online';
+
+  try {
+    const sock = io({
+      reconnection:        true,
+      reconnectionAttempts: Infinity,
+      reconnectionDelay:   1000,
+      reconnectionDelayMax: 10000,
+    });
+
+    sock.on('connect', () => {
+      document.getElementById('srv-dot').style.background = 'var(--ok)';
+      document.getElementById('srv-txt').textContent = 'Online';
+      // After reconnect — reload settings and uncfg state
+      // (server may have restarted with new data)
+      loadSettingsAndRender();
+      rogueLoad();
+    });
+
+    sock.on('disconnect', (reason) => {
+      document.getElementById('srv-dot').style.background = 'var(--warn)';
+      document.getElementById('srv-txt').textContent = 'Reconnecting...';
+    });
+
+    sock.on('connect_error', () => {
+      document.getElementById('srv-dot').style.background = 'var(--err)';
+      document.getElementById('srv-txt').textContent = 'Offline';
+    });
+
+    sock.on('rogue_update', (data) => {
+      // Use data from socket directly — avoids extra round-trip
+      if(data && data.results !== undefined) {
+        renderRogue(data.results, data.total);
+      } else {
+        rogueLoad();
+      }
+      _notifyNewUncfg(data);
+    });
+
+    sock.on('bad_signal', d => _notifyBadSignal(d));
+    sock.on('incident_new', d => _incNotify(d));
+    sock.on('incident_update', () => incLoad());
+    sock.on('incident_closed', () => incLoad());
+
+    // Make sock accessible for manual reconnect if needed
+    window._sock = sock;
+  } catch(e) {
+    console.warn('SocketIO init failed:', e);
+  }
+
+  // Request browser notification permission early
+  if('Notification' in window && Notification.permission === 'default') {
+    Notification.requestPermission();
+  }
+
+  // Add default gem row
+  addGemRow(); addGemRow(); addGemRow();
+
+  // ── URL deep-link: ?module=bras&q=user OR ?module=diag&olt=X&q=gpon-onu_... ──
+  _handleUrlParams();
+
+  // Delegated dblclick for MAC cells in diagnostics (data-dblclick="mac")
+  document.addEventListener('dblclick', function(ev) {
+    const td = ev.target.closest('[data-dblclick="mac"]');
+    if(!td) return;
+    ev.stopPropagation(); ev.preventDefault();
+    macCellDblClick(td);
+  });
+});
+
+function _handleUrlParams() {
+  const p = new URLSearchParams(location.search);
+  const mod = p.get('module');
+  if(!mod) return;
+
+  const navEl = document.querySelector(`.ni[onclick*="${CSS.escape(mod)}"]`);
+  if(!navEl) return;
+  nav(mod, navEl);
+
+  setTimeout(async () => {
+    if(mod === 'bras') {
+      const q = p.get('q');
+      if(q) { document.getElementById('bq').value = q; await brasSearch(); }
+    }
+    else if(mod === 'diag') {
+      // ?module=diag&ip=10.0.0.5&onu=1/2/3:5   (or olt=<name>, onu=gpon-onu_1/2/3:5)
+      let olt = (p.get('olt') || '').trim(), q = (p.get('q') || p.get('onu') || '').trim();
+      const ip = (p.get('ip') || '').trim();
+      // olt= may be a name, an alias or an IP; ip= is an explicit IP
+      const ref = olt || ip;
+      if(ref) {
+        if(!S.settings?.olts) { try { await loadSettings(); } catch(e) {} }
+        const L = ref.toLowerCase();
+        const list = S.settings?.olts || [];
+        const o = list.find(x => x.name === ref)
+               || list.find(x => (x.host || '').trim() === ref)
+               || list.find(x => (x.name || '').toLowerCase() === L)
+               || list.find(x => (Array.isArray(x.aliases) ? x.aliases
+                      : String(x.aliases || '').split(',')).some(a => String(a).trim().toLowerCase() === L));
+        if(o) olt = o.name;
+        else { olt = ''; toast(`OLT «${ref}» не найден в настройках`, 'warn'); }
+      }
+      q = _normOnu(q);
+      const portQ = _parsePort(p.get('port') || '');
+      if(olt) diagOltSelect(olt, olt);
+      const view = p.get('view') || '';                                  // state | signals | stats
+      if(olt && portQ)                 await diagQuickPort(portQ, view);   // ?port=1/1/1&view=signals
+      else if(olt && q)                { gv2('d-onu', q); S.diagOnu = q; diagRun(); }
+      else if(olt && ['olt','state','signals'].includes(p.get('check')))
+        await diagQuickOlt(p.get('check') === 'signals' || view === 'signals' ? 'signals' : 'state');   // ?check=olt | signals
+    }
+    else if(mod === 'reg') {
+      const olt = p.get('olt'), sn = p.get('q') || p.get('sn') || '';
+      if(olt) {
+        const sel = document.getElementById('r-olt');
+        if(sel) { sel.value = olt; S.regOlt = olt; }
+      }
+      if(sn) await regSelect('', sn, 0);
+    }
+    else if(mod === 'audit') {
+      const q = p.get('q') || p.get('sn') || '';
+      if(q) { gv2('rf-sn', q); regHistLoad(1); }
+    }
+  }, 400);
+}
+
+// ════════════════════════════════════
+// NAV
+// ════════════════════════════════════
+function nav(id, el) {
+  document.querySelectorAll('.panel').forEach(p => p.classList.remove('act'));
+  document.querySelectorAll('.ni').forEach(n => n.classList.remove('act'));
+  document.getElementById('p-'+id)?.classList.add('act');
+  el?.classList.add('act');
+  if(id === 'users') usersLoad();
+}
+
+
+// ════════════════════════════════════
+// API
+// ════════════════════════════════════
+const _pendingGets = new Map();  // dedup identical in-flight GET requests
+
+async function api(method, path, body) {
+  // Dedup identical GET requests — if same URL is already in-flight, reuse promise
+  if(method === 'GET' && _pendingGets.has(path)) {
+    return _pendingGets.get(path);
+  }
+  const promise = (async () => {
+    const r = await fetch('/api'+path, {
+      method, headers: {'Content-Type':'application/json', 'X-Requested-With':'XMLHttpRequest'},
+      body: body ? JSON.stringify(body) : undefined
+    });
+    if (r.status === 401) { window.location.href = '/login'; throw new Error('Unauthorized'); }
+  // Parse JSON safely — server may return HTML on unexpected errors
+  let d;
+  const ct = r.headers.get('content-type') || '';
+  if (ct.includes('application/json')) {
+    d = await r.json();
+  } else {
+    const text = await r.text();
+    try { d = JSON.parse(text); }
+    catch {
+      const msg = r.status === 504 ? 'OLT не отвечает — превышен таймаут соединения (504)'
+                : r.status === 502 ? 'Сервер недоступен (502)'
+                : r.status === 503 ? 'Сервис временно недоступен (503)'
+                : `Сервер вернул ошибку ${r.status}`;
+      d = { error: msg };
+    }
+  }
+  if (!r.ok) throw new Error(d.error || r.statusText);
+    return d;
+  })();
+  if(method === 'GET') {
+    _pendingGets.set(path, promise);
+    promise.finally(() => _pendingGets.delete(path));
+  }
+  return promise;
+}
+const GET  = p => api('GET', p);
+const POST = (p,b) => api('POST', p, b);
+const DEL  = p => api('DELETE', p);
+
+// ════════════════════════════════════
+// SETTINGS
+// ════════════════════════════════════
+async function loadSettingsAndRender() {
+  try {
+    await loadSettings();
+    fillDropdowns();
+    if(S.settings?.rogue_enabled) _startUncfgPoll();
+  } catch(e) {}
+}
+
+async function loadSettings() {
+  try {
+    S.settings = await GET('/settings');
+    renderCfg();
+  } catch(e) { toast('Ошибка загрузки настроек: '+e.message, 'err'); }
+}
+
+function renderCfg() {
+  const s = S.settings;
+  if (!s) return;
+  gv2('c-ou', s.olt_credentials?.username||'');
+  gv2('c-op', s.olt_credentials?.password||'');
+  gv2('c-oc', s.olt_credentials?.community||'public');
+  gv2('c-atten-warn', s.atten_warn ?? 28);
+  gv2('c-atten-err',  s.atten_err  ?? 31);
+  gv2('c-rx-warn',    s.rx_warn    ?? -25);
+  gv2('c-rx-err',     s.rx_err     ?? -28);
+  _applySignalThresholds();
+  _esbRenderCfg(s);
+  gv2('c-ri', s.rogue_check_interval||300);
+  _incCfgRender(s);
+  document.getElementById('c-ren').checked = !!s.rogue_enabled;
+  const _ncu = document.getElementById('c-notify-uncfg');
+  if(_ncu) _ncu.checked = !!(s.user_prefs?.notify_uncfg);
+  gv2('c-bras-pool', s.bras_pool_size||1);
+  gv2('c-olt-pool',  s.olt_pool_size||1);
+  const _kaEl = document.getElementById('c-ka-reconnect');
+  if(_kaEl) _kaEl.checked = !!s.olt_keepalive_reconnect;
+  // Oxidized
+  const oxd = s.oxidized||{};
+  gv2('c-oxd-url',      oxd.url   || '');
+  gv2('c-oxd-model',    oxd.model || 'ZTEOLT, ZTEOLT620');
+  const oxdAuto = document.getElementById('c-oxd-auto');
+  if(oxdAuto) oxdAuto.checked = !!oxd.auto_sync;
+  gv2('c-oxd-interval', oxd.auto_sync_interval || 3600);
+  const _oxdIpEl  = document.getElementById('c-oxd-auto-ip');
+  const _oxdAddEl = document.getElementById('c-oxd-auto-add');
+  if(_oxdIpEl)  _oxdIpEl.checked  = !!oxd.auto_update_ip;
+  if(_oxdAddEl) _oxdAddEl.checked = !!oxd.auto_add_olts;
+  // Monitor URL (NAGTECH / NMS)
+  gv2('c-monitor-url', s.monitor_url||'');
+  renderModelMap(s.onu_model_map||[]);
+  // Zabbix
+  const zbx = s.zabbix||{};
+  gv2('c-zbx-url', zbx.url||'');
+  // Token: show placeholder if saved, blank if not
+  const tokenEl = document.getElementById('c-zbx-token');
+  if(tokenEl) {
+    tokenEl.value = '';  // never pre-fill password fields
+    tokenEl.placeholder = zbx.token ? '••••••••  (сохранён)' : 'API Token';
+  }
+  gv2('c-zbx-models', (zbx.models||['C320']).join(', '));
+  renderBrasCfg(); renderOltCfg();
+  _fillRegHistOlts();
+  document.getElementById('rogue-auto-lbl').textContent =
+    s.rogue_enabled ? `Авто каждые ${s.rogue_check_interval}с` : 'Авто откл.';
+}
+
+function renderBrasCfg() {
+  const el = document.getElementById('bras-cfg');
+  el.innerHTML = (S.settings.bras||[]).map((b,i)=>`
+    <div style="background:var(--s2);border-radius:6px;padding:9px;margin-bottom:7px">
+      <div class="fr">
+        <div class="fg"><label class="fl">Имя</label><input class="fc" value="${E(b.name)}" oninput="S.settings.bras[${i}].name=this.value"></div>
+        <div class="fg"><label class="fl">Host</label><input class="fc" value="${E(b.host)}" oninput="S.settings.bras[${i}].host=this.value"></div>
+        <div class="fg"><label class="fl">Логин</label><input class="fc" value="${E(b.username)}" oninput="S.settings.bras[${i}].username=this.value"></div>
+        <div class="fg"><label class="fl">Пароль</label><input class="fc" type="password" value="${E(b.password)}" oninput="S.settings.bras[${i}].password=this.value"></div>
+        <button class="btn be bic bsm" style="margin-top:14px" onclick="S.settings.bras.splice(${i},1);renderBrasCfg()">✕</button>
+      </div>
+    </div>`).join('');
+}
+
+// OLT config sort/filter state
+const _oltCfgState = { sort: 'name', dir: 1, filter: '' };
+
+function renderOltCfg(onlyList = false) {
+  const el  = document.getElementById('olt-cfg');
+  const cnt = document.getElementById('olt-cfg-count');
+  const olts = S.settings.olts || [];
+  if(cnt) cnt.textContent = `(${olts.length})`;
+
+  // Build filtered + sorted index list
+  const q = _oltCfgState.filter.trim().toLowerCase();
+  let indices = olts.map((o,i) => i);
+  if(q) {
+    indices = indices.filter(i => {
+      const o = olts[i];
+      return (o.name||'').toLowerCase().includes(q)
+          || (o.host||'').toLowerCase().includes(q)
+          || (o.aliases||[]).some(a => a.toLowerCase().includes(q));
+    });
+  }
+  indices.sort((a,b) => {
+    const oa = olts[a], ob = olts[b];
+    const va = (_oltCfgState.sort === 'host' ? oa.host : oa.name) || '';
+    const vb = (_oltCfgState.sort === 'host' ? ob.host : ob.name) || '';
+    return va.localeCompare(vb, undefined, {numeric:true}) * _oltCfgState.dir;
+  });
+
+  const vendors = ['zte','zte_c620','huawei','bdcom','custom'];
+
+  // Render controls bar only once (not on filter input — to avoid focus loss)
+  if(!onlyList) {
+    const sortArrow = (key) => _oltCfgState.sort === key
+      ? (_oltCfgState.dir === 1 ? ' ↑' : ' ↓') : '';
+    const controls = `<div id="olt-cfg-controls" style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap">
+      <input class="fc" id="olt-cfg-filter" placeholder="🔍 Фильтр по имени / IP / алиасу"
+        style="flex:1;min-width:160px"
+        oninput="_oltCfgState.filter=this.value;renderOltCfg(true)">
+      <div style="display:flex;gap:4px">
+        <button class="btn bg bsm" id="olt-sort-name" onclick="_oltSortBy('name')">A–Z${sortArrow('name')}</button>
+        <button class="btn bg bsm" id="olt-sort-host" onclick="_oltSortBy('host')">IP${sortArrow('host')}</button>
+      </div>
+      <span id="olt-cfg-countbar" style="font-size:10px;color:var(--txt3)"></span>
+    </div>
+    <div id="olt-cfg-list"></div>`;
+    el.innerHTML = controls;
+  }
+
+  // Update sort button styles without re-rendering them
+  const sortKeys = ['name','host'];
+  sortKeys.forEach(key => {
+    const btn = document.getElementById(`olt-sort-${key}`);
+    if(!btn) return;
+    const arrow = _oltCfgState.sort === key ? (_oltCfgState.dir === 1 ? ' ↑' : ' ↓') : '';
+    btn.textContent = (key === 'name' ? 'A–Z' : 'IP') + arrow;
+    btn.style.borderColor = _oltCfgState.sort === key ? 'var(--acc)' : '';
+    btn.style.color       = _oltCfgState.sort === key ? 'var(--acc)' : '';
+  });
+
+  // Update counter
+  const countBar = document.getElementById('olt-cfg-countbar');
+  if(countBar) countBar.textContent = q ? `${indices.length} из ${olts.length}` : `всего: ${olts.length}`;
+
+  // Render only the list (separate container — does not affect filter input)
+  const listEl = document.getElementById('olt-cfg-list');
+  if(!listEl) return;
+
+  listEl.innerHTML = indices.map(i => {
+    const o = olts[i];
+    const isCustom = (o.vendor||'zte') === 'custom';
+    return `
+    <div style="background:var(--s2);border-radius:6px;padding:10px;margin-bottom:8px">
+      <div class="fr" style="margin-bottom:7px">
+        <div class="fg"><label class="fl">Имя</label>
+          <input class="fc" value="${E(o.name)}" oninput="S.settings.olts[${i}].name=this.value"></div>
+        <div class="fg"><label class="fl">Host/IP</label>
+          <input class="fc" value="${E(o.host)}" oninput="S.settings.olts[${i}].host=this.value"></div>
+        <div class="fg" style="max-width:140px"><label class="fl">Марка</label>
+          <select class="fc" onchange="S.settings.olts[${i}].vendor=this.value;renderOltCfg(true)">
+            ${vendors.map(v=>`<option value="${v}" ${(o.vendor||'zte')===v?'selected':''}>${v==='zte'?'ZTE C320/C300':v==='zte_c620'?'ZTE C620':v.toUpperCase()}</option>`).join('')}
+          </select></div>
+        <button class="btn be bic bsm" style="margin-top:14px" title="Удалить OLT"
+          onclick="if(confirm('Удалить OLT ${E(o.name||'?')}?')){S.settings.olts.splice(${i},1);renderOltCfg();fillDropdowns()}">✕</button>
+      </div>
+      <div class="fr" style="margin-bottom:7px">
+        <div class="fg"><label class="fl">Логин (пусто = глобальный)</label>
+          <input class="fc" value="${E(o.username||'')}" placeholder="(глобальный)"
+            autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"
+            oninput="S.settings.olts[${i}].username=this.value"></div>
+        <div class="fg"><label class="fl">Пароль</label>
+          <input class="fc" type="password" value="${E(o.password||'')}" placeholder="(глобальный)"
+            autocomplete="new-password" autocorrect="off" autocapitalize="none" spellcheck="false"
+            oninput="S.settings.olts[${i}].password=this.value"></div>
+        <div class="fg" style="max-width:120px"><label class="fl">SNMP Community</label>
+          <input class="fc" value="${E(o.community||'')}" placeholder="(глобальный)"
+            oninput="S.settings.olts[${i}].community=this.value"></div>
+        <div class="fg" style="max-width:80px"><label class="fl">Сессий</label>
+          <input class="fc" type="number" min="1" max="4" value="${o.pool_size||''}" placeholder="глоб."
+            oninput="S.settings.olts[${i}].pool_size=parseInt(this.value)||null"
+            title="Кол-во сессий для этого OLT (пусто = глобальное)"></div>
+      </div>
+      <div class="fg" style="margin-bottom:${isCustom?'7px':'0'}">
+        <label class="fl">Алиасы из Circuit ID (через запятую)</label>
+        <input class="fc" value="${E((o.aliases||[]).join(', '))}"
+          oninput="S.settings.olts[${i}].aliases=this.value.split(',').map(a=>a.trim()).filter(Boolean)">
+      </div>
+      ${isCustom ? `
+      <div style="margin-top:7px;padding:8px;background:var(--s3);border-radius:5px;border:1px solid var(--b1)">
+        <div style="font-size:10px;color:var(--txt3);margin-bottom:6px">⚙️ Custom vendor — переопределение подсказок входа</div>
+        <div class="fr" style="margin-bottom:5px">
+          <div class="fg"><label class="fl">Username prompt</label>
+            <input class="fc" value="${E(o.username_prompt||'Username:')}"
+              oninput="S.settings.olts[${i}].username_prompt=this.value"></div>
+          <div class="fg"><label class="fl">Password prompt</label>
+            <input class="fc" value="${E(o.password_prompt||'Password:')}"
+              oninput="S.settings.olts[${i}].password_prompt=this.value"></div>
+          <div class="fg" style="max-width:80px"><label class="fl">Shell prompt</label>
+            <input class="fc" value="${E(o.prompt||'#')}"
+              oninput="S.settings.olts[${i}].prompt=this.value"></div>
+        </div>
+        <div class="fg">
+          <label class="fl">Переопределение команд (JSON)</label>
+          <textarea class="fc" rows="2" style="font-size:10px"
+            oninput="try{S.settings.olts[${i}].cmd_overrides=JSON.parse(this.value)}catch(e){}"
+          >${E(JSON.stringify(o.cmd_overrides||{}, null, 2))}</textarea>
+        </div>
+      </div>` : ''}
+    </div>`;
+  }).join('') || `<div style="color:var(--txt3);font-size:11px;padding:8px">Нет OLT по фильтру</div>`;
+}
+
+function _oltSortBy(key) {
+  if(_oltCfgState.sort === key) _oltCfgState.dir *= -1;
+  else { _oltCfgState.sort = key; _oltCfgState.dir = 1; }
+  renderOltCfg(true);
+}
+
+function addBrasCfg() { S.settings.bras.push({name:'',host:'',username:'',password:''}); renderBrasCfg(); }
+function addOltCfg() {
+  S.settings.olts.unshift({name:'',host:'',vendor:'zte',aliases:[],username:'',password:'',community:''});
+  _oltCfgState.filter = '';
+  const filterEl = document.getElementById('olt-cfg-filter');
+  if(filterEl) filterEl.value = '';
+  renderOltCfg(true);
+  // Scroll to top and focus first input
+  const listEl = document.getElementById('olt-cfg-list');
+  if(listEl) { listEl.scrollIntoView({behavior:'smooth'}); listEl.querySelector('input')?.focus(); }
+  fillDropdowns();
+}
+
+async function cfgSave() {
+  const s = S.settings;
+  // Warn if credentials contain non-ASCII (e.g. Russian keyboard layout)
+  const checkAscii = (v, label) => {
+    if(v && /[^\x00-\x7F]/.test(v)) {
+      toast(`⚠️ ${label} содержит нелатинские символы — проверьте раскладку клавиатуры!`, 'err', 8000);
+      return false;
+    }
+    return true;
+  };
+  const pw = gv('c-op');
+  const ou = gv('c-ou');
+  if(!checkAscii(pw, 'Глобальный пароль') || !checkAscii(ou, 'Глобальный логин')) return;
+  // Check per-OLT passwords
+  for(const olt of (s.olts||[])) {
+    if(!checkAscii(olt.password, `Пароль OLT ${olt.name||olt.host}`)) return;
+    if(!checkAscii(olt.username, `Логин OLT ${olt.name||olt.host}`)) return;
+  }
+  s.olt_credentials = {username: ou, password: pw, community: gv('c-oc')};
+  s.atten_warn = parseFloat(gv('c-atten-warn')) || 28;
+  s.atten_err  = parseFloat(gv('c-atten-err'))  || 31;
+  s.rx_warn    = parseFloat(gv('c-rx-warn'))    || -25;
+  s.rx_err     = parseFloat(gv('c-rx-err'))     || -28;
+  _esbCollectCfg(s);
+  s.rogue_check_interval = parseInt(gv('c-ri'))||300;
+  if(!_incCfgCollect(s)) return;
+  s.rogue_enabled = document.getElementById('c-ren').checked;
+  // Per-user notification pref (saved via prefs API, not global settings)
+  const _ncuEl = document.getElementById('c-notify-uncfg');
+  if(_ncuEl) {
+    const notifyVal = _ncuEl.checked;
+    if(!s.user_prefs) s.user_prefs = {};
+    s.user_prefs.notify_uncfg = notifyVal;
+    POST('/auth/prefs', {key:'notify_uncfg', value:notifyVal}).catch(()=>{});
+    // Also save to localStorage as fallback for when prefs haven't loaded yet
+    localStorage.setItem('notify_uncfg', notifyVal ? 'true' : 'false');
+    if(notifyVal && 'Notification' in window && Notification.permission === 'default') {
+      Notification.requestPermission().then(perm => {
+        if(perm !== 'granted')
+          toast('Разрешите уведомления в браузере для получения оповещений', 'warn');
+      });
+    }
+  }
+  s.bras_pool_size = parseInt(gv('c-bras-pool'))||1;
+  s.olt_pool_size  = parseInt(gv('c-olt-pool'))||2;
+  s.olt_keepalive_reconnect = document.getElementById('c-ka-reconnect')?.checked||false;
+  // Save Zabbix config
+  s.zabbix = {
+    url:    gv('c-zbx-url'),
+    token:  gv('c-zbx-token') || s.zabbix?.token || '',  // preserve if field empty
+    models: gv('c-zbx-models').split(',').map(x=>x.trim()).filter(Boolean),
+  };
+  // Monitor URL
+  s.monitor_url = gv('c-monitor-url').trim();
+  s.onu_model_map = S.settings?.onu_model_map || [];
+  // Oxidized
+  s.oxidized = {
+    url:                gv('c-oxd-url').trim(),
+    model:              gv('c-oxd-model').trim() || 'ZTEOLT, ZTEOLT620',
+    auto_sync:          document.getElementById('c-oxd-auto')?.checked || false,
+    auto_sync_interval: parseInt(gv('c-oxd-interval')) || 3600,
+    auto_update_ip:     document.getElementById('c-oxd-auto-ip')?.checked  || false,
+    auto_add_olts:      document.getElementById('c-oxd-auto-add')?.checked || false,
+  };
+  setBtnLoad('btn-cfg-save', true, '💾 Сохранить');
+  try {
+    await POST('/settings', s);
+    toast('Настройки сохранены', 'ok');
+    fillDropdowns(); renderCfg();
+  } catch(e) { toast('Ошибка: '+e.message, 'err'); }
+  finally { setBtnLoad('btn-cfg-save', false, '💾 Сохранить'); }
+}
+
+function fillDropdowns() {
+  const olts = S.settings?.olts||[];
+  ['d-olt','r-olt','cp-s-olt','cp-d-olt'].forEach(id => {
+    const el = document.getElementById(id); if (!el) return;
+    const cur = el.value;
+    el.innerHTML = '<option value="">— OLT —</option>' +
+      olts.map(o=>`<option value="${E(o.name)}" ${o.name===cur?'selected':''}>${E(o.name)} (${E(o.host)})</option>`).join('');
+  });
+  const opts = '<option value="">Все</option>'+olts.map(o=>`<option value="${E(o.name)}">${E(o.name)}</option>`).join('');
+  ['mf-src','mf-dst'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=opts;});
+}
+
+// ════════════════════════════════════
+// AUTH
+// ════════════════════════════════════
+async function logout() {
+  await POST('/auth/logout', {});
+  window.location.href = '/login';
+}
+
+async function usersLoad() {
+  try {
+    const d = await GET('/auth/users');
+    const tbody = document.getElementById('users-tbody');
+    tbody.innerHTML = d.users.map(u=>`<tr>
+      <td>${E(u.username)}</td>
+      <td><span class="badge ${u.role==='admin'?'binfo2':'bok2'}">${u.role}</span></td>
+      <td><button class="btn bg bsm" onclick="openPwModal('${E(u.username)}')">🔑 Сменить</button></td>
+      <td>${u.username!=='admin'?`<button class="btn be bsm" onclick="userDel('${E(u.username)}')">✕</button>`:''}</td>
+    </tr>`).join('');
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+async function userAdd() {
+  const name=gv('u-name'),pw=gv('u-pass'),role=gv('u-role');
+  if(!name||!pw){toast('Заполните логин и пароль','warn');return;}
+  try{await POST('/auth/users',{action:'add',username:name,password:pw,role});toast('Добавлен','ok');usersLoad();}
+  catch(e){toast('Ошибка: '+e.message,'err');}
+}
+
+function openPwModal(u){S.pwTarget=u;document.getElementById('pw-user-lbl').textContent=u;document.getElementById('pw-new').value='';openModal('pw-modal');}
+async function userChangePw(){
+  const pw=gv('pw-new');if(!pw){toast('Введите пароль','warn');return;}
+  try{await POST('/auth/users',{action:'change_password',username:S.pwTarget,password:pw});toast('Пароль изменён','ok');closeModal('pw-modal');}
+  catch(e){toast('Ошибка: '+e.message,'err');}
+}
+
+async function userDel(u){
+  if(!confirm(`Удалить пользователя ${u}?`))return;
+  try{await POST('/auth/users',{action:'delete',username:u});toast('Удалён','ok');usersLoad();}
+  catch(e){toast('Ошибка: '+e.message,'err');}
+}
+
+// ════════════════════════════════════
+// BRAS
+// ════════════════════════════════════
+async function brasConnect() {
+  setBtnLoad('btn-bras-conn', true, '🔌 Переподключить');
+  try{
+    const d = await POST('/bras/connect',{});
+    const ok=Object.values(d.status).filter(Boolean).length;
+    toast(`BRAS: ${ok}/${Object.keys(d.status).length} подключено`,'ok');
+    updateBrasStatus(d.status);
+  }catch(e){toast('Ошибка: '+e.message,'err');}
+  finally{setBtnLoad('btn-bras-conn',false,'🔌 Переподключить');}
+}
+
+function updateBrasStatus(st) {
+  const total=Object.keys(st).length, ok=Object.values(st).filter(Boolean).length;
+  document.getElementById('bras-st').textContent = total?`BRAS: ${ok}/${total}`:'' ;
+}
+
+async function brasSearch() {
+  const q = gv('bq').trim();
+  if (!q) {toast('Введите запрос','warn');return;}
+  setBtnLoad('btn-bras-search', true, '🔍 Поиск');
+  S.selSess = null; window._selSess = null;
+  try {
+    const d = await POST('/bras/search', {query: q});
+    renderBrasSessions(d.sessions);
+    if (d.errors?.length) document.getElementById('bras-err-lbl').textContent = d.errors.join('; ');
+    else document.getElementById('bras-err-lbl').textContent = '';
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-bras-search', false, '🔍 Поиск'); }
+}
+
+// Traffic measurement state
+// Key identifies a unique BRAS session: bras+interface+ip+mac
+// All four must match between polls to calculate speed.
+// If session is re-established (reconnect), interface changes → new key → no false speed.
+const TR = {
+  prev: null,  // {key, bytes_in, bytes_out, pkts_in, pkts_out, ts}
+  curr: null,
+};
+
+function _sessKey(sess) {
+  // Unique identity of a live session — all four fields stable while session alive.
+  // If any changes (reconnect = new interface), key won't match → TR resets naturally.
+  return `${sess.bras}|${sess.interface}|${sess.ip}|${sess.mac}`;
+}
+
+function renderBrasSessions(sessions) {
+  window._sessions = sessions;
+  // reset traffic state on new search
+  TR.prev = null; TR.curr = null;
+  show('bras-out'); hide('bras-act'); hide('bras-tr-out'); hide('bras-speed-row'); hide('btn-bras-copy-tr');
+  document.getElementById('bras-cnt').textContent = sessions.length;
+  const tbody = document.getElementById('bras-tbody');
+  if (!sessions.length) {
+    const q = gv('bq').trim();
+    tbody.innerHTML = `<tr><td colspan="12"><div class="empty"><div class="ei">🔎</div>Не найдено
+      ${q ? `<div style="margin-top:8px;display:flex;gap:6px;justify-content:center;flex-wrap:wrap">
+        <button class="btn bg bsm" onclick="addrSearchFromBras('${E(q)}')">
+          📒 Адресная книга
+        </button>
+        <button class="btn bg bsm" onclick="nav('esb',document.querySelector('.ni[onclick*=esb]'));
+          gv2('esb-q','${E(q)}');esbSearch()">
+          🔎 Поиск абонента (ESB)
+        </button>
+      </div>` : ''}
+    </div></td></tr>`;
+    return;
+  }
+  tbody.innerHTML = sessions.map((s,i) => {
+    // Duplicate detection tag (yellow bg)
+    const isDup = sessions.filter(x=>x.bras===s.bras&&x.interface===s.interface).length > 1;
+    const isBlocked = (s.in_policy||'').toLowerCase().includes('block');
+    const rowStyle = isDup ? 'background:rgba(247,162,79,.08)' : isBlocked ? 'background:rgba(247,79,79,.08)' : '';
+
+    // hardware cell: click = open diag, dblclick = copy
+    const hw = E(s.hardware||'—');
+    const hwClick = s.parsed_olt && s.parsed_onu
+      ? `onclick="event.stopPropagation();brasOpenDiagFromHw(${i})" title="Клик — диагностика ONU"`
+      : `title="${E(s.circuit_id||'')}"`;
+
+    return `<tr onclick="brasSelect(${i})" id="br-${i}" style="${rowStyle}">
+      <td><span class="badge binfo2">${E(s.bras||'')}</span></td>
+      <td class="mono" style="font-size:10.5px"
+          ondblclick="event.stopPropagation();cpText('${E(s.interface||'')}');toast('Interface скопирован','ok')"
+          title="Dbl — копировать">${E(s.interface||'—')}</td>
+      <td class="mono"
+          ondblclick="event.stopPropagation();cpText('${E(s.ip||'')}');toast('IP скопирован','ok')"
+          title="Dbl — копировать">${E(s.ip||'—')}</td>
+      <td class="mono mac-cell"
+          data-mac="${E(s.mac||'')}"
+          data-vendor="${E(s.vendor||'')}"
+          onclick="event.stopPropagation()"
+          ondblclick="event.stopPropagation();macCellDblClick(this);return false"
+          title="Dbl — открыть в мониторинге / копировать"
+          >${E(s.mac||'—')}</td>
+      <td style="font-size:10px;color:var(--txt3)"
+          ondblclick="event.stopPropagation();cpText('${E(s.vendor||'')}');toast('Вендор скопирован','ok')">${E(s.vendor||'')}</td>
+      <td ondblclick="event.stopPropagation();cpText('${E(s.username||'')}');toast('Логин скопирован','ok')"
+          title="Dbl — копировать">${E(s.username||'—')}</td>
+      <td class="mono" style="font-size:10.5px;color:var(--acc);cursor:pointer" ${hwClick}
+          ondblclick="event.stopPropagation();cpText('${E(s.hardware||'')}');toast('Hardware скопирован','ok')">${hw}</td>
+      <td style="font-size:10.5px"
+          ondblclick="event.stopPropagation();cpText('${E(s.cpe||'')}');toast('CPE скопирован','ok')">${E(s.cpe||'—')}</td>
+      <td class="mono" style="font-size:10.5px"
+          ondblclick="event.stopPropagation();cpText('${E(s.port||'')}');toast('Port скопирован','ok')">${E(s.port||'—')}</td>
+      <td style="font-size:10px;color:var(--txt3)"
+          ondblclick="event.stopPropagation();cpText('${E(s.created||'')}');toast('Дата скопирована','ok')">${E(s.created||'—')}</td>
+      <td style="font-size:10px"
+          ondblclick="event.stopPropagation();cpText('${E(s.in_policy||'')}');toast('Policy In скопирован','ok')">${E(s.in_policy||'—')}</td>
+      <td style="font-size:10px"
+          ondblclick="event.stopPropagation();cpText('${E(s.out_policy||'')}');toast('Policy Out скопирован','ok')">${E(s.out_policy||'—')}</td>
+      <td onclick="event.stopPropagation()">
+        <button class="btn bg bsm bic" title="Адресный справочник" onclick="brasAddrBook(${i})">📒</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function brasSelect(i) {
+  document.querySelectorAll('#bras-tbody tr').forEach(r=>r.classList.remove('sel'));
+  const row = document.getElementById('br-'+i); if(row)row.classList.add('sel');
+  S.selSess = window._sessions[i]; window._selSess = S.selSess;
+  // Reset traffic measurement when selecting different session
+  TR.prev = null; TR.curr = null;
+  show('bras-act'); hide('bras-tr-out'); hide('bras-speed-row'); hide('btn-bras-copy-tr');
+}
+
+// Click on Hardware column → open diag
+function brasOpenDiagFromHw(i) {
+  const s = window._sessions[i];
+  if (!s) return;
+  const olt = s.parsed_olt, onu = s.parsed_onu;
+  if (!olt || !onu) { toast('Circuit ID не содержит данных для диагностики', 'warn'); return; }
+  const known = _findKnownOlt(olt);
+  if (!known) { toast(`OLT "${olt}" не в настройках — добавьте алиас`, 'err'); return; }
+  nav('diag', document.querySelector('.ni[onclick*="diag"]'));
+  document.getElementById('d-olt').value = known.name;   // canonical name from settings
+  gv2('d-olt-search', known.name);
+  gv2('d-onu', onu);
+  S.diagOlt = known.name; S.diagOnu = onu;
+  toast(`Диагностика: ${known.name} / ${onu}`, 'ok');
+}
+
+async function brasTraffic() {
+  if (!S.selSess) return;
+  setBtnLoad('btn-bras-traffic', true, '📊 Трафик');
+  const sessKey = _sessKey(S.selSess);
+  try {
+    const now = Date.now();
+    const d = await POST('/bras/traffic', {bras: S.selSess.bras, interface: S.selSess.interface});
+
+    show('bras-tr-out');
+
+    document.getElementById('tr-in').textContent  = fmtBytes(d.input_bytes);
+    document.getElementById('tr-out').textContent = fmtBytes(d.output_bytes);
+    document.getElementById('tr-in-pkt').textContent  = d.input_packets != null
+      ? `${d.input_packets.toLocaleString()} пакетов` : '';
+    document.getElementById('tr-out-pkt').textContent = d.output_packets != null
+      ? `${d.output_packets.toLocaleString()} пакетов` : '';
+
+    const curr = {
+      key: sessKey,
+      bytes_in:  d.input_bytes,   bytes_out: d.output_bytes,
+      pkts_in:   d.input_packets, pkts_out:  d.output_packets,
+      ts: now,
+    };
+
+    // Speed only if:
+    //   1. previous measurement exists
+    //   2. same session (bras+interface+ip+mac all match)
+    //   3. counters didn't reset (bytes didn't go backwards — can happen on BRAS reload)
+    //   4. interval is meaningful (>= 1s)
+    if (TR.prev && TR.prev.key === sessKey) {
+      const dt = (curr.ts - TR.prev.ts) / 1000;
+      const dBytesIn  = curr.bytes_in  - TR.prev.bytes_in;
+      const dBytesOut = curr.bytes_out - TR.prev.bytes_out;
+
+      if (dt >= 1 && dBytesIn >= 0 && dBytesOut >= 0) {
+        const dPktsIn  = Math.max(0, curr.pkts_in  - TR.prev.pkts_in);
+        const dPktsOut = Math.max(0, curr.pkts_out - TR.prev.pkts_out);
+
+        document.getElementById('tr-speed-in').textContent   = fmtBps(dBytesIn  / dt);
+        document.getElementById('tr-speed-out').textContent  = fmtBps(dBytesOut / dt);
+        document.getElementById('tr-speed-in-pkt').textContent  = `${(dPktsIn  / dt).toFixed(0)} pps`;
+        document.getElementById('tr-speed-out-pkt').textContent = `${(dPktsOut / dt).toFixed(0)} pps`;
+        document.getElementById('tr-speed-interval').textContent = `Интервал: ${dt.toFixed(1)}с`;
+        show('bras-speed-row');
+      } else if (dBytesIn < 0 || dBytesOut < 0) {
+        // Counter reset on BRAS (reboot / counter wrap) — store curr but don't show speed
+        hide('bras-speed-row');
+        toast('Счётчики BRAS сброшены, скорость будет со следующего запроса', 'warn');
+      }
+    }
+
+    TR.prev = curr;
+    TR.curr = curr;
+    show('btn-bras-copy-tr');
+
+  } catch(e) { toast('Ошибка трафика: ' + e.message, 'err'); }
+  finally { setBtnLoad('btn-bras-traffic', false, '📊 Трафик'); }
+}
+
+async function brasClear() {
+  if (!S.selSess) return;
+  if (!confirm(`Сбросить сессию ${S.selSess.interface} на ${S.selSess.bras}?`)) return;
+  try {
+    await POST('/bras/clear', {bras: S.selSess.bras, interface: S.selSess.interface});
+    toast('Сессия сброшена', 'ok');
+  } catch(e) { toast('Ошибка: '+e.message, 'err'); }
+}
+
+async function brasClearAll() {
+  const sessions = window._sessions;
+  if (!sessions?.length) { toast('Нет сессий', 'warn'); return; }
+  if (!confirm(`Сбросить ВСЕ ${sessions.length} сессий?`)) return;
+  let ok = 0, fail = 0;
+  // Per-BRAS semaphore — one at a time per BRAS (like original)
+  const byBras = {};
+  sessions.forEach(s => {
+    if (!byBras[s.bras]) byBras[s.bras] = [];
+    byBras[s.bras].push(s);
+  });
+  const promises = Object.entries(byBras).map(async ([bras, list]) => {
+    for (const s of list) {
+      try {
+        await POST('/bras/clear', {bras, interface: s.interface});
+        ok++;
+        await new Promise(r => setTimeout(r, 200)); // protect BRAS
+      } catch(e) { fail++; }
+    }
+  });
+  await Promise.all(promises);
+  toast(`Сброшено: ${ok}, ошибок: ${fail}`, ok > 0 ? 'ok' : 'err');
+}
+
+function brasCopySession() {
+  const s = S.selSess;
+  if (!s) { toast('Выберите сессию', 'warn'); return; }
+  // Same format as bras.py copy_selected_session
+  const text = `CircuitID: ${s.circuit_id||''}
+IP Address: ${s.ip||''}
+MAC Address: ${s.mac||''}
+Username: ${s.username||''}
+Created: ${s.created||''}`;
+  cpText(text);
+}
+
+function brasCopySessionTraffic() {
+  const s = S.selSess;
+  if (!s) { toast('Выберите сессию', 'warn'); return; }
+  if (!TR.curr || TR.curr.key !== _sessKey(s)) { toast('Сначала запросите трафик', 'warn'); return; }
+  const t = TR.curr;
+  const txt = id => (document.getElementById(id)?.textContent || '').trim();
+  const lines = [
+    `CircuitID: ${s.circuit_id||''}`,
+    `IP Address: ${s.ip||''}`,
+    `MAC Address: ${s.mac||''}`,
+    `Username: ${s.username||''}`,
+    `Created: ${s.created||''}`,
+    `Трафик (${new Date(t.ts).toLocaleTimeString()}):`,
+    `  Input:  ${fmtBytes(t.bytes_in)}${t.pkts_in != null ? ` (${t.pkts_in.toLocaleString()} пакетов)` : ''}`,
+    `  Output: ${fmtBytes(t.bytes_out)}${t.pkts_out != null ? ` (${t.pkts_out.toLocaleString()} пакетов)` : ''}`,
+  ];
+  const row = document.getElementById('bras-speed-row');
+  if (row && !row.classList.contains('h')) {
+    lines.push(`Скорость (${txt('tr-speed-interval').replace('Интервал: ','')}):`,
+      `  Input:  ${txt('tr-speed-in')} (${txt('tr-speed-in-pkt')})`,
+      `  Output: ${txt('tr-speed-out')} (${txt('tr-speed-out-pkt')})`);
+  }
+  cpText(lines.join('\n'));
+}
+
+// Copy deep link to the current diagnostics (?module=diag&olt=..&onu=.. | &port=..)
+function diagShare() {
+  const olt = (S.diagOlt || gv('d-olt') || '').trim();
+  const raw = (gv('d-onu') || '').trim();
+  if(!olt) { toast('Выберите OLT', 'warn'); return; }
+  if(!raw) { toast('Укажите ONU или порт', 'warn'); return; }
+  const link = _diagLink(olt, raw);
+  if(!link) { toast('Не разобрать ONU/порт', 'warn'); return; }
+  cpText(link);
+}
+function _diagLink(olt, onuOrPort) {
+  const raw = (onuOrPort || '').trim(), onu = _normOnu(raw);
+  const p = new URLSearchParams({module: 'diag', olt});
+  if(/^gpon-onu_\d+\/\d+\/\d+:\d+$/.test(onu)) p.set('onu', onu.replace('gpon-onu_', ''));
+  else if(_parsePort(raw)) p.set('port', _parsePort(raw));
+  else return '';
+  return `${location.origin}${location.pathname}?${p.toString()}`;
+}
+
+function openDiagFromBras() {
+  if(!S.selSess) return;
+  const olt = S.selSess.parsed_olt, onu = S.selSess.parsed_onu;
+  if(!olt||!onu){ toast(`Не разобрать Circuit ID: ${S.selSess.circuit_id||'пусто'}`,'err'); return; }
+  const known = _findKnownOlt(olt);
+  if(!known){ toast(`OLT "${olt}" не в настройках — добавьте алиас`,'err'); return; }
+  nav('diag', document.querySelector('.ni[onclick*="diag"]'));
+  // Set both the hidden select AND the visible search input
+  document.getElementById('d-olt').value = known.name;   // canonical name from settings
+  gv2('d-olt-search', known.name);
+  gv2('d-onu', onu);
+  S.diagOlt = known.name; S.diagOnu = onu;
+  toast(`Диагностика: ${known.name} / ${onu}`, 'ok');
+}
+
+// ════════════════════════════════════
+// DIAGNOSTICS
+// ════════════════════════════════════
+
+// ── input normalization: "1/1/1:1" → gpon-onu_1/1/1:1, "1/1/1" → port ──
+function _normOnu(v) {
+  v = (v || '').trim();
+  if (/^\d+\/\d+:\d+$/.test(v)) v = '1/' + v;           // 1/1:1 → 1/1/1:1 (shelf is always 1)
+  return /^\d+\/\d+\/\d+:\d+$/.test(v) ? 'gpon-onu_' + v : v;
+}
+function _parsePort(v) {            // "1/1" | "1/1/1" | "gpon-olt_1/1/1" | "gpon-onu_1/1/1:5" | "1/1:5" → "1/1/1" | null
+  const m = (v || '').trim().match(/^(?:gpon-o(?:lt|nu)_)?(\d+\/\d+(?:\/\d+)?)(?::\d+)?$/);
+  if (!m) return null;
+  return m[1].split('/').length === 2 ? '1/' + m[1] : m[1];
+}
+// ONU address used only to derive the PORT for port-level actions (works without ONU diag)
+function _portAddr() {               // port is taken straight from the search-block field
+  const v = _normOnu(gv('d-onu'));
+  if (/^gpon-onu_\d+\/\d+\/\d+:\d+$/.test(v)) return v;       // ONU typed → its port
+  const p = _parsePort(v);
+  return p ? `gpon-onu_${p}:1` : (S.diagOnu || '');             // port typed → port
+}
+function _portOlt() { return gv('d-olt') || S.diagOlt || ''; }
+function _portSync() {                           // keep PORT tab input/label in sync
+  const m = _portAddr().match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
+  const lbl = document.getElementById('d-port-label');
+  if (lbl) lbl.textContent = m ? `gpon-olt_${m[1]}` : '';
+}
+
+async function diagQuickPort(portArg, what) {   // deep-link: state | signals | stats
+  const port = _parsePort(portArg);
+  if (!port) { toast('Укажите порт: 1/1/1', 'warn'); return; }
+  S.diagOlt = gv('d-olt'); S.diagOnu = null;
+  gv2('d-onu', port);
+  diagTab('port', document.getElementById('dtab-port'));
+  if (what === 'signals')    await diagPortSignals();
+  else if (what === 'stats') await diagPortInterface();
+  else                       await diagPortState();
+}
+
+async function diagQuickOlt(what) {   // what: state | signals
+  const olt = gv('d-olt');
+  if (!olt) { toast('Выберите OLT', 'warn'); return; }
+  S.diagOlt = olt;
+  if (what === 'signals') await diagOltSignals();
+  else                    await diagOltStateAll();
+}
+
+function diagTab(id, el) {
+  document.querySelectorAll('.diag-sub').forEach(s => s.classList.add('h'));
+  document.querySelectorAll('#diag-tabs .stab').forEach(t => t.classList.remove('act'));
+  document.getElementById('dsub-' + id).classList.remove('h');
+  el.classList.add('act');
+  // When switching to PORT tab, copy olt_port label
+  if (id === 'port') _portSync();
+}
+
+async function diagRun() {
+  const olt=gv('d-olt'), onu=_normOnu(gv('d-onu'));
+  if(!olt||!onu){toast('Укажите OLT и ONU или порт','warn');return;}
+  // Port instead of ONU (1/5/3 or gpon-olt_1/5/3): PORT/OLT/SNMP tabs work, ONU tab does not
+  if(/^(?:gpon-olt_)?\d+\/\d+(?:\/\d+)?$/.test(onu)) {
+    const port = _parsePort(onu);
+    S.diagOlt = olt; S.diagOnu = null;
+    _portSync();
+    termClear('d-term'); termPrint('d-term', `📡 Режим порта: ${olt} / gpon-olt_${port}\nВкладка ONU недоступна — укажите ONU для диагностики.`);
+    ['d-port-sigs-card','d-port-state-card','d-port-stats-card'].forEach(id => document.getElementById(id)?.classList.add('h'));
+    diagTab('port', document.getElementById('dtab-port'));
+    await diagPortState();
+    return;
+  }
+  gv2('d-onu', onu);
+  S.diagOlt=olt; S.diagOnu=onu; S.diagMacs=[]; S.diagInfoData={}; S.diagSigData={};
+  hide('d-smart-card');
+  // Reset filters
+  const _pf = document.getElementById('d-port-filter');
+  if(_pf) _pf.value = 'all';
+  const _sf = document.getElementById('d-port-sigs-filter');
+  if(_sf) _sf.checked = false;
+  ['d-port-sigs-card','d-port-state-card','d-port-stats-card',
+   'd-olt-sigs-card','d-olt-state-card'].forEach(id=>{
+    document.getElementById(id)?.classList.add('h');
+  });
+  // Clear port tab cards for new ONU
+  ['d-port-sigs-card','d-port-state-card','d-port-stats-card',
+   'd-olt-sigs-card','d-olt-state-card'].forEach(id => {
+    document.getElementById(id)?.classList.add('h');
+  });
+  setBtnLoad('btn-diag',true,'🔍 Диагностика');
+  termClear('d-term'); termPrint('d-term',`🔍 ${olt} / ${onu}...`);
+  // Switch to ONU tab
+  diagTab('onu', document.getElementById('dtab-onu'));
+  try {
+    const d = await POST('/diag/onu',{olt,onu_addr:onu});
+    renderDiag(d);
+    // Update port tab label
+    const m = onu.match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
+    if (m) _portSync();
+  } catch(e) {
+    termPrint('d-term','❌ '+e.message,'te');
+    toast('Ошибка: '+e.message,'err');
+  } finally { setBtnLoad('btn-diag',false,'🔍 Диагностика'); }
+}
+
+function renderDiag(d) {
+  // INFO — ordered fields first, rest after
+  S.diagInfoData = d.info||{};
+  const grid = document.getElementById('d-info-grid');
+  const SHOW_FIELDS = [
+    'Type', 'Serial number', 'State', 'Admin state', 'Phase state',
+    'Config state', 'Description', 'ONU Status', 'Line Profile',
+    'Service Profile', 'ONU Distance', 'Online Duration', 'Name', 'ONU interface'
+  ];
+  const info = d.info||{};
+  const rows = [];
+  for(const f of SHOW_FIELDS){
+    if(info[f] !== undefined) rows.push([f, info[f]]);
+  }
+  grid.innerHTML = rows.map(([k,v])=>`<div class="dk">${E(k)}</div><div class="dv">${E(v)}</div>`).join('');
+  show('d-info-card', rows.length > 0);
+  _renderSmartDiag(d);
+  // Show ONU status badge in Detail-info header
+  if(d.onu_status) {
+    const statusColor = d.onu_status === 'working' ? 'var(--ok)' : 'var(--err)';
+    const extra = d.last_change ? ` <span style="font-size:9px;color:var(--txt3)">${E(d.last_change)}</span>` : '';
+    const badge = `<span style="color:${statusColor};font-size:10px;margin-left:6px">● ${E(d.onu_status)}${extra}</span>`;
+    const ct = document.querySelector('#d-info-card .ct');
+    if(ct) {
+      // Remove old badge if any
+      ct.querySelectorAll('.onu-status-badge').forEach(el => el.remove());
+      const span = document.createElement('span');
+      span.className = 'onu-status-badge';
+      span.innerHTML = badge;
+      // Insert after title text, before buttons
+      ct.insertBefore(span, ct.querySelector('button'));
+    }
+  }
+
+  // HISTORY
+  const hist = d.history||[];
+  const htbody = document.getElementById('d-hist-tbody');
+  if(hist.length){
+    htbody.innerHTML=hist.map((h,i)=>`<tr>
+      <td>${i+1}</td><td class="mono" style="font-size:10px">${E(h.AuthpassTime)}</td>
+      <td class="mono" style="font-size:10px">${E(h.OfflineTime)}</td>
+      <td>${E(h.Cause||'')}</td></tr>`).join('');
+    show('d-hist-card');
+  } else { hide('d-hist-card'); }
+
+  // SIGNALS
+  S.diagSigData = d.signals||{};
+  renderSigs('d-sigs', d.signals||{});
+  show('d-sig-card', Object.keys(d.signals||{}).length > 0);
+
+  // MACs
+  S.diagMacs = (d.macs||[]).map(m=>m.mac);
+  S.diagLastStatus = d.onu_status || '';
+  if(d.mass_dying_gasp){
+    const pc = d.port_causes;
+    toast(`⚡ Массовый DyingGasp на порту: ${pc.causes.DyingGasp} из ${pc.total} ONU — вероятно, нет питания`, 'err', 12000);
+  }
+  S.diagEthData = d.eth_ifaces || [];
+  const mtbody = document.getElementById('d-mac-tbody');
+  const isWorking = (d.onu_status||'').toLowerCase() === 'working';
+  if(d.macs?.length){
+    mtbody.innerHTML=d.macs.map(m=>{
+      const isNag = (m.vendor||'').toUpperCase().includes('NAGTECH');
+      return `<tr>
+      <td class="mono">${E(m.mac)}</td>
+      <td>${E(m.vlan)}</td>
+      <td style="color:var(--txt3)">${E(m.vendor)}</td>
+      <td style="display:flex;gap:3px">
+        <button class="btn bg bic bsm" onclick="cpText('${E(m.mac)}')" title="Копировать">📋</button>
+        <button class="btn bg bic bsm" title="BRAS" onclick="
+          nav('bras',document.querySelector('.ni[onclick*=bras]'));
+          document.getElementById('bq').value='${E(m.mac)}';brasSearch()
+        ">🌐</button>
+        ${isNag ? `<button class="btn bg bic bsm" title="Открыть в мониторинге" onclick="openNagtechMac('${E(m.mac)}')">🖥</button>` : ''}
+      </td></tr>`;
+    }).join('');
+    show('d-mac-card');
+  } else if(isWorking) {
+    mtbody.innerHTML = `<tr><td colspan="4" style="color:var(--txt3);text-align:center;padding:10px;font-size:11px">
+      Нет MAC-адресов — ONU онлайн, возможно ещё не получила адрес
+      <button class="btn bg bsm" style="margin-left:8px" onclick="refreshCard('mac')">🔄 Обновить</button>
+    </td></tr>`;
+    show('d-mac-card');
+  } else { hide('d-mac-card'); }
+
+  // ETH — collapsible per-port
+  const eth = d.eth_ifaces||[];
+  if(eth.length){
+    const ethEl = document.getElementById('d-eth-content');
+    ethEl.innerHTML = eth.map((iface, i) => {
+      // Summary line: Interface name + Operate status + Speed status
+      const name = iface.Interface || `eth_0/${i+1}`;
+      const opStatus = iface['Operate status'] || iface['operate status'] || '—';
+      const speed    = iface['Speed status']   || iface['speed status']   || '';
+      const isUp     = opStatus.toLowerCase() === 'enable' ||
+                       opStatus.toLowerCase().includes('up');
+      const opColor  = isUp ? 'var(--ok)' : 'var(--err)';
+      const rowBg    = isUp ? 'var(--ok-dim, rgba(34,197,94,.08))' : 'var(--s2)';
+      const details  = Object.entries(iface)
+        .filter(([k]) => k !== 'Interface')
+        .map(([k,v]) => `<div class="dg" style="margin-bottom:2px">
+          <div class="dk" style="width:160px">${E(k)}</div>
+          <div class="dv">${E(v)}</div></div>`)
+        .join('');
+      return `<div style="background:${rowBg};border-radius:6px;margin-bottom:5px;overflow:hidden">
+        <!-- Summary row — click to expand -->
+        <div style="display:flex;align-items:center;gap:10px;padding:7px 10px;cursor:pointer;font-size:11.5px"
+          onclick="this.nextElementSibling.classList.toggle('h')">
+          <span style="color:var(--acc);font-weight:500">${E(name)}</span>
+          <span style="color:${opColor}">${E(opStatus)}</span>
+          ${speed ? `<span style="color:var(--txt3);font-size:10.5px">${E(speed)}</span>` : ''}
+          <span style="margin-left:auto;color:var(--txt3);font-size:10px">▼ подробнее</span>
+        </div>
+        <!-- Detail rows — hidden by default -->
+        <div class="h" style="padding:0 10px 8px;font-size:11px">${details}</div>
+      </div>`;
+    }).join('');
+    const isWorking1 = (d.onu_status||'').toLowerCase() === 'working';
+    if(isWorking1) show('d-eth-card'); else hide('d-eth-card');
+  } else { hide('d-eth-card'); }
+
+  show('d-act-card');
+
+  // Terminal
+  termClear('d-term');
+  if(d.raw_detail) termPrint('d-term', d.raw_detail);
+  if(d.raw_signal) termPrint('d-term', '\n--- signal ---\n' + d.raw_signal);
+}
+
+// renderSigs — delegates to full implementation below (with attenuation)
+
+// ─── Per-card refresh ─────────────────────────────────────────────────────────
+// Each card can be refreshed independently without re-fetching everything.
+
+const _CARD_BTN = {
+  signal: 'btn-refresh-sig',
+  mac:    'btn-refresh-mac',
+  eth:    'btn-refresh-eth',
+  info:   'btn-refresh-info',
+  hist:   'btn-refresh-hist',
+};
+
+async function refreshCard(type) {
+  if(!S.diagOlt || !S.diagOnu) { toast('Сначала выполните диагностику','warn'); return; }
+  const btnId = _CARD_BTN[type];
+  setBtnLoad(btnId, true, '🔄');
+  try {
+    const body = {olt: S.diagOlt, onu_addr: S.diagOnu};
+
+    if (type === 'signal') {
+      const d = await POST('/diag/card/signal', body);
+      S.diagSigData = d.signals || {};
+      _renderSigsFull('d-sigs', S.diagSigData);
+      show('d-sig-card', Object.keys(S.diagSigData).length > 0);
+      termClear('d-term');
+      if(d.raw_signal) termPrint('d-term', d.raw_signal);
+    }
+
+    else if (type === 'mac') {
+      const d = await POST('/diag/card/mac', body);
+      S.diagMacs = (d.macs||[]).map(m=>m.mac);
+      const tbody = document.getElementById('d-mac-tbody');
+      if(d.macs?.length) {
+        tbody.innerHTML = d.macs.map(m=>{
+          const isNagtech = (m.vendor||'').toUpperCase().includes('NAGTECH');
+          const mac = E(m.mac);
+          return `<tr>
+            <td class="mono mac-cell"
+              data-mac="${mac}"
+              data-vendor="${E(m.vendor)}"
+              style="cursor:pointer;user-select:none"
+              title="${isNagtech ? 'Dbl — открыть в мониторинге / копировать' : 'Dbl — копировать'}"
+              data-dblclick="mac"
+              onclick="console.log('[diag MAC click]', this.dataset.mac, this.dataset.vendor)"
+              ondblclick="console.log('[diag MAC dbl]', this.dataset);event.stopPropagation();macCellDblClick(this);return false">${mac}</td>
+            <td>${E(m.vlan)}</td>
+            <td style="color:var(--txt3)">${E(m.vendor)}</td>
+            <td style="display:flex;gap:3px">
+              <button class="btn bg bic bsm" onclick="cpText('${mac}')">📋</button>
+              <button class="btn bg bic bsm" title="BRAS" onclick="brasGoMac('${mac}')">🌐</button>
+              ${isNagtech ? `<button class="btn bg bic bsm" title="Открыть в мониторинге" onclick="macNavBtn(this)">🖥</button>` : ''}
+            </td>
+          </tr>`;
+        }).join('');
+        show('d-mac-card');
+      } else {
+        tbody.innerHTML = `<tr><td colspan="4" style="text-align:center;color:var(--txt3)">Нет MAC-адресов</td></tr>`;
+      }
+    }
+
+    else if (type === 'eth') {
+      const d = await POST('/diag/card/eth', body);
+      const eth = d.eth_ifaces || [];
+      const ethEl = document.getElementById('d-eth-content');
+      if(eth.length) {
+        ethEl.innerHTML = eth.map((iface, i) => {
+          const name     = iface.Interface || `eth_0/${i+1}`;
+          const opStatus = iface['Operate status'] || iface['operate status'] || '—';
+          const speed    = iface['Speed status']   || iface['speed status']   || '';
+          const isUp     = opStatus.toLowerCase() === 'enable' ||
+                           opStatus.toLowerCase().includes('up');
+          const opColor  = isUp ? 'var(--ok)' : 'var(--err)';
+          const rowBg    = isUp ? 'var(--ok-dim, rgba(34,197,94,.08))' : 'var(--s2)';
+          const details  = Object.entries(iface)
+            .filter(([k]) => k !== 'Interface')
+            .map(([k,v]) => `<div class="dg" style="margin-bottom:2px">
+              <div class="dk" style="width:160px">${E(k)}</div>
+              <div class="dv">${E(v)}</div></div>`)
+            .join('');
+          return `<div style="background:${rowBg};border-radius:6px;margin-bottom:5px;overflow:hidden">
+            <div style="display:flex;align-items:center;gap:10px;padding:7px 10px;cursor:pointer;font-size:11.5px"
+              onclick="this.nextElementSibling.classList.toggle('h')">
+              <span style="color:var(--acc);font-weight:500">${E(name)}</span>
+              <span style="color:${opColor}">${E(opStatus)}</span>
+              ${speed ? `<span style="color:var(--txt3);font-size:10.5px">${E(speed)}</span>` : ''}
+              <span style="margin-left:auto;color:var(--txt3);font-size:10px">▼ подробнее</span>
+            </div>
+            <div class="h" style="padding:0 10px 8px;font-size:11px">${details}</div>
+          </div>`;
+        }).join('');
+        // onu_status only present on initial diag, not on card refresh — keep card visible if no status
+        if(d.onu_status !== undefined) {
+          if((d.onu_status||'').toLowerCase() === 'working') show('d-eth-card'); else hide('d-eth-card');
+        } else {
+          show('d-eth-card');
+        }
+      } else {
+        ethEl.innerHTML = '<div style="color:var(--txt3);font-size:11px">Нет данных</div>';
+      }
+    }
+
+    else if (type === 'info') {
+      const d = await POST('/diag/card/info', body);
+      S.diagInfoData = d.info || {};
+      const SHOW_FIELDS = [
+        'Type', 'Serial number', 'State', 'Admin state', 'Phase state',
+        'Config state', 'Description', 'ONU Status', 'Line Profile',
+        'Service Profile', 'ONU Distance', 'Online Duration', 'Name', 'ONU interface'
+      ];
+      const info = S.diagInfoData;
+      const rows = [];
+      for(const f of SHOW_FIELDS){ if(info[f] !== undefined) rows.push([f, info[f]]); }
+      document.getElementById('d-info-grid').innerHTML =
+        rows.map(([k,v])=>`<div class="dk">${E(k)}</div><div class="dv">${E(v)}</div>`).join('');
+      show('d-info-card', rows.length > 0);
+  // Show ONU status badge in Detail-info header
+  if(d.onu_status) {
+    const statusColor = d.onu_status === 'working' ? 'var(--ok)' : 'var(--err)';
+    const extra = d.last_change ? ` <span style="font-size:9px;color:var(--txt3)">${E(d.last_change)}</span>` : '';
+    const badge = `<span style="color:${statusColor};font-size:10px;margin-left:6px">● ${E(d.onu_status)}${extra}</span>`;
+    const ct = document.querySelector('#d-info-card .ct');
+    if(ct) {
+      // Remove old badge if any
+      ct.querySelectorAll('.onu-status-badge').forEach(el => el.remove());
+      const span = document.createElement('span');
+      span.className = 'onu-status-badge';
+      span.innerHTML = badge;
+      // Insert after title text, before buttons
+      ct.insertBefore(span, ct.querySelector('button'));
+    }
+  }
+
+      // Render history
+      const hist = d.history || [];
+      const htbody = document.getElementById('d-hist-tbody');
+      if(hist.length) {
+        htbody.innerHTML = hist.map((h,i)=>`<tr>
+          <td>${i+1}</td>
+          <td class="mono" style="font-size:10px">${E(h.AuthpassTime)}</td>
+          <td class="mono" style="font-size:10px">${E(h.OfflineTime)}</td>
+          <td>${E(h.Cause||'')}</td>
+        </tr>`).join('');
+        show('d-hist-card');
+      } else {
+        htbody.innerHTML = '';
+        hide('d-hist-card');
+      }
+
+      termClear('d-term');
+      if(d.raw_detail) termPrint('d-term', d.raw_detail);
+    }
+
+    toast('Обновлено', 'ok');
+  } catch(e) {
+    toast('Ошибка: ' + e.message, 'err');
+  } finally {
+    setBtnLoad(btnId, false, '🔄');
+  }
+}
+
+function renderSigs(containerId, sigs) {
+  _renderSigsFull(containerId, sigs);
+}
+
+
+async function cpPortSigsAddr() {
+  const filterOn = document.getElementById('d-port-sigs-filter')?.checked;
+  const entries = (S.portSigsData || []).filter(e => {
+    if(!filterOn) return true;
+    return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > 31;
+  });
+  if(!entries.length) { toast('Нет данных','warn'); return; }
+  const sns = entries.map(e => e.sn).filter(Boolean);
+  let addrMap = {};
+  if(sns.length) {
+    try { addrMap = await POST('/address/lookup', {sns}) || {}; } catch(e) {}
+  }
+  const lines = entries.map(e => {
+    const info = addrMap[e.sn] || {};
+    const login = info.login || '';
+    const addr  = info.address || '';
+    return [e.onu_iface||e.onu, login, e.onu_rx+' dBm', e.olt_tx+' dBm',
+            e.atten_dn+' dB', addr].join('\t').replace(/\t+$/, '');
+  });
+  cpText(lines.join('\n'));
+  toast('Скопировано с логинами ' + lines.length + ' строк', 'ok');
+}
+
+async function cpPortSigsIfaceRx() {
+  const filterOn = document.getElementById('d-port-sigs-filter')?.checked;
+  const hideNA   = document.getElementById('d-port-sigs-hide-na')?.checked;
+  const entries  = (S.portSigsData || []).filter(e => {
+    if(hideNA && e.onu_rx == null) return false;
+    if(filterOn) return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > 31;
+    return true;
+  });
+  if(!entries.length) { toast('Нет данных','warn'); return; }
+  const sns = entries.map(e => e.sn).filter(Boolean);
+  let addrMap = {};
+  if(sns.length) {
+    try { addrMap = await POST('/address/lookup', {sns}) || {}; } catch(e) {}
+  }
+  const lines = entries.map(e => {
+    const rx   = e.onu_rx != null ? `${e.onu_rx} dBm` : 'n/a';
+    const addr = (addrMap[e.sn] || {}).address || '';
+    return `${e.onu_iface||e.onu} ${rx}${addr ? ' ' + addr : ''}`;
+  });
+  cpText(lines.join('\n'));
+  toast('Скопировано ' + lines.length + ' строк', 'ok');
+}
+
+async function cpPortSigsLoginsOnly() {
+  const filterOn = document.getElementById("d-port-sigs-filter")?.checked;
+  const entries = (S.portSigsData || []).filter(e => {
+    if(!filterOn) return true;
+    return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > 31;
+  });
+  if(!entries.length) { toast("Нет данных","warn"); return; }
+  const sns = entries.map(e => e.sn).filter(Boolean);
+  let addrMap = {};
+  if(sns.length) {
+    try { addrMap = await POST("/address/lookup", {sns}) || {}; } catch(e) {}
+  }
+  const logins = entries
+    .map(e => (addrMap[e.sn] || {}).login || "")
+    .filter(Boolean);
+  if(!logins.length) { toast("Логины не найдены","warn"); return; }
+  cpText(logins.join("\n"));
+  toast("Скопировано логинов: " + logins.length, "ok");
+}
+
+async function cpPortStateLogins() {
+  const states = PORT.filtered || PORT.states || [];
+  if(!states.length) { toast('Нет данных','warn'); return; }
+  const sns = states.map(s => s.sn).filter(Boolean);
+  let addrMap = {};
+  if(sns.length) {
+    try { addrMap = await POST('/address/lookup', {sns}) || {}; } catch(e) {}
+  }
+  const lines = states.map(s => {
+    const info  = addrMap[s.sn] || {};
+    const login = info.login || '';
+    const addr  = info.address || '';
+    return [s.idx, s.sn, s.phase, login, addr].join('\t').replace(/\t+$/, '');
+  });
+  cpText(lines.join('\n'));
+  toast('Скопировано с логинами ' + lines.length + ' строк', 'ok');
+}
+
+async function cpPortStateLoginsOnly() {
+  const states = PORT.filtered || PORT.states || [];
+  if(!states.length) { toast('Нет данных','warn'); return; }
+  const sns = states.map(s => s.sn).filter(Boolean);
+  let addrMap = {};
+  if(sns.length) {
+    try { addrMap = await POST('/address/lookup', {sns}) || {}; } catch(e) {}
+  }
+  const logins = states
+    .map(s => (addrMap[s.sn] || {}).login || '')
+    .filter(Boolean);
+  if(!logins.length) { toast('Логины не найдены','warn'); return; }
+  cpText(logins.join('\n'));
+  toast('Скопировано логинов: ' + logins.length, 'ok');
+}
+
+async function cpPortSigs() {
+  const filterOn = document.getElementById('d-port-sigs-filter')?.checked;
+  const entries = (S.portSigsData || []).filter(e => {
+    if(!filterOn) return true;
+    return !isNaN(parseFloat(e.atten_dn)) && parseFloat(e.atten_dn) > 31;
+  });
+  if(!entries.length) { toast('Нет данных','warn'); return; }
+  const lines = entries.map(e =>
+    [e.onu_iface||e.onu, e.onu_rx+' dBm', e.olt_tx+' dBm', e.atten_dn+' dB'].join('\t')
+  );
+  cpText(lines.join('\n'));
+  toast('Скопировано ' + lines.length + ' строк', 'ok');
+}
+
+function renderPortSigsTable() {
+  const tbody = document.getElementById('d-port-sigs-tbody');
+  if(!tbody) return;
+  const filterEl  = document.getElementById('d-port-sigs-filter');
+  const hideNaEl  = document.getElementById('d-port-sigs-hide-na');
+  const filterOn  = filterEl?.checked;
+  const hideNa    = hideNaEl?.checked;
+  const entries   = (S.portSigsData || []).filter(e => {
+    const att = parseFloat(e.atten_dn);
+    const hasSignal = !isNaN(att);
+    if(hideNa && !hasSignal) return false;
+    if(filterOn && (!hasSignal || att <= 31)) return false;
+    return true;
+  });
+
+  if(!entries.length) {
+    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--txt3);text-align:center;padding:12px">
+      ${filterOn ? 'Нет ONU с затуханием > 31 dB' : hideNa ? 'Нет онлайн ONU' : 'Нет данных'}</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = entries.map(e => {
+    const rx   = parseFloat(e.onu_rx);
+    const tx   = parseFloat(e.olt_tx);
+    const att  = parseFloat(e.atten_dn);
+    const rxCls  = !isNaN(rx) ? (rx >= -25 ? 'sg' : rx >= -28 ? 'sw' : 'sr') : '';
+    const attCls = !isNaN(att) ? (att <= 25 ? 'sg' : att <= 31 ? 'sw' : 'sr') : '';
+    const bar = !isNaN(att)
+      ? `<div class="sig-bar" style="width:60px"><div class="sig-fill" style="width:${Math.max(0,Math.min(100,(att/40)*100))}%;background:${att<=25?'var(--ok)':att<=31?'var(--warn)':'var(--err)'}"></div></div>`
+      : '';
+    const label = e.onu_iface ? E(e.onu_iface) : E(e.onu||'');
+    return `<tr><td class="mono" style="font-size:10px">${label}</td><td class="${rxCls}" style="font-weight:500">${E(e.onu_rx)} dBm</td><td style="color:var(--txt3)">${E(e.olt_tx)} dBm</td><td class="${attCls}" style="font-weight:500">${E(e.atten_dn)} dB</td><td>${bar}</td></tr>`;
+  }).join('');
+}
+
+function renderDbmTable(tbodyId, entries, dbmKey='rx') {
+  const tbody = document.getElementById(tbodyId);
+  if(!tbody) return;
+  tbody.innerHTML = entries.map(e => {
+    const val = e[dbmKey];
+    const num = parseFloat(val);
+    const cls = !isNaN(num) ? (num >= -25 ? 'sg' : num >= -28 ? 'sw' : 'sr') : '';
+    const bar = !isNaN(num)
+      ? `<div class="sig-bar" style="width:80px"><div class="sig-fill" style="width:${Math.max(0,Math.min(100,((num+40)/25)*100))}%;background:${num>=-25?'var(--ok)':num>=-28?'var(--warn)':'var(--err)'}"></div></div>`
+      : '';
+    return `<tr>
+      <td class="mono" style="font-size:10.5px">${E(e.onu||e.iface||'')}</td>
+      <td class="${cls}" style="font-weight:500">${E(val)} dBm</td>
+      <td>${bar}</td>
+    </tr>`;
+  }).join('');
+}
+
+function diagInfoText() {
+  return Object.entries(S.diagInfoData).map(([k,v]) => `${k}: ${v}`).join('\n');
+}
+function diagSigsText() {
+  const s = S.diagSigData;
+  const a = _calcAtten(s);
+  // Format: upstream on line 1, downstream on line 2
+  const up = [
+    s.olt_rx !== undefined ? `OLT Rx: ${s.olt_rx} dBm` : '',
+    s.onu_tx !== undefined ? `ONU Tx: ${s.onu_tx} dBm` : '',
+    a.up_atten !== undefined ? `↑ Затухание: ${a.up_atten} dB` : '',
+  ].filter(Boolean).join('  ');
+  const dn = [
+    s.onu_rx !== undefined ? `ONU Rx: ${s.onu_rx} dBm` : '',
+    s.olt_tx !== undefined ? `OLT Tx: ${s.olt_tx} dBm` : '',
+    a.dn_atten !== undefined ? `↓ Затухание: ${a.dn_atten} dB` : '',
+  ].filter(Boolean).join('  ');
+  return [up, dn].filter(Boolean).join('\n');
+}
+
+async function diagSearchBras() {
+  if(!S.diagMacs.length){ toast('MAC не найден','warn'); return; }
+  nav('bras', document.querySelector('.ni[onclick*="bras"]'));
+  // If single MAC — search directly; multiple — show picker
+  if(S.diagMacs.length === 1) {
+    document.getElementById('bq').value = S.diagMacs[0];
+    await brasSearch();
+  } else {
+    _showMacBrasPicker(S.diagMacs);
+  }
+}
+
+function _showMacBrasPicker(macs) {
+  let m = document.getElementById('mac-bras-modal');
+  if(m) m.remove();
+  m = document.createElement('div');
+  m.id = 'mac-bras-modal';
+  m.className = 'mbk';
+  m.innerHTML = `<div class="modal" style="min-width:300px">
+    <div class="mt">Выберите MAC для поиска BRAS</div>
+    <div style="display:flex;flex-direction:column;gap:5px;margin-bottom:14px">
+      ${macs.map(mac => `<button class="btn bg" onclick="
+        nav('bras',document.querySelector('.ni[onclick*=bras]'));
+        document.getElementById('bq').value='${mac}';
+        brasSearch();
+        document.getElementById('mac-bras-modal').remove()
+      ">${mac}</button>`).join('')}
+    </div>
+    <div class="mf"><button class="btn bg" onclick="document.getElementById('mac-bras-modal').remove()">Отмена</button></div>
+  </div>`;
+  document.body.appendChild(m);
+}
+
+// ── PORT TAB functions ─────────────────────────────────────────────────────
+
+const PORT = { states: [], filtered: [], summary: {} };
+const OLT_STATE = { states: [], filtered: [], summary: {} };
+const OFFLINE_PHASES = new Set(['LOS','DyingGasp','OffLine','SFi','LoFi','LOSi','RogueDyingGasp']);
+// Phases that look "online" but ONU may never fully register
+const UNSTABLE_PHASES = new Set(['Logging','SyncMib','ConfiguringME','BISinit','DownloadPhase']);
+// All non-working phases combined
+const PROBLEM_PHASES = new Set([...OFFLINE_PHASES, ...UNSTABLE_PHASES]);
+function _phaseColor(p) {
+  if(p === 'working') return 'var(--ok)';
+  if(OFFLINE_PHASES.has(p)) return 'var(--err)';
+  if(UNSTABLE_PHASES.has(p)) return 'var(--warn)';
+  return 'var(--txt2)';
+}
+
+async function diagPortState() {
+  const _pf = document.getElementById('d-port-filter');
+  if(_pf) _pf.value = 'all';
+  PORT.timeFilter = null;
+  document.getElementById('d-time-filter-wrap')?.classList.add('h');
+  if(!_portOlt()||!_portAddr()){ toast('Сначала выполните диагностику','warn'); return; }
+  diagTab('port', document.getElementById('dtab-port'));
+  const btn = document.querySelector('button[onclick="diagPortState()"]');
+  if(btn) { btn._orig = btn.textContent; btn.textContent = '⏳'; btn.disabled = true; }
+  try {
+    const d = await POST('/diag/port_state',{olt:_portOlt(), onu_addr:_portAddr()});
+    PORT.states  = d.states || [];
+    PORT.summary = _stateSummary(PORT.states);
+    diagPortStateFilter();
+    show('d-port-state-card');
+    termClear('d-term-port');
+    termPrint('d-term-port', _summaryText(PORT.summary));
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { if(btn) { btn.textContent = btn._orig; btn.disabled = false; } }
+}
+
+// 'YYYY-MM-DD HH:MM:SS' → Date, null for '', 'N/A', garbage (Safari-safe)
+function _parseOnuTime(v) {
+  if(!v || typeof v !== 'string') return null;
+  const m = v.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if(!m || m[1] === '0000') return null;
+  const d = new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +(m[6]||0));
+  return isNaN(d.getTime()) ? null : d;
+}
+
+// OLT lookup tolerant to case and '_' vs '-' (OLT_Gubernsky_MKD == olt-gubernsky-mkd), name or alias
+function _oltNorm(x) { return (x||'').trim().toLowerCase().replace(/[_\s]+/g,'-'); }
+function _findKnownOlt(n) {
+  const k = _oltNorm(n);
+  return (S.settings?.olts||[]).find(o => _oltNorm(o.name) === k ||
+          (o.aliases||[]).some(a => _oltNorm(a) === k));
+}
+
+function diagPortStateFilter() {
+  const f = gv('d-port-filter');
+  let filtered = _applyFilter(PORT.states, f);
+  // Apply time filter if active
+  if(PORT.timeFilter) {
+    const center = PORT.timeFilter.getTime();
+    const range  = 3600000; // ±1 hour
+    filtered = filtered.filter(s => {
+      if(!s._time) return true;              // not fetched / not offline — keep
+      const td = _parseOnuTime(s._time);
+      if(!td) return false;                  // offline, time unknown ('N/A') — can't match
+      return Math.abs(td.getTime() - center) <= range;
+    });
+  }
+  PORT.filtered = filtered;
+  _renderPortStateTable(PORT.filtered, !!PORT.timeFilter || PORT.states.some(s=>s._time));
+  _renderPortStateSummary();
+}
+
+function _renderSmartDiag(d) {
+  const card = document.getElementById('d-smart-card');
+  const body = document.getElementById('d-smart-body');
+  if(!card || !body) return;
+
+  const olt    = S.diagOlt || '';
+  const onu    = S.diagOnu || '';
+  const status = (d.onu_status || '').toLowerCase();
+  const info   = d.info || {};
+  const macs   = d.macs || [];
+  const eth    = d.eth_ifaces || [];
+
+  // Signal — try d.signals first, then S.diagSigData (loaded separately)
+  const sig   = d.signals || S.diagSigData || {};
+  const rxRaw = sig.rx_dbm ?? sig['ONU Rx'] ?? sig['RX Power'] ?? sig['onu_rx'] ?? '';
+
+  const ok  = v => `<span style="color:var(--ok)">✔ ${v}</span>`;
+  const err = v => `<span style="color:var(--err)">✘ ${v}</span>`;
+  const warn= v => `<span style="color:var(--warn)">⚠ ${v}</span>`;
+  const inf = v => `<span style="color:var(--txt3)">${v}</span>`;
+
+  const lines = [];
+  lines.push(`<div style="margin-bottom:6px;font-size:11px;color:var(--txt3)">${E(olt)} / ${E(onu)}</div>`);
+
+  // 1. ONU Status — prefer Phase state from detail-info over onu_status from history
+  const phase = (info['Phase state'] || info['State'] || '').toLowerCase();
+  const effectiveStatus = phase || status;
+  if(!effectiveStatus || effectiveStatus === 'unknown') {
+    lines.push(err('Статус ONU неизвестен'));
+  } else if(effectiveStatus !== 'working') {
+    const displayPhase = info['Phase state'] || info['State'] || d.onu_status || status;
+    lines.push(err(`ONU не в сети — ${displayPhase}`));
+    body.innerHTML = lines.join('<br>');
+    show('d-smart-card');
+    return;
+  } else {
+    lines.push(ok('ONU в сети (working)'));
+  }
+
+  // 2. Signal — ONU RX, OLT RX, attenuation
+  const oltRxRaw  = sig.olt_rx  ?? sig['OLT Rx']  ?? '';
+  const onuTxRaw  = sig.onu_tx  ?? sig['ONU Tx']  ?? '';
+  const oltTxRaw  = sig.olt_tx  ?? sig['OLT Tx']  ?? '';
+  const rxDbm     = parseFloat(String(rxRaw).replace(/[^0-9.\-]/g, ''));
+  const oltRxDbm  = parseFloat(String(oltRxRaw).replace(/[^0-9.\-]/g, ''));
+  const onuTxDbm  = parseFloat(String(onuTxRaw).replace(/[^0-9.\-]/g, ''));
+  const oltTxDbm  = parseFloat(String(oltTxRaw).replace(/[^0-9.\-]/g, ''));
+
+  // ONU RX (downstream)
+  if(!isNaN(rxDbm) && rxDbm !== 0) {
+    if(rxDbm <= RX_ERR)       lines.push(err(`ONU RX: ${rxDbm} дБм — плохой сигнал`));
+    else if(rxDbm <= RX_WARN) lines.push(warn(`ONU RX: ${rxDbm} дБм — слабый сигнал`));
+    else                      lines.push(ok(`ONU RX: ${rxDbm} дБм`));
+  } else {
+    lines.push(inf('ONU RX: нет данных'));
+  }
+
+  // OLT RX (upstream) — just show value, attenuation check below
+  if(!isNaN(oltRxDbm) && oltRxDbm !== 0) {
+    lines.push(inf(`OLT RX: ${oltRxDbm} дБм`));
+  }
+
+  // Downstream attenuation: OLT TX - ONU RX
+  if(!isNaN(oltTxDbm) && !isNaN(rxDbm) && rxDbm !== 0) {
+    const attenDn = +(oltTxDbm - rxDbm).toFixed(2);
+    if(attenDn > ATTEN_ERR)       lines.push(err(`Затухание ↓: ${attenDn} dB — критично`));
+    else if(attenDn > ATTEN_WARN) lines.push(warn(`Затухание ↓: ${attenDn} dB — предупреждение`));
+    else if(attenDn > 0)          lines.push(ok(`Затухание ↓: ${attenDn} dB`));
+  }
+
+  // Upstream attenuation: ONU TX - OLT RX
+  if(!isNaN(onuTxDbm) && !isNaN(oltRxDbm) && oltRxDbm !== 0) {
+    const attenUp = +(onuTxDbm - oltRxDbm).toFixed(2);
+    if(attenUp > ATTEN_ERR)       lines.push(err(`Затухание ↑: ${attenUp} dB — критично`));
+    else if(attenUp > ATTEN_WARN) lines.push(warn(`Затухание ↑: ${attenUp} dB — предупреждение`));
+    else if(attenUp > 0)          lines.push(ok(`Затухание ↑: ${attenUp} dB`));
+  }
+
+  // 3. ETH link — ZTE returns OperStatus field
+  const ethUp = eth.filter(e => {
+    const operStatus = (e['Operate status'] || e['OperStatus'] || e.oper || e.state || '').toLowerCase();
+    const speedStatus = (e['Speed status'] || '').toLowerCase();
+    // "enable" + speed = link up; or explicit "up"
+    return operStatus === 'enable' || operStatus === 'up' || operStatus.includes('up')
+        || (speedStatus && !['auto','unknown','down','disable','--','n/a'].includes(speedStatus));
+  });
+  if(eth.length === 0) {
+    lines.push(inf('ETH интерфейсы: нет данных'));
+  } else if(ethUp.length === 0) {
+    lines.push(err(`Нет линка ни на одном ETH (${eth.map(e=>e.Interface||e.name||e.iface||'').join(', ')})`));
+  } else {
+    const ethUpStr = ethUp.map(e => {
+      const iface = e.Interface || e.name || e.iface || '';
+      const speed = e['Speed status'] || e.Speed || '';
+      const changes = parseInt(e['Status changes'] || e.status_changes || '0');
+      // Parse speed in Mbps: full-1000 -> 1000, half-10 -> 10, full-100 -> 100
+      const speedMbps = parseInt((speed.match(/[\d]+/) || ['0'])[0]);
+      let s = speed && speed !== 'auto' ? `${iface} (${speed})` : iface;
+      if(speedMbps > 0 && speedMbps < 100) {
+        s = `<span style="color:var(--err)">${s} ⚠ низкая скорость!</span>`;
+      } else if(speedMbps === 100) {
+        s = `<span style="color:var(--warn)">${s}</span>`;
+      }
+      if(changes > 0) {
+        // Parse Online Duration: "8h 38m 14s" or "0h 5m 10s"
+        const durStr = info['Online Duration'] || '';
+        const dd = parseInt((durStr.match(/(\d+)d/) || [])[1] || 0);
+        const dh = parseInt((durStr.match(/(\d+)h/) || [])[1] || 0);
+        const dm = parseInt((durStr.match(/(\d+)m/) || [])[1] || 0);
+        const ds = parseInt((durStr.match(/(\d+)s/) || [])[1] || 0);
+        const onlineMin = dd * 1440 + dh * 60 + dm + ds / 60;
+        // First 15 min — startup noise (PPPoE negotiation, IP assignment etc.)
+        // After that: > 10/h = problem, > 4/h = suspicious
+        const ratePerHour = onlineMin > 15 ? (changes / (onlineMin / 60)) : 0;
+        let changeStr = ` ⚡${changes}x`;
+        if(onlineMin <= 15) {
+          s += changeStr; // startup — no highlight
+        } else if(ratePerHour > 10) {
+          s += changeStr;
+          s = `<span style="color:var(--err)">${s} (${ratePerHour.toFixed(1)}/ч — нестабильный линк)</span>`;
+        } else if(ratePerHour > 4) {
+          s += changeStr;
+          s = `<span style="color:var(--warn)">${s} (${ratePerHour.toFixed(1)}/ч)</span>`;
+        } else {
+          s += changeStr;
+        }
+      }
+      return s;
+    }).join(', ');
+    lines.push(ok(`ETH линк: ${ethUpStr}`));
+  }
+
+  // 4. MACs
+  if(macs.length === 0) {
+    lines.push(inf('MAC: нет данных'));
+  } else {
+    lines.push(ok(`MAC: ${macs.slice(0,3).map(m=>m.mac||m).join(', ')}${macs.length>3?'...':''}`));
+  }
+
+  // 5. BRAS — only show if explicitly known
+  if(d.bras_sessions !== undefined) {
+    if(d.bras_sessions?.length) {
+      lines.push(ok('Сессия на BRAS есть'));
+    } else if(macs.length > 0 && ethUp.length > 0) {
+      lines.push(warn('Нет сессии на BRAS'));
+      lines.push(inf('→ На стороне OLT: OK. Возможно проблема с настройками роутера'));
+    }
+  }
+
+  body.innerHTML = lines.join('<br>');
+  show('d-smart-card');
+}
+
+function _renderPortStateSummary() {
+  const s = PORT.summary, f = PORT.filtered.length, t = s.total;
+  const summaryText =
+    `Всего:${t} Online:${s.working} LOS:${s.los} DyingGasp:${s.dying} Offline:${s.offline} Disabled:${s.disabled}` +
+    (f !== t ? `  (показано: ${f})` : '');
+  const summaryEl = document.getElementById('d-port-state-summary');
+  if(summaryEl) summaryEl.textContent = summaryText;
+  // Copy summary button
+
+  // Update copy button
+  const cpBtn = document.getElementById('btn-port-state-copy');
+  if(cpBtn) cpBtn.onclick = () => {
+    const rows = PORT.filtered.map(s =>
+      [s.idx, s.admin, s.omcc, s.phase, s.sn, s._time||'', s._cause||'']
+      .join('\t')
+    ).join('\n');
+    cpText(rows + '\n\n' + summaryText);
+    toast('Скопировано','ok');
+  };
+  const cpAddrBtn = document.getElementById('btn-port-state-copy-addr');
+  if(cpAddrBtn) cpAddrBtn.onclick = async () => {
+    const sns = PORT.filtered.map(s => s.sn).filter(Boolean);
+    let addrMap = {};
+    if(sns.length) {
+      try { addrMap = await POST('/address/lookup', {sns}) || {}; } catch(e) {}
+    }
+    const rows = PORT.filtered.map(s => {
+      const addr = addrMap[s.sn]?.address || '';
+      return [s.idx, s.admin, s.omcc, s.phase, s.sn,
+              s._time||'', s._cause||'', addr].join('\t').replace(/\t+$/, '');
+    }).join('\n');
+    cpText(rows + '\n\n' + summaryText);
+    toast('Скопировано с адресами','ok');
+  };
+  // Lead→address copy: "<onu_lead> <address>" per line
+  // lead = last part of idx (1/2/14:1 → 1), address from address book
+  const cpLeadBtn = document.getElementById('btn-port-state-copy-lead');
+  if(cpLeadBtn) cpLeadBtn.onclick = async () => {
+    const sns = PORT.filtered.map(s => s.sn).filter(Boolean);
+    let addrMap = {};
+    if(sns.length) {
+      try { addrMap = await POST('/address/lookup', {sns}) || {}; } catch(e) {}
+    }
+    const rows = PORT.filtered.map(s => {
+      const addr = addrMap[s.sn]?.address || '';
+      if(!addr) return null;
+      // Format: gpon-onu_1/1/13:6 <address>
+      const onuIface = s.idx ? `gpon-onu_${s.idx}` : '';
+      return `${onuIface} ${addr}`.trim();
+    }).filter(Boolean);
+    if(!rows.length) { toast('Нет адресов в справочнике','warn'); return; }
+    cpText(rows.join('\n'));
+    toast(`Скопировано ${rows.length} адресов`, 'ok');
+  };
+}
+
+function _renderPortStateTable(states, showTime) {
+  const hdr = document.getElementById('d-port-time-hdr');
+  if(hdr) hdr.classList.toggle('h', !showTime);
+  const _po = _portOlt();
+  document.getElementById('d-port-state-tbody').innerHTML = states.map(s => `<tr style="cursor:pointer" title="Перейти в диагностику ONU"
+    onclick="regHistOpenDiag('${E(_po)}','gpon-onu_${E(s.idx)}')">
+    <td onclick="event.stopPropagation()"><input type="checkbox" class="port-onu-cb" data-idx="${E(s.idx)}"></td>
+    <td class="mono" style="font-size:10.5px">${E(s.idx)}</td>
+    <td>${E(s.admin)}</td><td>${E(s.omcc)}</td>
+    <td style="color:${_phaseColor(s.phase)};font-weight:500">${E(s.phase)}</td>
+    <td class="mono" style="font-size:10px">${E(s.sn)}</td>
+    ${showTime ? `<td class="mono" style="font-size:10px;color:var(--txt3)">${E(s._time||'—')}${s._cause ? ` <span style="color:var(--txt3)">(${E(s._cause)})</span>` : ''}</td>` : ''}
+  </tr>`).join('');
+  const selAll = document.getElementById('d-port-select-all');
+  if(selAll) selAll.checked = false;
+}
+
+function portSelectAll(cb) {
+  document.querySelectorAll('.port-onu-cb').forEach(c => c.checked = cb.checked);
+}
+
+async function portDeleteSelected() {
+  const idxList = [...document.querySelectorAll('.port-onu-cb:checked')]
+    .map(c => c.dataset.idx).filter(Boolean);
+  if(!idxList.length) { toast('Выберите ONU для удаления', 'warn'); return; }
+  if(!confirm(`Удалить ${idxList.length} ONU с порта?\n${idxList.join(', ')}`)) return;
+  await _portDeleteRun(idxList, false);
+}
+
+async function portDeleteAll() {
+  if(!confirm(`Удалить ВСЕ ONU с порта ${_portAddr()}?\n⚠️ Команда: clear`)) return;
+  await _portDeleteRun([], true);
+}
+
+async function _portDeleteRun(idxList, clearAll) {
+  // Extract olt port from current ONU address (gpon-onu_1/1/2:5 → gpon-olt_1/1/2)
+  const oltPort = _portAddr()?.replace('gpon-onu_', 'gpon-olt_').split(':')[0];
+  if(!oltPort) { toast('Не определён порт OLT', 'err'); return; }
+
+  // Extract ONU numbers from idx list (e.g. '1/1/2:5' → 5)
+  const onuNums = idxList.map(idx => {
+    const m = idx.match(/:(\d+)$/);
+    return m ? m[1] : null;
+  }).filter(Boolean);
+
+  if(!clearAll && !onuNums.length) { toast('Не удалось извлечь номера ONU', 'err'); return; }
+
+  const btnId = clearAll ? 'btn-port-del-all' : 'btn-port-del-sel';
+  setBtnLoad(btnId, true, '⏳');
+  try {
+    const d = await POST('/diag/port_delete_onu', {
+      olt: _portOlt(), olt_port: oltPort,
+      onu_nums: onuNums, clear_all: clearAll
+    });
+    if(d.error) { toast('Ошибка: '+d.error, 'err'); return; }
+    toast(d.result || 'Готово', 'ok');
+    // Reload port state
+    setTimeout(diagPortState, 800);
+  } catch(e) { toast('Ошибка: '+e.message, 'err'); }
+  finally { setBtnLoad(btnId, false, clearAll ? '⚠️ Удалить всех (clear)' : '🗑 Удалить выбранные'); }
+}
+
+async function diagPortStateTime() {
+  if(!PORT.filtered.length){ toast('Нет данных — загрузите состояние порта','warn'); return; }
+  const offline = PORT.filtered.filter(s => OFFLINE_PHASES.has(s.phase));
+  if(!offline.length){ toast('Нет offline ONU в текущем фильтре','warn'); return; }
+  setBtnLoad('btn-port-time', true, '🕐');
+  try {
+    const d = await POST('/diag/port_state_time',{
+      olt: _portOlt(), onu_addr: _portAddr(),
+      idx_list: offline.map(s => s.idx)
+    });
+    PORT.filtered.forEach(s => {
+      const t = d.times?.[s.idx];
+      if(t !== undefined) {
+        s._time  = typeof t === 'object' ? (t.time  || '') : t;
+        s._cause = typeof t === 'object' ? (t.cause || '') : '';
+      }
+    });
+    PORT.states.forEach(s => {
+      const t = d.times?.[s.idx];
+      if(t !== undefined) {
+        s._time  = typeof t === 'object' ? (t.time  || '') : t;
+        s._cause = typeof t === 'object' ? (t.cause || '') : '';
+      }
+    });
+    _renderPortStateTable(PORT.filtered, true);
+    // Show time filter controls
+    document.getElementById('d-time-filter-wrap')?.classList.remove('h');
+    _portTimeFilterRender();
+    toast(`Время получено для ${offline.length} ONU`,'ok');
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-port-time', false, '🕐 Время'); }
+}
+
+// Time filter state
+PORT.timeFilter = null; // null = off, Date = center time
+
+function _portTimeFilterRender() {
+  const el      = document.getElementById('d-time-filter-label');
+  const btnPrev = document.getElementById('btn-time-filter-prev');
+  const btnNext = document.getElementById('btn-time-filter-next');
+  const btnClr  = document.getElementById('btn-time-filter-clear');
+  if(!el) return;
+  if(!PORT.timeFilter) {
+    el.textContent = 'все';
+    if(btnClr) btnClr.classList.add('h');
+    if(btnNext) btnNext.disabled = false;
+    return;
+  }
+  const now = new Date();
+  if(isNaN(PORT.timeFilter.getTime())) PORT.timeFilter = now;
+  if(PORT.timeFilter > now) PORT.timeFilter = now;
+  const t    = PORT.timeFilter;
+  const from = new Date(t.getTime() - 3600000);
+  const fmt  = d => `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+  const fmtD = d => `${d.getDate()}.${d.getMonth()+1}`;
+  const fromStr = (fmtD(from) !== fmtD(t) ? fmtD(from)+' ' : '') + fmt(from);
+  const toStr   = (fmtD(t) !== fmtD(from) ? fmtD(t)+' '   : '') + fmt(t);
+  el.textContent = `offline в ${fromStr}–${toStr}`;
+  if(btnClr)  btnClr.classList.remove('h');
+  if(btnNext) btnNext.disabled = (PORT.timeFilter >= now);
+  diagPortStateFilter();
+}
+
+function portTimeFilterStep(hours) {
+  const now = new Date();
+  if(!PORT.timeFilter) {
+    const first = PORT.states.map(s => _parseOnuTime(s._time)).find(Boolean);
+    PORT.timeFilter = first || now;
+  } else {
+    PORT.timeFilter = new Date(PORT.timeFilter.getTime() + hours * 3600000);
+  }
+  if(PORT.timeFilter > now) PORT.timeFilter = now;
+  _portTimeFilterRender();
+}
+
+function portTimeFilterClear() {
+  PORT.timeFilter = null;
+  _portTimeFilterRender();
+  diagPortStateFilter();
+}
+
+
+async function diagPortSignals() {
+  const _sf = document.getElementById('d-port-sigs-filter');
+  if(_sf) _sf.checked = false;
+  if(!_portOlt()||!_portAddr()){ toast('Сначала выполните диагностику','warn'); return; }
+  diagTab('port', document.getElementById('dtab-port'));
+  const btn = document.querySelector('button[onclick="diagPortSignals()"]');
+  if(btn) { btn._orig = btn.textContent; btn.textContent = '⏳'; btn.disabled = true; }
+  try {
+    const d = await POST('/diag/port_signals',{olt:_portOlt(), onu_addr:_portAddr()});
+    S.portSigsData = d.entries || [];
+    renderPortSigsTable();
+    show('d-port-sigs-card');
+    termClear('d-term-port');
+    termPrint('d-term-port', `Сигналов: ${d.entries.length}`);
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { if(btn) { btn.textContent = btn._orig; btn.disabled = false; } }
+}
+
+async function diagPortInterface() {
+  if(!_portOlt()||!_portAddr()){ toast('Сначала выполните диагностику','warn'); return; }
+  diagTab('port', document.getElementById('dtab-port'));
+  try {
+    const d = await POST('/diag/port_interface',{olt:_portOlt(), onu_addr:_portAddr()});
+    const st = d.stats||{};
+    const fBps = v => v !== undefined && v !== null ? fmtBps(v) : '—';
+    const fPps = v => v !== undefined && v !== null ? `${v} pps` : '—';
+    const el = document.getElementById('d-port-stats-content');
+    let html = `<div class="dg" style="margin-bottom:10px">`;
+    if(d.source === 'snmp' && (st.in_octets !== undefined || st.out_octets !== undefined)) {
+      // SNMP returns cumulative counters, not rates
+      const fmtOct = v => v !== undefined ? `${(v/1024/1024).toFixed(2)} MB` : '—';
+      html += `<div class="dk">Статус</div><div class="dv">${E(st.status||'—')}</div>`;
+      html += `<div class="dk">Скорость</div><div class="dv">${st.speed_mbps ? st.speed_mbps+' Mbps' : '—'}</div>`;
+      html += `<div class="dk">Принято</div><div class="dv">${fmtOct(st.in_octets)}</div>`;
+      html += `<div class="dk">Передано</div><div class="dv">${fmtOct(st.out_octets)}</div>`;
+    } else {
+      [['Input rate', st.input_rate_bps, st.input_rate_pps],
+       ['Output rate',st.output_rate_bps,st.output_rate_pps],
+       ['Input peak', st.input_peak_bps, st.input_peak_pps],
+       ['Output peak',st.output_peak_bps,st.output_peak_pps],
+      ].forEach(([lbl,bps,pps]) => {
+        html += `<div class="dk">${E(lbl)}</div><div class="dv">${fBps(bps)} <span style="color:var(--txt3)">${fPps(pps)}</span></div>`;
+      });
+      const bwLabels = {input_bw_inst:'Input BW inst',output_bw_inst:'Output BW inst',
+                        input_bw_avg:'Input BW avg',output_bw_avg:'Output BW avg'};
+      Object.entries(bwLabels).forEach(([k,lbl]) => {
+        if(st[k]) html += `<div class="dk">${lbl}</div><div class="dv">${E(st[k])}</div>`;
+      });
+      const inD=st.input_drops||0, outD=st.output_drops||0;
+      const dc=(inD>0||outD>0)?'var(--err)':'var(--ok)';
+      html += `<div class="dk">DropPackets</div><div class="dv" style="color:${dc}">In:${inD} Out:${outD}${(inD>0||outD>0)?' ⚠️':''}</div>`;
+      if(st.multicast_bps!==undefined)
+        html += `<div class="dk">Multicast</div><div class="dv">${fmtBps(st.multicast_bps)} ${fPps(st.multicast_pps)}</div>`;
+    }
+    html += '</div>';
+    el.innerHTML = html;
+    if(!Object.keys(st).length && d.raw) {
+      el.innerHTML += `<div style="font-size:10px;color:var(--txt3);margin-top:6px">
+        Не распознан формат. Сырой ответ:
+        <pre style="font-size:9px;margin:4px 0;overflow-x:auto">${E(d.raw)}</pre></div>`;
+    }
+    show('d-port-stats-card');
+    termClear('d-term-port'); termPrint('d-term-port', d.raw || JSON.stringify(st, null, 2));
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+// ── OLT tab — global state ─────────────────────────────────────────────────
+
+async function diagOltStateAll() {
+  const olt = gv('d-olt');
+  if(!olt){ toast('Выберите OLT','warn'); return; }
+  setBtnLoad('btn-olt-state', true, '🔄 Загрузить');
+  diagTab('olt', document.getElementById('dtab-olt'));
+  termClear('d-term-olt');
+  termPrint('d-term-olt', '⏳ Запрос...');
+  try {
+    const r = await POST('/diag/olt_state_all', {olt});
+    if(r.error) throw new Error(r.error);
+
+    // Direct response (no SSE)
+    if(r.states) {
+      OLT_STATE.states  = r.states;
+      OLT_STATE.summary = r.summary || _stateSummary(r.states);
+      diagOltStateFilter();
+      termPrint('d-term-olt', _summaryText(OLT_STATE.summary));
+      return;
+    }
+
+    // SSE-based response (task_id)
+    const task_id = r.task_id;
+    if(!task_id) throw new Error('Нет данных от сервера');
+    await new Promise((resolve, reject) => {
+      const onProg = (ev) => {
+        if(ev.task_id !== task_id) return;
+        if(ev.msg) termPrint('d-term-olt', ev.msg);
+        if(ev.done) {
+          window._sock?.off('olt_state_progress', onProg);
+          if(ev.states) {
+            OLT_STATE.states  = ev.states;
+            OLT_STATE.summary = ev.summary || _stateSummary(ev.states);
+            diagOltStateFilter();
+            termPrint('d-term-olt', _summaryText(OLT_STATE.summary));
+          }
+          resolve();
+        }
+      };
+      window._sock?.on('olt_state_progress', onProg);
+      setTimeout(() => { window._sock?.off('olt_state_progress', onProg); resolve(); }, 120000);
+    });
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-olt-state', false, '🔄 Загрузить'); }
+}
+
+function diagOltStateFilter() {
+  const f  = gv('d-olt-filter');
+  const q  = (gv('d-olt-state-search') || '').toLowerCase().trim();
+  const hasTime = OLT_STATE.states.some(s => s.time);
+  document.getElementById('d-olt-time-th')?.classList.toggle('h', !hasTime);
+
+  let filtered = _applyFilter(OLT_STATE.states, f);
+  if(q) {
+    filtered = filtered.filter(s =>
+      (s.idx||'').toLowerCase().includes(q) ||
+      (s.phase||'').toLowerCase().includes(q) ||
+      (s.admin||'').toLowerCase().includes(q) ||
+      (s.sn||'').toLowerCase().includes(q)
+    );
+  }
+  OLT_STATE.filtered = filtered;
+
+  const olt = gv('d-olt');
+  document.getElementById('d-olt-state-tbody').innerHTML = filtered.map(s => {
+    const onu_iface = s.idx ? `gpon-onu_${s.idx}` : '';
+    const clickable = olt && onu_iface;
+    return `<tr style="${clickable ? 'cursor:pointer' : ''}"
+      ${clickable ? `onclick="regHistOpenDiag('${E(olt)}','${E(onu_iface)}')"
+        title="Перейти в диагностику"` : ''}>
+      <td class="mono" style="font-size:10.5px;color:var(--acc)">${E(s.idx)}</td>
+      <td>${E(s.admin)}</td>
+      <td>${E(s.omcc)}</td>
+      <td style="color:${_phaseColor(s.phase)};font-weight:500">${E(s.phase)}</td>
+      <td class="mono" style="font-size:10px;color:var(--txt3)">${E(s.sn||'')}</td>
+      <td class="${hasTime ? '' : 'h'}" style="font-size:10px;color:var(--txt3)">${E(s.time||'')}</td>
+    </tr>`;
+  }).join('');
+
+  const s=OLT_STATE.summary, f2=filtered.length;
+  document.getElementById('d-olt-state-summary').textContent =
+    `Всего:${s.total} Online:${s.working} LOS:${s.los} DyingGasp:${s.dying} Offline:${s.offline} Disabled:${s.disabled}` +
+    (f2!==s.total ? `  (показано: ${f2})` : '');
+}
+
+async function oltStateCopyLoginsOnly() {
+  const states = OLT_STATE.filtered || [];
+  if(!states.length){ toast('Нет данных', 'warn'); return; }
+  const sns = states.map(s => s.sn).filter(Boolean);
+  if(!sns.length){ toast('Нет серийных номеров — дождитесь загрузки SNMP', 'warn'); return; }
+  let addrMap = {};
+  try { addrMap = await POST('/address/lookup', {sns}) || {}; } catch(e){}
+  const logins = sns.map(sn => addrMap[sn]?.login || '').filter(Boolean);
+  if(!logins.length){ toast('Нет логинов в справочнике для этих ONU', 'warn'); return; }
+  cpText(logins.join('\n'));
+  toast(`Скопировано ${logins.length} логинов`, 'ok');
+}
+
+async function oltStateCopyWithAddr() {
+  const states = OLT_STATE.filtered || [];
+  if(!states.length){ toast('Нет данных', 'warn'); return; }
+  const sns = states.map(s => s.sn).filter(Boolean);
+  let addrMap = {};
+  if(sns.length){
+    try { addrMap = await POST('/address/lookup', {sns}) || {}; } catch(e){}
+  }
+  const rows = states.map(s => {
+    const rec = s.sn ? (addrMap[s.sn] || {}) : {};
+    return [
+      s.idx ? `gpon-onu_${s.idx}` : '',
+      s.phase, s.sn||'', rec.login||'', rec.address||''
+    ].join('\t');
+  });
+  const sum = OLT_STATE.summary;
+  cpText(rows.join('\n') + `\n\nTotal:${sum.total} Online:${sum.working} LOS:${sum.los}`);
+  toast('Скопировано с адресами', 'ok');
+}
+
+async function diagOltStateTime() {
+  const olt = gv('d-olt');
+  if(!olt){ toast('Выберите OLT','warn'); return; }
+  if(!OLT_STATE.states.length){ toast('Сначала загрузите список ONU','warn'); return; }
+  // Только по текущему отфильтрованному списку, как на вкладке PORT
+  const source = (OLT_STATE.filtered && OLT_STATE.filtered.length)
+    ? OLT_STATE.filtered
+    : OLT_STATE.states;
+  const offlineIdx = source
+    .filter(s => OFFLINE_PHASES.has(s.phase))
+    .map(s => s.idx)
+    .filter(Boolean);
+  if(!offlineIdx.length){ toast('Нет оффлайн ONU в текущем фильтре','ok'); return; }
+  setBtnLoad('btn-olt-state-time', true, '⏱ Загрузка...');
+  try {
+    const d = await POST('/diag/olt_state_time', {olt, idx_list: offlineIdx});
+    const times = d.times || {};
+    OLT_STATE.states.forEach(s => {
+      if(times[s.idx] !== undefined) s.time = times[s.idx];
+    });
+    diagOltStateFilter();
+    document.getElementById('d-olt-time-th')?.classList.remove('h');
+    toast(`Время загружено для ${offlineIdx.length} ONU`, 'ok');
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-olt-state-time', false, '⏱ +Время'); }
+}
+
+// ── Edit interface / pon-onu-mng card ────────────────────────────────────────
+
+function diagOpenEditCfg() {
+  if(!S.diagOlt || !S.diagOnu) { toast('Сначала выполните диагностику', 'warn'); return; }
+  const lbl = S.diagOnu;
+  document.getElementById('d-edit-cfg-onu').textContent  = lbl;
+  document.getElementById('d-edit-iface-label').textContent = lbl;
+  document.getElementById('d-edit-pon-label').textContent   = lbl;
+  show('d-edit-cfg-card');
+  document.getElementById('d-edit-cfg-card').scrollIntoView({behavior:'smooth', block:'nearest'});
+}
+
+/**
+ * Parse a section of OLT config output, stripping blocks marked
+ * ==Configured by profile: ...== ... ==End==
+ * These are read-only profile-managed lines that cannot be edited directly.
+ */
+function _extractCfgSection(raw, startRe) {
+  const lines = raw.split('\n');
+  let inside = false;
+  let inProfile = false;
+  const out = [];
+  for(const line of lines) {
+    const t = line.trim();
+    // Detect section start
+    if(!inside && startRe.test(t)) { inside = true; continue; }
+    if(!inside) continue;
+    // Detect section end
+    if(/^[!#]\s*$/.test(t) || /^interface\s+\S/.test(t) || /^pon-onu-mng\s+\S/.test(t) || /^exit\s*$/.test(t)) break;
+    // Skip profile-managed blocks: ==Configured by profile:...== ... ==End==
+    if(/^==\s*Configured by profile/i.test(t)) { inProfile = true; continue; }
+    if(inProfile) {
+      if(/^==\s*End\s*==/i.test(t)) inProfile = false;
+      continue;
+    }
+    if(t) out.push(t);
+  }
+  return out.join('\n');
+}
+
+async function diagLoadCurrentCfg() {
+  if(!S.diagOlt || !S.diagOnu) { toast('Сначала выполните диагностику', 'warn'); return; }
+  const st = document.getElementById('d-edit-cfg-status');
+  st.style.color = 'var(--txt2)';
+  st.textContent = '⏳ Загрузка...';
+  try {
+    const [ri, rc] = await Promise.allSettled([
+      POST('/diag/iface_config', {olt: S.diagOlt, onu_addr: S.diagOnu}),
+      POST('/diag/onu_config',   {olt: S.diagOlt, onu_addr: S.diagOnu}),
+    ]);
+    const ifaceRaw = ri.status === 'fulfilled' ? (ri.value.raw || '') : '';
+    const ponRaw   = rc.status === 'fulfilled' ? (rc.value.raw || '') : '';
+
+    const ifaceCmds = _extractCfgSection(ifaceRaw, /^interface\s+gpon-onu/i);
+    const ponCmds   = _extractCfgSection(ponRaw,   /^pon-onu-mng\s+gpon-onu/i);
+
+    gv2('d-edit-iface-cmds', ifaceCmds);
+    gv2('d-edit-pon-cmds',   ponCmds);
+    st.textContent = '✅ Загружено (блоки профиля исключены)';
+    setTimeout(() => { if(st.textContent.startsWith('✅')) st.textContent = ''; }, 4000);
+  } catch(e) {
+    st.style.color = 'var(--err)';
+    st.textContent = '❌ ' + e.message;
+  }
+}
+
+async function diagApplyEditCfg() {
+  if(!S.diagOlt || !S.diagOnu) { toast('Сначала выполните диагностику', 'warn'); return; }
+  const ifaceCmds  = (document.getElementById('d-edit-iface-cmds')?.value  || '').trim();
+  const ponCmds    = (document.getElementById('d-edit-pon-cmds')?.value    || '').trim();
+  const doWrite    = document.getElementById('d-edit-cfg-write')?.checked;
+  const st         = document.getElementById('d-edit-cfg-status');
+
+  if(!ifaceCmds && !ponCmds) { toast('Нет команд для применения', 'warn'); return; }
+
+  const msg = doWrite
+    ? `Применить конфигурацию к ${S.diagOnu} и записать в память (write)?`
+    : `Применить конфигурацию к ${S.diagOnu}?`;
+  if(!confirm(msg)) return;
+
+  st.style.color = 'var(--txt2)';
+  st.textContent = '⏳ Применяем...';
+  try {
+    const d = await POST('/diag/apply_cfg', {
+      olt:          S.diagOlt,
+      onu_addr:     S.diagOnu,
+      iface_cmds:   ifaceCmds,
+      pon_mng_cmds: ponCmds,
+      do_write:     doWrite,
+    });
+    if(d.error) {
+      st.style.color = 'var(--err)';
+      st.textContent = '❌ ' + d.error;
+      return;
+    }
+    st.style.color = 'var(--ok)';
+    st.textContent = '✅ Применено' + (doWrite ? ' + записано в память' : '');
+    termClear('d-term');
+    termPrint('d-term',
+      `--- apply_cfg ${S.diagOnu}${doWrite ? ' + write' : ''} ---\n` + (d.raw || ''));
+    setTimeout(() => { if(st.textContent.startsWith('✅')) st.textContent = ''; }, 5000);
+  } catch(e) {
+    st.style.color = 'var(--err)';
+    st.textContent = '❌ ' + e.message;
+  }
+}
+
+function _applyFilter(states, f) {
+  if(f==='all') return states;
+  if(f==='offline_any') return states.filter(s => OFFLINE_PHASES.has(s.phase));
+  if(f==='problem_any') return states.filter(s => PROBLEM_PHASES.has(s.phase));
+  if(f==='disable') return states.filter(s => s.admin.toLowerCase()==='disable');
+  return states.filter(s => s.phase===f);
+}
+function _stateSummary(states) {
+  return {
+    total:    states.length,
+    working:  states.filter(s=>s.phase==='working').length,
+    los:      states.filter(s=>s.phase==='LOS').length,
+    dying:    states.filter(s=>s.phase==='DyingGasp').length,
+    offline:  states.filter(s=>s.phase==='OffLine').length,
+    disabled: states.filter(s=>s.admin.toLowerCase()==='disable').length,
+  };
+}
+function _summaryText(s) {
+  return `Total:${s.total} Online:${s.working} LOS:${s.los} DyingGasp:${s.dying} Offline:${s.offline} Disabled:${s.disabled}`;
+}
+
+// ── ONU tab extra functions ────────────────────────────────────────────────
+
+async function diagONUInterface() {
+  if(!S.diagOlt||!S.diagOnu){ toast('Сначала диагностика','warn'); return; }
+  setBtnLoad('btn-onu-iface-stats', true, '📊 Int Stats');
+  try {
+    const d = await POST('/diag/onu_interface',{olt:S.diagOlt, onu_addr:S.diagOnu});
+    const st = d.stats || {};
+    const fBps = v => v !== undefined ? fmtBps(v) : '—';
+    const fPps = v => v !== undefined ? `${v} pps` : '—';
+
+    const rows = [
+      ['↓ Input rate',   st.input_rate_bps,   st.input_rate_pps],
+      ['↑ Output rate',  st.output_rate_bps,  st.output_rate_pps],
+      ['↓ Input peak',   st.input_peak_bps,   st.input_peak_pps],
+      ['↑ Output peak',  st.output_peak_bps,  st.output_peak_pps],
+    ];
+
+    const hasStats = rows.some(([,bps]) => bps !== undefined);
+    const el = document.getElementById('d-onu-stats-content');
+
+    if(!hasStats) {
+      el.innerHTML = `<div style="color:var(--txt3);font-size:11px;padding:4px 0">
+        Нет данных — возможно ONU оффлайн или команда не поддерживается</div>`;
+    } else {
+      let html = '';
+      rows.forEach(([lbl, bps, pps]) => {
+        if(bps === undefined) return;
+        const color = bps > 50_000_000 ? 'var(--warn)' : 'var(--txt)';
+        html += `<div class="dk">${E(lbl)}</div>
+                 <div class="dv" style="color:${color}">
+                   ${fBps(bps)}
+                   <span style="color:var(--txt3);margin-left:6px">${fPps(pps)}</span>
+                 </div>`;
+      });
+      el.innerHTML = html;
+    }
+
+    show('d-onu-stats-card');
+    termClear('d-term-onu');
+    if(d.raw) termPrint('d-term-onu', d.raw);
+  } catch(e) {
+    toast('Ошибка: '+e.message,'err');
+  } finally {
+    setBtnLoad('btn-onu-iface-stats', false, '📊 Int Stats');
+  }
+}
+
+async function diagOnuConfig() {
+  if(!S.diagOlt||!S.diagOnu){ toast('Сначала диагностика','warn'); return; }
+  try {
+    const d = await POST('/diag/onu_config',{olt:S.diagOlt, onu_addr:S.diagOnu});
+    termClear('d-term');
+    termPrint('d-term', '--- ONU Running Config ---\n' + d.raw);
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+async function diagIfaceConfig() {
+  if(!S.diagOlt||!S.diagOnu){ toast('Сначала диагностика','warn'); return; }
+  try {
+    const d = await POST('/diag/iface_config',{olt:S.diagOlt, onu_addr:S.diagOnu});
+    termClear('d-term');
+    termPrint('d-term', '--- Interface Config ---\n' + d.raw);
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+// ── OLT tab functions ─────────────────────────────────────────────────────
+
+async function diagOltClock(action) {
+  const olt = gv('d-olt');
+  if(!olt){ toast('Выберите OLT','warn'); return; }
+  try {
+    const d = await POST('/diag/olt_clock',{olt, action});
+    termClear('d-term-olt');
+    termPrint('d-term-olt', d.raw);
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+async function diagOltUptime() {
+  const olt = gv('d-olt');
+  if(!olt){ toast('Выберите OLT','warn'); return; }
+  try {
+    const d = await POST('/diag/olt_uptime',{olt});
+    termClear('d-term-olt');
+    termPrint('d-term-olt', `Uptime: ${d.uptime}\n\n${d.raw}`);
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+async function diagOltSignals() {
+  const olt = gv('d-olt');
+  if(!olt){ toast('Выберите OLT','warn'); return; }
+  diagTab('olt', document.getElementById('dtab-olt'));
+  setBtnLoad('btn-olt-signals', true, '📶 OLT TX Signals');
+  try {
+    const d = await POST('/diag/olt_signals', {olt});
+    if(d.error) throw new Error(d.error);
+    renderDbmTable('d-olt-sigs-tbody', d.signals, 'power');
+    show('d-olt-sigs-card');
+    termClear('d-term-olt');
+    termPrint('d-term-olt', `OLT TX сигналы: ${d.signals.length} портов`);
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-olt-signals', false, '📶 OLT TX Signals'); }
+}
+
+async function diagAct(action) {
+  const _portLvl = ['shutdown','enable','reset','save'].includes(action);
+  const _addr = _portLvl ? _portAddr() : S.diagOnu;
+  const _olt = _portLvl ? _portOlt() : S.diagOlt;
+  if(!_olt || (!_addr && action !== 'save')){ toast('Сначала выполните диагностику','warn'); return; }
+  const labels = {
+    shutdown:'Shutdown OLT-порта', enable:'Enable OLT-порта', reset:'Reset порта',
+    reboot:'Reboot ONU', delete:'Удаление ONU', save:'Write all',
+    disable_onu:'Выключить ONU (disable)', enable_onu:'Включить ONU (enable)',
+    shutdown_onu:'Shutdown ONU', no_shutdown_onu:'No shutdown ONU',
+  };
+  if(!confirm(`Выполнить: ${labels[action]||action}?`)) return;
+  const term = document.getElementById('dsub-port')?.classList.contains('h') ? 'd-term' : 'd-term-port';
+  try {
+    const d = await POST('/diag/port_action',{olt:_olt, action, onu_addr:_addr || ''});
+    termPrint(term, `\n✅ ${labels[action]||action} выполнен`);
+    toast((labels[action]||action)+' OK','ok');
+    if(action==='delete'){ hide('d-act-card'); S.diagOnu=null; }
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+function showFlapModal(){
+  if(!S.diagOlt||!S.diagOnu){ toast('Сначала диагностика','warn'); return; }
+  openModal('flap-modal');
+}
+async function diagFlap(){
+  const ports = [...document.querySelectorAll('#flap-ports input:checked')].map(c => c.value);
+  if(!ports.length){ toast('Выберите порт','warn'); return; }
+  closeModal('flap-modal');
+  const btn = document.querySelector('button[onclick="showFlapModal()"]');
+  if(btn){ btn._orig = btn.textContent; btn.textContent = '⏳'; btn.disabled = true; }
+  try {
+    await POST('/diag/port_action',{olt:S.diagOlt, action:'flap', onu_addr:S.diagOnu, ports});
+    termPrint('d-term', `\n✅ Flap портов ${ports.join(',')} OK`);
+    toast('Flap OK','ok');
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { if(btn){ btn.textContent = btn._orig; btn.disabled = false; } }
+}
+
+// ════════════════════════════════════
+// REGISTRATION
+// ════════════════════════════════════
+function toggle4port(){
+  const on=document.getElementById('r-4port').checked;
+  document.getElementById('r-4port-div').classList.toggle('h',!on);
+  _regClearEdited();
+  regUpdatePreview();
+}
+function toggleGem(){
+  const on=document.getElementById('r-gem').checked;
+  document.getElementById('r-gem-div').classList.toggle('h',!on);
+  _regClearEdited();
+  regUpdatePreview();
+}
+function addGemRow(){
+  S.gemRowCount++;
+  const i=S.gemRowCount;
+  const el=document.getElementById('r-gem-rows');
+  const row=document.createElement('div');
+  row.className='fr';row.style.marginBottom='5px';row.id=`gem-row-${i}`;
+  row.innerHTML=`<div class="fg"><label class="fl">Имя (Inet/Cam/PVN)</label>
+    <input class="fc bsm" id="gem-n-${i}" placeholder="Inet" oninput="_regClearEdited();regUpdatePreview()"></div>
+    <div class="fg" style="max-width:90px"><label class="fl">VLAN</label>
+    <input class="fc bsm" id="gem-v-${i}" placeholder="100" oninput="_regClearEdited();regUpdatePreview()"></div>
+    <button class="btn be bic bsm" onclick="document.getElementById('gem-row-${i}').remove();_regClearEdited();regUpdatePreview()" style="margin-top:14px">✕</button>`;
+  el.appendChild(row);
+  _regClearEdited();
+  regUpdatePreview();
+}
+
+async function regUncfg(){
+  const olt=gv('r-olt'); if(!olt){toast('Выберите OLT','warn');return;}
+  setBtnLoad('btn-r-uncfg',true,'🔄 Незарег. ONU');
+  try{
+    const d=await POST('/reg/unconfigured',{olt});
+    const tbody=document.getElementById('r-uncfg-tbody');
+    if(!d.onus.length){
+      tbody.innerHTML=`<tr><td colspan="5"><div class="empty" style="padding:14px">Нет ONU</div></td></tr>`;
+    } else {
+      tbody.innerHTML=d.onus.map(o=>{
+        const stype = o.suggested_type || _resolveOnuType(o.model||'', S.settings?.onu_model_map||[], (_findKnownOlt(olt)||{}).vendor);
+        const stypeAttr = E(stype);
+        return `<tr onclick="regSelect('${E(o.port)}','${E(o.sn)}',${o.lead},'${stypeAttr}')">
+          <td class="mono" style="font-size:10px">${E(o.port)}</td>
+          <td class="mono">${E(o.sn)}</td>
+          <td style="font-size:10px;color:var(--txt3)">${E(o.model||o.state||'')}</td>
+          <td style="font-size:10px;color:var(--ok)">${E(stype)}</td>
+          <td><button class="btn bg bsm" onclick="event.stopPropagation();regSelect('${E(o.port)}','${E(o.sn)}',${o.lead},'${stypeAttr}')">→</button></td>
+        </tr>`;
+      }).join('');
+    }
+    show('r-uncfg-card');
+  }catch(e){toast('Ошибка: '+e.message,'err');}
+  finally{setBtnLoad('btn-r-uncfg',false,'🔄 Незарег. ONU');}
+}
+
+async function regSelect(port, sn, lead_hint, suggested_type) {
+  // port from uncfg list is gpon-onu_X/X/X:N — convert to gpon-olt_X/X/X
+  const olt_port = port.startsWith('gpon-onu_')
+    ? 'gpon-olt_' + port.replace('gpon-onu_','').split(':')[0]
+    : port;
+  const olt = document.getElementById('r-olt').value;
+
+  gv2('r-port', olt_port);
+  gv2('r-sn',   sn);
+  gv2('r-desc', '');   // clear old description for new ONU
+
+  // Pre-fill type from model map if provided
+  if(suggested_type) {
+    const typeEl = document.getElementById('r-type');
+    if(typeEl) typeEl.value = suggested_type;
+  }
+
+  // Run detect immediately — applies profile/vlan without waiting for lead
+  const applyDetect = (d) => {
+    if(!d) return;
+    if(d.onu_type && !suggested_type) gv2('r-type', d.onu_type);
+    if(d.profiles?.length) _regFillProfiles(d.profiles);
+    if(d.line_profile)    _regSetProfile('r-line-profile', d.line_profile);
+    if(d.service_profile) _regSetProfile('r-profile', d.service_profile);
+    if(d.vlan) {
+      gv2('r-vlan', d.vlan);
+      toast(`VLAN ${d.vlan} (профиль: ${d.service_profile||'—'})`, 'ok');
+    }
+    regUpdatePreview();
+  };
+
+  // Detect — fast (DB cache) — apply immediately
+  const detectPromise = sn
+    ? POST('/reg/detect', {sn, olt}).then(applyDetect).catch(()=>{})
+    : Promise.resolve();
+
+  // Free lead — slow (telnet) — apply when ready
+  const leadPromise = (olt && olt_port)
+    ? POST('/reg/free_lead', {olt, olt_port}).then(ld => {
+        if(ld.lead !== null && ld.lead !== undefined) {
+          gv2('r-lead', ld.lead);
+          document.getElementById('btn-r-reg').disabled = false;
+        } else {
+          gv2('r-lead', '');
+          document.getElementById('btn-r-reg').disabled = true;
+          toast('Все 128 мест заняты на этом порту!', 'err');
+        }
+        regUpdatePreview();
+      }).catch(()=>{})
+    : Promise.resolve(lead_hint !== undefined ? gv2('r-lead', lead_hint) : null);
+
+  // Wait for both to finish before releasing button
+  await Promise.allSettled([detectPromise, leadPromise]);
+}
+
+function _regFillProfiles(profiles) {
+  const sel = document.getElementById('r-profile');
+  if(!sel) return;
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">— simple (без remote) —</option>' +
+    profiles.map(p => `<option value="${E(p)}">${E(p)}</option>`).join('');
+  // Restore selection if still present
+  if(cur) sel.value = cur;
+}
+
+function _regSetProfile(selectId, value) {
+  const sel = document.getElementById(selectId);
+  if(!sel) return;
+  for(const opt of sel.options) {
+    if(opt.value === value) { sel.value = value; return; }
+  }
+  // Option not found — add it temporarily
+  if(value) {
+    const opt = document.createElement('option');
+    opt.value = opt.textContent = value;
+    sel.appendChild(opt);
+    sel.value = value;
+  }
+}
+
+
+
+async function regDo(){
+  const olt           = gv('r-olt');
+  const port          = gv('r-port').trim();
+  const sn            = gv('r-sn').trim();
+  const type          = gv('r-type').trim() || (_regIsC620() ? '1ETH-bridge' : 'CDATA');
+  const vlan          = gv('r-vlan').trim();
+  const lead          = parseInt(gv('r-lead')) || 1;
+  const line_profile    = type;  // type IS the line profile (ZTEG-F620G or CDATA)
+  const service_profile = gv('r-profile').trim();
+  const description     = gv('r-description').trim();
+  const is4port         = line_profile === 'ZTEG-F620G' || (_regIsC620() && /^4ETH/i.test(line_profile));
+  const useGem        = document.getElementById('r-gem')?.checked;
+
+  if(!olt||!port||!sn||!vlan){ toast('Заполните OLT, порт, SN, VLAN','warn'); return; }
+  if(!gv('r-lead').trim()) { toast('Нет свободных мест на порту — регистрация невозможна','err'); return; }
+
+  // Pre-compute clip text from port/lead — copy NOW while page has focus
+  const _portM = port.match(/(\d+)\/(\d+)$/);
+
+  const eth_vlans = {};
+  if(is4port) {
+    [1,2,3,4].forEach(n => { const v=gv(`r-eth${n}`); if(v) eth_vlans[`eth${n}`]=v; });
+  }
+  const gem_services = [];
+  if(useGem) {
+    document.querySelectorAll('#r-gem-rows > div').forEach(row => {
+      const id = row.id.replace('gem-row-','');
+      const name = gv(`gem-n-${id}`), v = gv(`gem-v-${id}`);
+      if(name && v) gem_services.push({name, vlan: v});
+    });
+  }
+
+  // Replace mode: use lead from found ONU, send replace=true
+  const is_replace = REP.confirmed && REP.onu && REP.lead !== null;
+  const effective_lead = is_replace ? REP.lead : lead;
+
+  // Copy NOW (still inside the click gesture): "плата X порт Y ону N" + diag link
+  if(_portM) {
+    const _pc = `плата ${_portM[1]} порт ${_portM[2]} ону ${effective_lead}`;
+    const _lk = _diagLink(olt, `${port.replace(/^gpon[-_]olt[-_]/, '')}:${effective_lead}`);
+    _cpTextFallback(_lk ? `${_pc}\n${_lk}` : _pc);
+  }
+
+
+  setBtnLoad('btn-r-reg', true, '✅ Зарегистрировать');
+  termClear('r-term');
+  document.getElementById('r-post-actions')?.classList.add('h');
+  document.getElementById('r-sig-card')?.classList.add('h');
+  // Remove stale options that got added to profile selects (e.g. 'OK' from reg output)
+  ['r-profile'].forEach(id => {
+    const sel = document.getElementById(id);
+    if(!sel) return;
+    [...sel.options].forEach(o => {
+      // Valid profile names: alphanumeric, dash, underscore only
+      if(o.value && !/^[\w\-]+$/.test(o.value)) o.remove();
+    });
+  });
+  termPrint('r-term', is_replace
+    ? `⏳ Замена: удаляем ${REP.onu}, регистрируем ${sn}...`
+    : `⏳ Регистрация ${sn}...`);
+  try{
+    const d = await POST('/reg/register', {
+      olt, olt_port:port, sn, type, vlan,
+      lead: effective_lead,
+      line_profile, service_profile,
+      description,
+      interface_cmds: (document.getElementById('r-iface-cmds')?.value||'').trim(),
+      pon_mng_cmds: (document.getElementById('r-ponmng-cmds')?.value||'').trim(),
+      pon_mng_extra: (document.getElementById('r-pon-mng-extra')?.value||'').trim(),
+      eth_vlans, gem_services, is_4port:is4port,
+      replace: is_replace,
+    });
+    const filtered = _filterRegOutput(d.result);
+    const hasOltError = /^%Error\s+(?!20200)/m.test(d.result || '');
+    if(hasOltError) {
+      termPrint('r-term', `⚠️ Зарегистрирован с ошибками: ${d.onu_iface}\n${filtered}`);
+      toast('ONU зарегистрирован с ошибками OLT — проверьте лог', 'warn');
+    } else {
+      termPrint('r-term', `✅ Зарегистрирован: ${d.onu_iface}\n${filtered}`);
+      toast('ONU зарегистрирован: '+d.onu_iface, 'ok');
+    }
+    S.regOlt=olt; S.regOnuIface=d.onu_iface; S.regSn=sn;
+
+    const _m = d.onu_iface.match(/gpon-onu_\d+\/(\d+)\/(\d+):(\d+)/);
+    const clipText = _m ? `плата ${_m[1]} порт ${_m[2]} ону ${_m[3]}` : d.onu_iface;
+    const _lkDone = _diagLink(olt, d.onu_iface);
+    const clipFull = _lkDone ? `${clipText}\n${_lkDone}` : clipText;
+
+    // Show copy button + diag link below terminal
+    const actEl = document.getElementById('r-post-actions');
+    if(actEl) {
+      actEl.innerHTML = `
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px">
+          <button class="btn bg bsm" onclick="cpText(this.dataset.clip)" data-clip="${E(clipFull)}">
+            📋 ${E(clipText)}
+          </button>
+          <button class="btn bg bsm" onclick="regHistOpenDiag('${E(olt)}','${E(d.onu_iface)}')">
+            🔍 Диагностика
+          </button>
+          <button class="btn bg bsm" onclick="cpText(_diagLink('${E(olt)}','${E(d.onu_iface)}'))">
+            🔗 Ссылка
+          </button>
+        </div>`;
+      actEl.classList.remove('h');
+    }
+    show('r-sig-card');
+    document.getElementById('r-sig-st').textContent='ожидание online...';
+    document.getElementById('r-sig-hint').textContent='ONU может появиться через 30–90с';
+    // Reset all fields for next registration
+    REP.onu = null; REP.lead = null; REP.confirmed = false;
+    gv2('r-sn', '');
+    gv2('r-lead', '');
+    gv2('r-description', '');
+    gv2('r-vlan', '');
+    // Reset type to default (keep port — user likely registers on same port)
+    // gv2('r-type', '');  // keep type — usually same ONU type on same port
+    // Reset checkboxes
+    const _4pEl = document.getElementById('r-4port');
+    if(_4pEl && _4pEl.checked) { _4pEl.checked = false; toggle4port(); }
+    const _gemEl = document.getElementById('r-gem');
+    if(_gemEl && _gemEl.checked) { _gemEl.checked = false; toggleGem(); }
+    // Clear GEM rows
+    const _gemRows = document.getElementById('r-gem-rows');
+    if(_gemRows) { _gemRows.innerHTML = ''; S.gemRowCount = 0; }
+    // Clear pon-mng-extra
+    const _pmEl = document.getElementById('r-pon-mng-extra');
+    if(_pmEl) _pmEl.value = '';
+    document.getElementById('r-replace-block')?.classList.add('h');
+    gv2('r-replace-sn', '');
+    const _repCb = document.getElementById('r-replace-cb');
+    if(_repCb) { _repCb.checked = false; }
+    REP.onu = null; REP.lead = null; REP.confirmed = false;
+    document.getElementById('r-replace-status')?.classList.add('h');
+    _regClearEdited();
+    regUpdatePreview();
+    regPollStart();
+  }catch(e){
+    const msg = e.message || 'Неизвестная ошибка';
+    termPrint('r-term', '❌ ' + msg);
+    // Extract ONU iface from error message for quick diag link
+    const onuMatch = msg.match(/gpon-onu_[\d/]+:\d+/);
+    if(onuMatch) {
+      toast(`❌ ${msg}`, 'err', 8000);
+      const actEl = document.getElementById('r-post-actions');
+      if(actEl) {
+        actEl.innerHTML = `<div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+          <button class="btn be bsm" onclick="regHistOpenDiag('${E(olt)}','${E(onuMatch[0])}')">
+            🔍 Диагностика ${E(onuMatch[0])}
+          </button></div>`;
+        actEl.classList.remove('h');
+      }
+    } else {
+      toast('Ошибка: ' + msg, 'err');
+    }
+  }finally{setBtnLoad('btn-r-reg',false,'✅ Зарегистрировать');}
+}
+
+function regPollStart(){
+  if(S.regPollTimer) clearInterval(S.regPollTimer);
+  let att=0;
+  S.regPollTimer=setInterval(async()=>{
+    att++;
+    if(!S.regOnuIface||att>24){clearInterval(S.regPollTimer);
+      if(att>24)document.getElementById('r-sig-st').textContent='таймаут';return;}
+    try{
+      const d=await POST('/diag/signal_poll',{olt:S.regOlt,onu_addr:S.regOnuIface});
+      if(d.online){
+        clearInterval(S.regPollTimer);
+        document.getElementById('r-sig-st').textContent='✅ Online';
+        document.getElementById('r-sig-hint').textContent='';
+        renderSigs('r-sigs',d.signals); toast('ONU вышел в онлайн!','ok');
+        // Fast path: save signal immediately if client is still here
+        // Server also polls independently — safe if client disconnects
+        POST('/reg/save_signal',{
+          olt: S.regOlt,
+          onu_iface: S.regOnuIface,
+          sn: S.regSn || '',
+        }).catch(()=>{});
+      } else {
+        document.getElementById('r-sig-st').textContent=`ожидание... (${att*5}с)`;
+        document.getElementById('r-sigs').innerHTML='<div style="color:var(--txt3);font-size:11px">Нет сигнала...</div>';
+      }
+    }catch(e){}
+  },5000);
+}
+
+// ════════════════════════════════════
+// COPY ONU
+// ════════════════════════════════════
+
+function cpSrcChange(val) {
+  // SN mode source toggle
+  const oxdDiv = document.getElementById('cp-src-oxidized');
+  if(oxdDiv) oxdDiv.classList.toggle('h', val !== 'oxidized');
+}
+
+function cpPortSrcChange(val) {
+  // Port mode source toggle
+  const note = document.getElementById('cp-port-oxd-note');
+  if(note) note.classList.toggle('h', val !== 'oxidized');
+}
+
+function cpModeChange(mode) {
+  document.getElementById('cp-mode-sn').classList.toggle('h',   mode !== 'sn');
+  document.getElementById('cp-mode-port').classList.toggle('h', mode !== 'port');
+}
+
+async function cpPasteSnFromClipboard() {
+  try {
+    const text = await navigator.clipboard.readText();
+    const area = document.getElementById('cp-s-sns-area');
+    const cur  = area.value.trim();
+    area.value = cur ? cur + '\n' + text.trim() : text.trim();
+  } catch(e) { toast('Нет доступа к буферу — вставьте вручную (Ctrl+V)', 'warn'); }
+}
+
+async function copyRead() {
+  const olt  = document.getElementById('cp-s-olt').value;
+  const mode = document.querySelector('input[name="cp-mode"]:checked')?.value || 'sn';
+  if(!olt) { toast('Выберите OLT', 'warn'); return; }
+
+  setBtnLoad('btn-cp-read', true, '📥 Прочитать');
+  S.copyOnus = [];
+  hide('cp-list-card');
+
+  try {
+    let d;
+    if(mode === 'sn') {
+      const raw  = document.getElementById('cp-s-sns-area').value;
+      const sns  = raw.split('\n').map(s => s.trim()).filter(Boolean);
+      if(!sns.length) { toast('Введите хотя бы один серийный номер', 'warn'); return; }
+      const src = document.querySelector('input[name="cp-src"]:checked')?.value || 'telnet';
+      if(src === 'oxidized') {
+        // No OLT needed — Oxidized knows where each SN lives
+        termPrint('cp-term', `⏳ Получение ${sns.length} ONU из Oxidized...`);
+        d = await POST('/copy/read_by_sn_oxidized', {sns});
+      } else {
+        termPrint('cp-term', `⏳ Поиск ${sns.length} ONU по SN (telnet)...`);
+        d = await POST('/copy/read_by_sn', {olt, sns});
+      }
+    } else {
+      const port    = gv('cp-s-port').trim();
+      const phase   = document.querySelector('input[name="cp-phase"]:checked')?.value || 'all';
+      const portSrc = document.querySelector('input[name="cp-port-src"]:checked')?.value || 'telnet';
+      if(!port) { toast('Укажите порт', 'warn'); return; }
+      if(portSrc === 'oxidized') {
+        termPrint('cp-term', `⏳ Список ONU с OLT, конфиги из Oxidized (${port}, фильтр: ${phase})...`);
+        d = await POST('/copy/read_port_oxidized', {olt, olt_port: port, phase_filter: phase});
+      } else {
+        termClear('cp-term');
+        termPrint('cp-term', `⏳ Чтение порта ${port} (фильтр: ${phase})...`);
+        const r = await POST('/copy/read', {olt, olt_port: port, phase_filter: phase});
+        if(r.error) throw new Error(r.error);
+        // Wait for streaming result via Socket.IO
+        d = await new Promise((resolve, reject) => {
+          const tid = r.task_id;
+          const onProg = (ev) => {
+            if(ev.task_id !== tid) return;
+            termPrint('cp-term', ev.msg);
+            if(ev.done) {
+              window._sock?.off('copy_read_progress', onProg);
+              if(ev.error) reject(new Error(ev.error));
+              else resolve({onus: ev.onus || [], errors: ev.errors || []});
+            }
+          };
+          window._sock?.on('copy_read_progress', onProg);
+          setTimeout(() => {
+            window._sock?.off('copy_read_progress', onProg);
+            reject(new Error('Таймаут чтения (5 мин)'));
+          }, 300000);
+        });
+      }
+    }
+
+    if(d.errors?.length) {
+      termPrint('cp-term', `⚠️ Ошибки:\n${d.errors.join('\n')}`);
+    }
+    // Show conflicts first — user must resolve them manually
+    if(d.conflicts?.length) {
+      _cpShowConflicts(d.conflicts, d.onus || []);
+    }
+
+    if(!d.onus?.length && !d.conflicts?.length) {
+      toast('ONU не найдены', 'warn');
+      termPrint('cp-term', (d.errors?.length ? '' : '❌ ONU не найдены'));
+      return;
+    }
+
+    if(d.onus?.length) {
+      S.copyOnus = d.onus.map(o => ({...o, checked: true}));
+      renderCopyTable();
+      show('cp-list-card');
+      const cntEl = document.getElementById('cp-cnt');
+      if(cntEl) cntEl.textContent = d.onus.length;
+    }
+
+    const parts = [];
+    if(d.onus?.length)      parts.push(`прочитано: ${d.onus.length}`);
+    if(d.conflicts?.length) parts.push(`конфликтов: ${d.conflicts.length}`);
+    if(d.errors?.length)    parts.push(`ошибок: ${d.errors.length}`);
+    termPrint('cp-term', `✅ ${parts.join(', ')}`);
+    toast(parts.join(', '), d.conflicts?.length ? 'warn' : 'ok');
+
+  } catch(e) {
+    toast('Ошибка: ' + e.message, 'err');
+    termPrint('cp-term', '❌ ' + e.message, 'te');
+  } finally {
+    setBtnLoad('btn-cp-read', false, '📥 Прочитать');
+  }
+}
+
+function renderCopyTable(){
+  const tbody=document.getElementById('cp-tbody');
+  tbody.innerHTML=S.copyOnus.map((o,i)=>{
+    // Extract first VLAN from pon_mng_lines or interface_lines
+    const vlan=extractVlan(o)||'';
+    return `<tr>
+      <td><input type="checkbox" ${o.checked?'checked':''} onchange="S.copyOnus[${i}].checked=this.checked"></td>
+      <td class="mono" style="font-size:10px">${E(o.onu_port)}</td>
+      <td class="mono">${E(o.sn)}</td>
+      <td>${E(o.type)}</td>
+      <td style="font-size:10px;color:var(--acc)">${E(vlan)}</td>
+      <td><button class="btn bg bic bsm" onclick="openEdit(${i})">✏️</button></td>
+    </tr>`;}).join('');
+}
+
+function extractVlan(o){
+  const lines=[...(o.pon_mng_lines||[]),...(o.interface_lines||[])];
+  for(const l of lines){
+    const m=l.match(/vlan\s+(\d+)/i)||l.match(/def-vlan\s+(\d+)/i)||l.match(/user-vlan\s+(\d+)/i);
+    if(m)return m[1];
+  }
+  return '';
+}
+
+function cpCheckAll(cb){S.copyOnus.forEach(o=>o.checked=cb.checked);renderCopyTable();}
+
+function cpAllGlobVlan(){openModal('gvlan-modal');}
+function gvlanApply(){
+  const nv=gv('gvlan-val').trim();
+  if(!nv){toast('Введите VLAN','warn');return;}
+  S.copyOnus.forEach((o,i)=>{
+    if(!o.checked)return;
+    // replace vlan numbers in lines
+    const replVlan=line=>line.replace(/\b\d{2,4}\b/g, m=>{
+      // Only replace if it looks like a VLAN (100-4094 range ish)
+      const n=parseInt(m);
+      if(n>=1&&n<=4094&&m.length>=2)return nv;
+      return m;
+    });
+    // Actually safer: replace specific patterns
+    const rep=line=>line
+      .replace(/(vlan\s+)\d+/gi,`$1${nv}`)
+      .replace(/(def-vlan\s+)\d+/gi,`$1${nv}`)
+      .replace(/(user-vlan\s+)\d+/gi,`$1${nv}`)
+      .replace(/(up-vlan\s+)\d+/gi,`$1${nv}`);
+    S.copyOnus[i].interface_lines=(o.interface_lines||[]).map(rep);
+    S.copyOnus[i].pon_mng_lines=(o.pon_mng_lines||[]).map(rep);
+  });
+  closeModal('gvlan-modal');
+  renderCopyTable();
+  toast('VLAN обновлён у выбранных ONU','ok');
+}
+
+function openEdit(i){
+  S.editIdx=i; const o=S.copyOnus[i];
+  document.getElementById('edit-sn-lbl').textContent=o.sn;
+  gv2('edit-sn',o.sn); gv2('edit-type',o.type); gv2('edit-prof',o.profile||'line simple');
+  document.getElementById('edit-iface').value=(o.interface_lines||[]).join('\n');
+  document.getElementById('edit-pon').value=(o.pon_mng_lines||[]).join('\n');
+  openModal('edit-modal');
+}
+
+function editSave(){
+  const i=S.editIdx; if(i===null)return;
+  S.copyOnus[i].sn=gv('edit-sn'); S.copyOnus[i].type=gv('edit-type');
+  S.copyOnus[i].profile=gv('edit-prof');
+  S.copyOnus[i].interface_lines=document.getElementById('edit-iface').value.split('\n').map(l=>l.trim()).filter(Boolean);
+  S.copyOnus[i].pon_mng_lines=document.getElementById('edit-pon').value.split('\n').map(l=>l.trim()).filter(Boolean);
+  renderCopyTable(); closeModal('edit-modal'); toast('Сохранено','ok');
+}
+
+
+let _cpCurrentConflicts = [];
+
+function _cpShowConflicts(conflicts, existingOnus) {
+  _cpCurrentConflicts = conflicts;
+  let modal = document.getElementById('cp-conflicts-modal');
+  if(modal) modal.remove();
+  modal = document.createElement('div');
+  modal.id = 'cp-conflicts-modal';
+  modal.className = 'mbk';
+
+  const cards = conflicts.map((c, ci) => {
+    const isOxd = c.matches?.length && typeof c.matches[0] === 'object' && c.matches[0].olt_name;
+    const opts  = c.matches.map((m, mi) => {
+      const label = isOxd ? `${E(m.olt_name)}  ${E(m.onu_iface)}` : E(m);
+      return `<option value="${mi}">${label}</option>`;
+    }).join('');
+    const previewId = `cp-cfprev-${c.sn.replace(/[^A-Z0-9]/g,'')}`;
+    return `<div style="background:var(--s2);border:1px solid var(--b1);border-radius:6px;padding:10px;margin-bottom:10px">
+      <div class="fr" style="align-items:center;gap:8px;margin-bottom:8px">
+        <span class="mono" style="font-size:12px;font-weight:bold">${E(c.sn)}</span>
+        <span style="font-size:10px;color:var(--warn)">⚠️ ${E(c.reason)}</span>
+      </div>
+      <div class="fr" style="gap:8px;align-items:center;flex-wrap:wrap">
+        <select class="fc cp-conflict-sel" data-ci="${ci}"
+          style="font-size:11px;max-width:320px">
+          <option value="">— пропустить —</option>
+          ${opts}
+        </select>
+        ${isOxd ? `<button class="btn bg bsm" data-ci="${ci}" data-previd="${previewId}"
+          onclick="_cpLoadConflictPreviewIdx(${ci}, '${previewId}')">👁 Показать конфиги</button>` : ''}
+      </div>
+      <div id="${previewId}" class="h" style="margin-top:10px"></div>
+    </div>`;
+  }).join('');
+
+  modal.innerHTML = `<div class="modal" style="min-width:600px;max-width:96vw;max-height:90vh;overflow-y:auto">
+    <div class="mt">⚠️ Конфликты — ONU найдена в нескольких местах</div>
+    <div style="font-size:11px;color:var(--txt3);margin-bottom:12px">
+      Выберите нужный экземпляр для каждой ONU.
+    </div>
+    ${cards}
+    <div class="mf" style="gap:8px;margin-top:14px">
+      <button class="btn bp bsm" id="btn-cp-conflicts-apply">✅ Применить выбор</button>
+      <button class="btn bg bsm" onclick="document.getElementById('cp-conflicts-modal').remove()">Закрыть</button>
+    </div>
+  </div>`;
+  document.body.appendChild(modal);
+  document.getElementById('btn-cp-conflicts-apply')
+    .addEventListener('click', () => _cpResolveConflicts(_cpCurrentConflicts));
+}
+
+function _cpLoadConflictPreviewIdx(ci, previewId) {
+  const c = _cpCurrentConflicts[ci];
+  if(!c) return;
+  const sel = document.querySelector(`.cp-conflict-sel[data-ci="${ci}"]`);
+  const mi = sel ? parseInt(sel.value) : 0;
+  const matches = c.matches;
+  _cpLoadConflictPreview(c.sn, matches, previewId);
+}
+
+// Highlight selected option in preview
+function _cpConflictSelChange(sn, sel, matches, previewId) {
+  const pv = document.getElementById(previewId);
+  if(!pv || pv.classList.contains('h')) return;
+  // Highlight selected card
+  pv.querySelectorAll('.cfprev-card').forEach((card, i) => {
+    const selected = sel.value && JSON.stringify(matches[i]) === sel.value;
+    card.style.border = selected
+      ? '2px solid var(--acc)'
+      : '1px solid var(--b1)';
+  });
+}
+
+async function _cpLoadConflictPreview(sn, matches, previewId) {
+  const btn = document.getElementById(`btn-cfprev-${sn}`);
+  const pv  = document.getElementById(previewId);
+  if(!pv) return;
+
+  if(btn) btn.textContent = '⏳ Загрузка...';
+  try {
+    const d = await POST('/copy/preview_conflict', {sn, matches});
+    if(!d.previews?.length) {
+      pv.innerHTML = '<div style="color:var(--err);font-size:11px">Нет данных</div>';
+      pv.classList.remove('h');
+      return;
+    }
+
+    // Get current selection to highlight
+    const sel = document.getElementById(`cp-conflict-sel-${sn}`);
+
+    // Side-by-side cards
+    const cols = d.previews.map((p, i) => {
+      const isSelected = sel?.value && JSON.stringify(matches[i]) === sel.value;
+      const border = isSelected ? '2px solid var(--acc)' : '1px solid var(--b1)';
+      const vlanBadge = p.vlan
+        ? `<span class="badge binfo2" style="margin-left:6px">VLAN ${E(p.vlan)}</span>`
+        : '<span style="color:var(--txt3);font-size:10px;margin-left:6px">VLAN ?</span>';
+
+      const iface = p.iface_lines.join('\n') || '—';
+      const pon   = p.pon_lines.join('\n')   || '—';
+
+      return `<div class="cfprev-card" style="flex:1;min-width:220px;border:${border};
+          border-radius:6px;padding:8px;background:var(--s3);cursor:pointer"
+        onclick="
+          const sel=document.getElementById('cp-conflict-sel-${sn}');
+          if(sel){sel.value=JSON.stringify(${JSON.stringify(matches[i])});}
+          _cpConflictSelChange('${sn}',sel,${JSON.stringify(matches)}, '${previewId}')
+        ">
+        <div style="font-size:11px;font-weight:bold;margin-bottom:4px;color:var(--acc)">
+          ${E(p.olt_name)}
+        </div>
+        <div style="font-size:10px;color:var(--txt3);margin-bottom:4px">
+          ${E(p.onu_iface)}${vlanBadge}
+        </div>
+        <div style="font-size:10px;color:var(--txt2);margin-bottom:2px">Профиль: ${E(p.profile)}</div>
+        <details style="margin-top:6px">
+          <summary style="font-size:10px;color:var(--txt3);cursor:pointer">
+            interface (${p.iface_lines.length} строк)
+          </summary>
+          <pre style="font-size:9px;color:var(--txt2);margin:4px 0 0;
+                       white-space:pre-wrap;max-height:100px;overflow-y:auto">${E(iface)}</pre>
+        </details>
+        <details style="margin-top:4px">
+          <summary style="font-size:10px;color:var(--txt3);cursor:pointer">
+            pon-onu-mng (${p.pon_lines.length} строк)
+          </summary>
+          <pre style="font-size:9px;color:var(--txt2);margin:4px 0 0;
+                       white-space:pre-wrap;max-height:100px;overflow-y:auto">${E(pon)}</pre>
+        </details>
+        <div style="font-size:10px;color:var(--acc);margin-top:6px;text-align:center">
+          ${isSelected ? '✅ Выбрана' : 'Нажмите чтобы выбрать'}
+        </div>
+      </div>`;
+    }).join('');
+
+    pv.innerHTML = `<div style="display:flex;gap:8px;flex-wrap:wrap">${cols}</div>`;
+    pv.classList.remove('h');
+    if(btn) btn.textContent = '👁 Обновить';
+  } catch(e) {
+    pv.innerHTML = `<div style="color:var(--err);font-size:11px">Ошибка: ${E(e.message)}</div>`;
+    pv.classList.remove('h');
+    if(btn) btn.textContent = '👁 Показать конфиги';
+  }
+}
+
+async function _cpResolveConflicts(conflicts) {
+  const toAdd = [];
+  const sels = document.querySelectorAll('.cp-conflict-sel');
+  for(const sel of sels) {
+    const ci = parseInt(sel.dataset.ci);
+    if(isNaN(ci) || sel.value === '') continue;
+    const c = conflicts[ci];
+    if(!c) continue;
+    const mi = parseInt(sel.value);
+    const choice = c.matches[mi];
+    if(choice === undefined) continue;
+
+    const isOxd = typeof choice === 'object' && choice.olt_name;
+    try {
+      let d;
+      if(isOxd) {
+        d = await POST('/copy/read_by_sn_oxidized', {sns: [c.sn], _force_olt: choice.olt_name});
+      } else {
+        const olt = document.getElementById('cp-s-olt').value;
+        d = await POST('/copy/read_by_sn', {olt, sns: [c.sn], _force_iface: choice});
+      }
+      if(d.onus?.length) toAdd.push(...d.onus.map(o => ({...o, checked: true})));
+    } catch(e) {
+      toast(`Ошибка загрузки ${c.sn}: ${e.message}`, 'err');
+    }
+  }
+
+  if(toAdd.length) {
+    S.copyOnus = [...(S.copyOnus||[]), ...toAdd];
+    renderCopyTable();
+    show('cp-list-card');
+    const cntEl = document.getElementById('cp-cnt');
+    if(cntEl) cntEl.textContent = S.copyOnus.length;
+    toast(`Добавлено из конфликтов: ${toAdd.length}`, 'ok');
+  }
+  document.getElementById('cp-conflicts-modal')?.remove();
+}
+function _cpGetVlanRules() {
+  const rules = [];
+  document.querySelectorAll('#cp-vlan-rules .cp-vlan-row').forEach(row => {
+    const fv = row.querySelector('.cp-vlan-from')?.value?.trim();
+    const tv = row.querySelector('.cp-vlan-to')?.value?.trim();
+    if(fv && tv && fv !== tv) rules.push({from_vlan: fv, to_vlan: tv});
+  });
+  return rules;
+}
+
+function cpAddVlanRule(from_v='', to_v='') {
+  const container = document.getElementById('cp-vlan-rules');
+  const row = document.createElement('div');
+  row.className = 'cp-vlan-row fr';
+  row.style.cssText = 'gap:6px;margin-bottom:5px;align-items:center';
+  row.innerHTML = `
+    <div style="font-size:11px;color:var(--txt3)">VLAN</div>
+    <input class="fc cp-vlan-from" type="number" min="1" max="4094"
+      placeholder="100 (старый)" value="${E(from_v)}" style="max-width:90px"
+      oninput="copyGenCmds()">
+    <div style="font-size:11px;color:var(--txt3)">→</div>
+    <input class="fc cp-vlan-to" type="number" min="1" max="4094"
+      placeholder="200 (новый)" value="${E(to_v)}" style="max-width:90px"
+      oninput="copyGenCmds()">
+    <button class="btn be bic bsm"
+      onclick="this.closest('.cp-vlan-row').remove();copyGenCmds()" title="Удалить правило">✕</button>`;
+  container.appendChild(row);
+}
+
+async function copyWrite(){
+  const olt=gv('cp-d-olt'),op=gv('cp-op'),notes=gv('cp-notes');
+  let port=gv('cp-d-port').trim();
+  if(port && !port.startsWith('gpon-olt_')) port = 'gpon-olt_' + port;
+  const sel=S.copyOnus.filter(o=>o.checked);
+  const vlan_rules = _cpGetVlanRules();
+  if(!olt||!port){toast('Укажите цель','warn');return;}
+  if(!sel.length){toast('Нет выбранных','warn');return;}
+  const rDesc = vlan_rules.length
+    ? `\nЗамены VLAN: ${vlan_rules.map(r=>r.from_vlan+'→'+r.to_vlan).join(', ')}`
+    : '';
+  if(!confirm(`Записать ${sel.length} ONU на ${olt} ${port}?${rDesc}`))return;
+  setBtnLoad('btn-cp-write',true,'📤 Записать');
+  termClear('cp-term');
+  termPrint('cp-term',`⏳ Запуск переноса ${sel.length} ONU...`);
+  try{
+    const d=await POST('/copy/write',{olt,target_port:port,onus:sel,operator:op,notes,vlan_rules});
+    if(d.error){ termPrint('cp-term','❌ '+d.error,'te'); toast('Ошибка: '+d.error,'err'); return; }
+    const task_id = d.task_id;
+    // Listen for progress via Socket.IO
+    const onProgress = (ev) => {
+      if(ev.task_id !== task_id) return;
+      // Highlight OLT errors in output
+      const cls = (ev.msg||'').includes('%Error') ? 'te' : '';
+      termPrint('cp-term', ev.msg, cls);
+      if(ev.done) {
+        window._sock?.off('copy_progress', onProgress);
+        setBtnLoad('btn-cp-write', false, '📤 Записать');
+        if(ev.error) toast('Ошибка переноса: '+ev.error,'err');
+        else toast(`Перенос завершён: ${sel.length} ONU`,'ok');
+      }
+    };
+    window._sock?.on('copy_progress', onProgress);
+    // Fallback timeout — release button after 5 min
+    setTimeout(() => {
+      window._sock?.off('copy_progress', onProgress);
+      setBtnLoad('btn-cp-write', false, '📤 Записать');
+    }, 300000);
+  }catch(e){
+    termPrint('cp-term','❌ '+e.message,'te');
+    toast('Ошибка: '+e.message,'err');
+    setBtnLoad('btn-cp-write',false,'📤 Записать');
+  }
+}
+
+async function copyGenCmds(){
+  const port=gv('cp-d-port').trim(),sel=S.copyOnus.filter(o=>o.checked);
+  if(!sel.length||!port){toast('Нет ONU или порта','warn');return;}
+  const vlan_rules = _cpGetVlanRules();
+  const d=await POST('/copy/generate',{olt:gv('cp-d-olt'),target_port:port,onus:sel,vlan_rules});
+  document.getElementById('cp-cmds-term').textContent=d.commands;
+  show('cp-cmds-card');
+}
+
+
+// ════════════════════════════════════
+// ROGUE
+// ════════════════════════════════════
+async function rogueNow(){
+  setBtnLoad('btn-rogue-check',true,'🔍 Проверить');
+  try{await POST('/rogue/check_now',{});toast('Проверка запущена','ok');setTimeout(rogueLoad,3000);}
+  catch(e){toast('Ошибка: '+e.message,'err');}
+  finally{setBtnLoad('btn-rogue-check',false,'🔍 Проверить');}
+}
+
+async function rogueLoad(){
+  if(document.hidden) return;  // don't poll when tab not visible
+  try{const d=await GET('/rogue/status');renderRogue(d.results, d.total);}catch(e){}
+}
+
+// Poll uncfg status periodically as fallback if SocketIO not firing
+let _uncfgPollTimer = null;
+function _startUncfgPoll() {
+  if(_uncfgPollTimer) return;
+  const interval = (S.settings?.rogue_check_interval || 300) * 1000;
+  _uncfgPollTimer = setInterval(rogueLoad, Math.max(interval, 30000));
+}
+function _stopUncfgPoll() {
+  if(_uncfgPollTimer) { clearInterval(_uncfgPollTimer); _uncfgPollTimer = null; }
+}
+
+function renderRogue(results, total){
+  const el = document.getElementById('rogue-out');
+  const keys = Object.keys(results || {});
+
+  if(!keys.length){
+    el.innerHTML = `<div class="empty"><div class="ei">📡</div>Нет данных — нажмите «Проверить»</div>`;
+    return;
+  }
+
+  // Deduplicate OLTs with same SN set — keep only the one with more data or latest check
+  // Build IP→name map from settings to detect same-host OLTs
+  const oltByIp = {};
+  (S.settings?.olts || []).forEach(o => { if(o.host) oltByIp[o.host] = (oltByIp[o.host] || []).concat(o.name); });
+  const dupNames = new Set();
+  Object.values(oltByIp).forEach(names => {
+    if(names.length > 1) {
+      // Keep first name, mark rest as duplicates
+      names.slice(1).forEach(n => { if(results[n]) dupNames.add(n); });
+    }
+  });
+
+  // Also deduplicate by SN within shown results
+  const seenSNs = new Set();
+
+  // Split: OLTs with uncfg ONU / OLTs clean (exclude known duplicates)
+  const withOnus  = keys.filter(k => (results[k].rogues||[]).length > 0 && !dupNames.has(k));
+  const withError = keys.filter(k => results[k].error && !dupNames.has(k));
+  const clean     = keys.filter(k => !(results[k].rogues||[]).length && !results[k].error && !dupNames.has(k));
+
+  let html = '';
+
+  // --- Summary strip ---
+  const totalUncfg = withOnus.reduce((s, k) => s + results[k].rogues.length, 0);
+  html += `<div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;font-size:11px">`;
+  if(totalUncfg)
+    html += `<span class="badge berr2">⚠️ Незарег.: ${totalUncfg} ONU на ${withOnus.length} OLT</span>`;
+  if(withError.length)
+    html += `<span class="badge bwarn2">❌ Ошибок: ${withError.length}</span>`;
+  if(clean.length)
+    html += `<span class="badge bok2">✅ Чисто: ${clean.length} OLT</span>`;
+  html += `</div>`;
+
+  // --- OLTs with uncfg ONU (always shown) ---
+  for(const olt of withOnus){
+    const res = results[olt];
+    const onus = res.rogues || [];
+    const ts = res.checked_at ? new Date(res.checked_at).toLocaleTimeString('ru') : '';
+    html += `<div class="card" style="border-color:var(--err)">
+      <div class="ct">
+        ${E(olt)}
+        <span class="badge berr2">${onus.length} незарег.</span>
+        ${res.source === 'snmp'
+          ? '<span class="badge binfo2" style="font-size:9px">SNMP</span>'
+          : res.source === 'cache'
+          ? '<span class="badge" style="font-size:9px;background:var(--s3)">кэш</span>'
+          : '<span style="font-size:9px;color:var(--txt3)">telnet</span>'}
+        <span style="margin-left:auto;font-size:10px;color:var(--txt3)">${ts}</span>
+      </div>
+      <div class="tw"><table style="table-layout:fixed;width:100%"><thead><tr>
+        <th style="width:160px">Порт</th>
+        <th style="width:170px">SN</th>
+        <th style="width:160px">Модель</th>
+        <th style="width:120px">Версия ПО</th>
+        <th style="width:130px">Тип</th>
+        <th style="width:80px"></th>
+      </tr></thead><tbody>`;
+    for(const r of onus){
+      const stype = r.suggested_type || _resolveOnuType(r.model||'', S.settings?.onu_model_map||[], (_findKnownOlt(olt)||{}).vendor);
+      html += `<tr>
+        <td class="mono" style="font-size:10px">${E(r.port||'')}</td>
+        <td class="mono" style="font-size:10px;color:var(--err)">${E(r.sn||'')}</td>
+        <td style="font-size:10px;color:var(--txt3)">${E(r.model||'')}</td>
+        <td style="font-size:10px;color:var(--txt3)">${E(r.version||'')}</td>
+        <td style="font-size:10px;color:var(--ok)">${E(stype)}</td>
+        <td>
+          <button class="btn bp bsm" style="font-size:10px;white-space:nowrap"
+            onclick="regGoToOlt('${E(olt)}','${E(r.port||'')}','${E(r.sn||'')}','${E(stype)}')">
+            📝 Зарег.
+          </button>
+        </td>
+      </tr>`;
+    }
+    html += `</tbody></table></div></div>`;
+  }
+
+  // --- OLTs with errors ---
+  for(const olt of withError){
+    const res = results[olt];
+    html += `<div class="card" style="border-color:var(--warn)">
+      <div class="ct">${E(olt)} <span class="badge bwarn2">ошибка</span></div>
+      <div style="color:var(--err);font-size:11px">❌ ${E(res.error)}</div>
+    </div>`;
+  }
+
+  // --- Clean OLTs — collapsed summary, no individual cards ---
+  if(clean.length){
+    html += `<details style="margin-top:6px">
+      <summary style="cursor:pointer;font-size:11px;color:var(--txt3);padding:4px 0">
+        ✅ ${clean.length} OLT без незарегистрированных ONU
+      </summary>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">
+        ${clean.map(olt => {
+          const ts = results[olt].checked_at
+            ? new Date(results[olt].checked_at).toLocaleTimeString('ru') : '';
+          return `<span class="badge bok2" style="font-size:10px">${E(olt)}${ts ? ' '+ts : ''}</span>`;
+        }).join('')}
+      </div>
+    </details>`;
+  }
+
+  el.innerHTML = html;
+
+  // Badge in nav
+  const badge = document.getElementById('rogue-badge');
+  if(totalUncfg > 0){badge.textContent = totalUncfg; badge.classList.remove('h');}
+  else badge.classList.add('h');
+
+  // Last check time
+  const last = Object.values(results)
+    .filter(r => r.checked_at).map(r => r.checked_at).sort().pop();
+  if(last) document.getElementById('rogue-last').textContent =
+    _parseDbTime(last);
+}
+
+function regGoToOlt(olt, port, sn, suggested_type) {
+  nav('reg', document.querySelector('.ni[onclick*="reg"]'));
+  setTimeout(async () => {
+    const oltSel = document.getElementById('r-olt');
+    if(oltSel) { oltSel.value = olt; gv2('r-olt-search', olt); S.regOlt = olt; }
+    await regSelect(port, sn, 0, suggested_type);
+    toast(`Регистрация: ${olt} / ${sn}`, 'ok');
+  }, 150);
+}
+
+// ════════════════════════════════════
+// MIGRATIONS
+// ════════════════════════════════════
+async function migLoad(page){
+  S.migPage=page;
+  const p=new URLSearchParams({page,per_page:50,search:gv('mf-s')||'',
+    source_olt:gv('mf-src')||'',target_olt:gv('mf-dst')||'',
+    date_from:gv('mf-df')||'',date_to:gv('mf-dt')||''});
+  try{const d=await GET('/migrations?'+p);renderMig(d);}catch(e){}
+}
+
+function renderMig(d){
+  const tbody=document.getElementById('mig-tbody');
+  if(!d.items.length){
+    tbody.innerHTML=`<tr><td colspan="9"><div class="empty"><div class="ei">📜</div>Нет записей</div></td></tr>`;
+  } else {
+    tbody.innerHTML=d.items.map(m=>`<tr>
+      <td style="font-size:10px;color:var(--txt3)">${_parseDbTime(m.timestamp)}</td>
+      <td class="mono">${E(m.sn)}</td>
+      <td style="color:var(--txt3)">${E(m.source_olt)}</td>
+      <td class="mono" style="font-size:10px">${E(m.source_port)}</td>
+      <td style="color:var(--acc)">${E(m.target_olt)}</td>
+      <td class="mono" style="font-size:10px">${E(m.target_port)}</td>
+      <td>${E(m.operator||'—')}</td>
+      <td style="color:var(--txt3)">${E(m.notes||'—')}</td>
+      <td><button class="btn be bsm bic" onclick="migDel(${m.id})">✕</button></td>
+    </tr>`).join('');
+  }
+  document.getElementById('mig-total').textContent=`Всего: ${d.total}`;
+  renderPag(d.total,d.per_page,d.page);
+}
+
+function renderPag(idOrTotal, pageOrPer, pagesOrPage, cb) {
+  // Two call signatures:
+  // Old: renderPag(total, per, page)           → uses #mig-pag + migLoad
+  // New: renderPag(containerId, page, pages, cb)
+  let el, page, pages, onclick;
+  if(typeof idOrTotal === 'string') {
+    // New signature
+    el     = document.getElementById(idOrTotal);
+    page   = pageOrPer;
+    pages  = pagesOrPage;
+    const cbName = typeof cb === 'string' ? cb : cb.name;
+    onclick = p => `${cbName}(${p})`;
+  } else {
+    // Old signature
+    el     = document.getElementById('mig-pag');
+    pages  = Math.ceil(idOrTotal / pageOrPer);
+    page   = pagesOrPage;
+    onclick = p => `migLoad(${p})`;
+  }
+  if(!el) return;
+  if(pages <= 1) { el.innerHTML = ''; return; }
+  let h = '';
+  if(page > 1)    h += `<button class="pb" onclick="${onclick(page-1)}">‹</button>`;
+  for(let p = Math.max(1,page-2); p <= Math.min(pages,page+2); p++)
+    h += `<button class="pb ${p===page?'act':''}" onclick="${onclick(p)}">${p}</button>`;
+  if(page < pages) h += `<button class="pb" onclick="${onclick(page+1)}">›</button>`;
+  el.innerHTML = h;
+}
+
+async function migDel(id){
+  if(!confirm('Удалить запись?'))return;
+  try{await DEL('/migrations/'+id);migLoad(S.migPage);toast('Удалено','ok');}
+  catch(e){toast('Ошибка','err');}
+}
+
+function migReset(){
+  ['mf-s','mf-df','mf-dt'].forEach(id=>{const e=document.getElementById(id);if(e)e.value='';});
+  ['mf-src','mf-dst'].forEach(id=>{const e=document.getElementById(id);if(e)e.value='';});
+  migLoad(1);
+}
+
+// ════════════════════════════════════
+// UTILS
+// ════════════════════════════════════
+// get/set value
+function gv(id){const e=document.getElementById(id);return e?e.value:'';}
+function gv2(id,val){const e=document.getElementById(id);if(e)e.value=val;}
+
+// show/hide
+function show(id,yes=true){const e=document.getElementById(id);if(e)e.classList.toggle('h',!yes);}
+function hide(id){show(id,false);}
+
+// escape html
+function E(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+
+// button loading — sets text + spinner, no disabled (avoids spinner-stuck bug)
+function setBtnLoad(id, on, label) {
+  const btn = document.getElementById(id);
+  if (!btn) return;
+  if (on) {
+    btn.classList.add('loading');
+    btn.innerHTML = `<span class="sp"></span> ${label||'...'}`;
+    btn.disabled = true;
+  } else {
+    btn.classList.remove('loading');
+    btn.innerHTML = label||'';
+    btn.disabled = false;
+  }
+}
+
+function termClear(id){const e=document.getElementById(id);if(e)e.innerHTML='';}
+function termPrint(id,text,cls){
+  const el=document.getElementById(id);if(!el)return;
+  const span=document.createElement('span');
+  if(cls)span.className=cls;
+  span.textContent=(el.textContent?'\n':'')+text;
+  el.appendChild(span);el.scrollTop=el.scrollHeight;
+}
+
+function toast(msg, type='ok', duration=4500, copyText=''){
+  const el=document.createElement('div');
+  el.className=`toast ${type}`;
+  el.style.cursor = copyText ? 'pointer' : '';
+  el.title = copyText ? 'Нажмите чтобы скопировать' : '';
+  el.innerHTML=`<span>${{ok:'✅',err:'❌',warn:'⚠️'}[type]||'•'}</span><span>${E(msg)}</span>`;
+  if(copyText) {
+    el.onclick = () => { cpText(copyText); el.remove(); };
+  }
+  document.getElementById('toasts').appendChild(el);
+  setTimeout(()=>el.remove(), duration);
+}
+
+function openModal(id){document.getElementById(id).classList.remove('h');}
+function closeModal(id){document.getElementById(id).classList.add('h');}
+
+// COPY TEXT — fixed version
+function macCellDblClick(td) {
+  const mac    = td.dataset.mac    || '';
+  const vendor = td.dataset.vendor || '';
+  const monUrl = (S.settings?.monitor_url || '').trim();
+  const isNag  = vendor.toUpperCase().includes('NAGTECH');
+
+  // Debug — remove after fix confirmed
+  console.log('[MAC dbl]', {mac, vendor, monUrl, isNag});
+
+  if(isNag && monUrl) {
+    openNagtechMac(mac);
+  } else if(isNag && !monUrl) {
+    toast(`NAGTECH (${vendor}) — укажите Monitor URL в Настройках → Zabbix`, 'warn');
+    cpText(mac);
+  } else {
+    cpText(mac);
+    toast('MAC скопирован', 'ok');
+  }
+}
+
+function macNavBtn(btn) {
+  const td  = btn.closest('tr')?.querySelector('.mac-cell');
+  const mac = td?.dataset.mac || '';
+  openNagtechMac(mac);
+}
+
+function brasGoMac(mac) {
+  nav('bras', document.querySelector('.ni[onclick*=bras]'));
+  document.getElementById('bq').value = mac;
+  brasSearch();
+}
+
+function openNagtechMac(mac) {
+  const monUrl = (S.settings?.monitor_url || '').trim();
+  if(!mac) return;
+  if(!monUrl) {
+    toast('Укажите Monitor URL в Настройках → Zabbix/NMS', 'warn');
+    cpText(mac);
+    return;
+  }
+  // Normalize MAC to aa:bb:cc:dd:ee:ff (lowercase with colons)
+  const macNorm = mac.replace(/[^0-9a-fA-F]/g, '').toLowerCase()
+    .replace(/(.{2})(?=.)/g, '$1:');
+  window.open(monUrl.replace(/\/+$/, '') + `/#!/devices?filter=Q("MAC"%2C%20"${macNorm}")`, '_blank');
+}
+
+function _onMacDblClick(mac, vendor, ev) {
+  ev && ev.stopPropagation();
+  const monUrl = (S.settings?.monitor_url || '').trim();
+  const isNagtech = (vendor||'').toUpperCase().includes('NAGTECH');
+  if(isNagtech && !monUrl) {
+    toast('NAGTECH: укажите URL мониторинга в Настройках', 'warn');
+    cpText(mac);
+    return;
+  }
+  if(monUrl && isNagtech) { openNagtechMac(mac); return; }
+  cpText(mac);
+  toast('MAC скопирован', 'ok');
+}
+
+
+// ════════════════════════════════════
+// OXIDIZED OLT IMPORT
+// ════════════════════════════════════
+
+let _oxdImportCandidates = [];
+
+async function oxdImportPreview() {
+  const status = document.getElementById('oxd-import-status');
+  openModal('oxd-import-modal');
+  document.getElementById('oxd-import-tbody').innerHTML =
+    '<tr><td colspan="5" style="text-align:center;padding:16px">⏳ Загружаем список из Oxidized...</td></tr>';
+  if(status) status.textContent = '';
+
+  try {
+    const d = await POST('/oxidized/import_preview', {});
+    if(d.error) { toast('Ошибка: '+d.error, 'err'); return; }
+    _oxdImportCandidates = d.candidates || [];
+    _renderOxdImportTable();
+    if(status) status.textContent = `Найдено: ${d.total}`;
+  } catch(e) {
+    document.getElementById('oxd-import-tbody').innerHTML =
+      `<tr><td colspan="5" style="color:var(--err);padding:12px">Ошибка: ${E(e.message)}</td></tr>`;
+  }
+}
+
+function _renderOxdImportTable() {
+  const tbody = document.getElementById('oxd-import-tbody');
+  if(!_oxdImportCandidates.length) {
+    tbody.innerHTML = '<tr><td colspan="5" style="text-align:center;padding:12px;color:var(--txt3)">Нет кандидатов</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = _oxdImportCandidates.map((c, i) => {
+    // Determine row status
+    let icon = '🟢', statusText = 'новый', rowStyle = '';
+    if(c.ip_changed) {
+      icon = '🔵'; statusText = `обновить IP (было: ${E(c.current_ip)})`;
+    } else if(c.name_mismatch) {
+      icon = '🟡'; statusText = `обновить имя (было: ${E(c.current_name)})`;
+    } else if(c.alias_missing) {
+      icon = '🔶'; statusText = `добавить алиас: ${E(c.oxd_name)}`;
+    } else if(c.dup_ip && c.dup_name) {
+      icon = '⚫'; statusText = 'без изменений'; rowStyle = 'color:var(--txt3)';
+    }
+
+    const hasAction = icon !== '⚫';
+    const hostname  = c.hostname || c.oxd_name;
+
+    return `<tr style="${rowStyle}">
+      <td><input type="checkbox" class="oxd-import-cb" data-idx="${i}"
+        ${hasAction ? 'checked' : ''} ${!hasAction ? 'disabled' : ''}></td>
+      <td style="font-weight:${hasAction ? 600 : 400}">${E(hostname)}</td>
+      <td class="mono" style="font-size:10.5px">${E(c.host)}</td>
+      <td style="color:var(--txt3);font-size:10px">${E(c.oxd_name)}</td>
+      <td>${icon} ${statusText}</td>
+    </tr>`;
+  }).join('');
+}
+
+function oxdImportToggleAll(cb) {
+  document.querySelectorAll('.oxd-import-cb:not(:disabled)').forEach(c => c.checked = cb.checked);
+}
+
+async function oxdImportApply() {
+  const mode = document.getElementById('oxd-import-mode').value;
+  const checked = [...document.querySelectorAll('.oxd-import-cb:checked')]
+    .map(cb => parseInt(cb.dataset.idx))
+    .filter(i => !isNaN(i));
+
+  if(!checked.length) { toast('Выберите хотя бы один OLT', 'warn'); return; }
+
+  const selected = checked.map(i => _oxdImportCandidates[i]);
+  setBtnLoad('btn-oxd-import-apply', true, '⏳ Применение...');
+  try {
+    const d = await POST('/oxidized/import_apply', {candidates: selected, mode});
+    if(d.error) { toast('Ошибка: '+d.error, 'err'); return; }
+    toast(`Добавлено: ${d.added}, обновлено: ${d.updated}, пропущено: ${d.skipped}`, 'ok');
+    closeModal('oxd-import-modal');
+    // Reload settings so OLT list updates
+    await loadSettings();
+    fillDropdowns();
+    renderOltCfg();
+  } catch(e) { toast('Ошибка: '+e.message, 'err'); }
+  finally { setBtnLoad('btn-oxd-import-apply', false, '✅ Применить выбранные'); }
+}
+
+function _parseDbTime(str) {
+  // DB stores datetime as 'YYYY-MM-DD HH:MM:SS' without timezone.
+  // Server runs in UTC (typical Linux) — treat as UTC for display.
+  if(!str || str === 'N/A') return str;
+  // Append 'Z' to indicate UTC
+  const d = new Date(str.replace(' ', 'T') + 'Z');
+  if(isNaN(d)) return str;
+  return d.toLocaleString('ru');
+}
+
+
+// ════════════════════════════════════
+// ONU MODEL MAP settings
+// ════════════════════════════════════
+
+function renderModelMap(map) {
+  const el = document.getElementById('cfg-onu-map-list') || document.getElementById('c-model-map-list');
+  if(!el) return;
+  if(!map || !map.length) { el.innerHTML = '<div style="color:var(--txt3);font-size:11px">Нет записей</div>'; return; }
+  el.innerHTML = map.map((e, i) => `
+    <div class="fr" style="gap:6px;margin-bottom:5px;align-items:center">
+      <input class="fc" style="width:180px" value="${E(e.model)}" oninput="modelMapUpdate(${i},'model',this.value)" placeholder="F620G">
+      <span style="color:var(--txt3)">→</span>
+      <input class="fc" style="width:160px" value="${E(e.type)}" oninput="modelMapUpdate(${i},'type',this.value)" placeholder="ZTEG-F620G / 4ETH-bridge">
+      <select class="fc" style="width:110px" onchange="modelMapUpdate(${i},'vendor',this.value)" title="Для какого OLT применять">
+        <option value="" ${!e.vendor?'selected':''}>C320/C300</option>
+        <option value="zte_c620" ${e.vendor==='zte_c620'?'selected':''}>C620</option>
+      </select>
+      <button class="btn be bic bsm" onclick="modelMapRemove(${i})">✕</button>
+    </div>`).join('');
+}
+
+function modelMapUpdate(i, key, val) {
+  if(!S.settings) return;
+  S.settings.onu_model_map = S.settings.onu_model_map || [];
+  if(S.settings.onu_model_map[i]) S.settings.onu_model_map[i][key] = val;
+}
+
+function modelMapAdd() {
+  if(!S.settings) return;
+  S.settings.onu_model_map = S.settings.onu_model_map || [];
+  S.settings.onu_model_map.push({model: '', type: ''});
+  renderModelMap(S.settings.onu_model_map);
+}
+
+function modelMapRemove(i) {
+  if(!S.settings) return;
+  S.settings.onu_model_map.splice(i, 1);
+  renderModelMap(S.settings.onu_model_map);
+}
+
+// Same rules as parsers.resolve_onu_type on the server:
+// entries without vendor → C320/C300 only, entries with vendor 'zte_c620' → C620 only.
+const _C620_DEFAULT_MAP = [
+  {model:'F620G',          type:'4ETH-bridge', vendor:'zte_c620'},
+  {model:'POINT-ONU-XPON', type:'1ETH-bridge', vendor:'zte_c620'},
+];
+function _resolveOnuType(model, map, vendor) {
+  if(!model) return '';
+  const isC620 = (vendor||'') === 'zte_c620';
+  const mu = model.toUpperCase();
+  const entries = (map||[]).concat(isC620 ? _C620_DEFAULT_MAP : []);
+  for(const e of entries) {
+    if(isC620 !== ((e.vendor||'') === 'zte_c620')) continue;
+    if(e.model && mu.includes(e.model.toUpperCase())) return e.type;
+  }
+  return '';
+}
+
+
+// ════════════════════════════════════
+// REG — interface / pon-onu-mng preview
+// ════════════════════════════════════
+
+function _regIsC620() {
+  const name = (document.getElementById('r-olt')||{}).value || '';
+  const o = (S.settings?.olts||[]).find(x => x.name === name || (x.aliases||[]).includes(name));
+  return (o?.vendor||'') === 'zte_c620';
+}
+
+function regUpdatePreview() {
+  const port    = gv('r-port').trim();
+  const vlan    = gv('r-vlan').trim();
+  const lead    = gv('r-lead').trim() || '1';
+  const desc    = gv('r-description').trim();
+  const svcProf = document.getElementById('r-profile')?.value || '';
+  const is4port = document.getElementById('r-4port')?.checked;
+  const useGem  = document.getElementById('r-gem')?.checked;
+  const portNum = port.replace('gpon-olt_', '');
+  const onuIface = portNum ? `gpon-onu_${portNum}:${lead}` : '';
+
+  if(!port || !vlan) {
+    const ifSum = document.getElementById('r-iface-summary');
+    const ponSum = document.getElementById('r-ponmng-summary');
+    if(ifSum) ifSum.textContent = '';
+    if(ponSum) ponSum.textContent = '';
+    return;
+  }
+
+  // ── ZTE C620: vport section + pon-onu-mng (4ETH only) ──
+  if(_regIsC620()) {
+    const typ   = gv('r-type').trim();
+    const is4   = /^4ETH/i.test(typ);
+    const gems  = useGem ? _regGetGemServices() : [];
+    let vl = [];
+    if(gems.length)      gems.forEach((g,i) => vl.push(`service-port ${i+1} user-vlan ${g.vlan} vlan ${g.vlan}`));
+    else if(is4)         vl.push(`service-port 1 user-vlan ${vlan} vlan ${vlan}`);
+    else {
+      vl.push(`service-port 1 user-vlan untagged vlan ${vlan}`);
+      vl.push('port-identification operator-profile service-port 1 POINT');
+    }
+    const ex = (document.getElementById('r-iface-extra')?.value||'').trim();
+    if(ex) vl = vl.concat(ex.split('\n').filter(l=>l.trim()));
+    let pl = [];
+    if(is4 || gems.length) {
+      if(gems.length) gems.forEach((g,i) => pl.push(`service ${g.name} gemport ${i+1} vlan ${g.vlan}`));
+      else pl.push(`service INET gemport 1 vlan ${vlan}`);
+      for(let n=1; n<=(is4?4:1); n++) {
+        const ev = (gv(`r-eth${n}`)||'').trim() || vlan;
+        pl.push(`vlan port eth_0/${n} mode hybrid def-vlan ${ev}`);
+      }
+      const pe = (document.getElementById('r-pon-mng-extra')?.value||'').trim();
+      if(pe) pl = pl.concat(pe.split('\n').filter(l=>l.trim()));
+    }
+    const ta1 = document.getElementById('r-iface-cmds'), ta2 = document.getElementById('r-ponmng-cmds');
+    if(ta1 && ta1.dataset.userEdited !== '1') ta1.value = vl.join('\n');
+    if(ta2 && ta2.dataset.userEdited !== '1') ta2.value = pl.join('\n');
+    const s1 = document.getElementById('r-iface-summary'), s2 = document.getElementById('r-ponmng-summary');
+    if(s1) s1.textContent = `(vport-${portNum}.${lead}:1)`;
+    if(s2) s2.textContent = onuIface ? `(${onuIface})` : '';
+    return;
+  }
+
+  // ── interface lines ──
+  let ifaceLines = [];
+  if(desc) ifaceLines.push(`description ${desc}`);
+
+  // service-port lines
+  if(useGem) {
+    const gems = _regGetGemServices();
+    if(gems.length) {
+      gems.forEach((g,i) => ifaceLines.push(`service-port ${i+1} vport ${i+1} user-vlan ${g.vlan} vlan ${g.vlan}`));
+    } else {
+      ifaceLines.push(`service-port 1 vport 1 user-vlan ${vlan} vlan ${vlan}`);
+    }
+  } else if(is4port) {
+    const ethVlans = [1,2,3,4].map(n => (gv(`r-eth${n}`)||'').trim() || vlan);
+    ethVlans.forEach((ev, i) => {
+      if(ev) ifaceLines.push(`service-port ${i+1} vport ${i+1} user-vlan ${ev} vlan ${ev}`);
+    });
+  } else {
+    ifaceLines.push(`service-port 1 vport 1 user-vlan ${vlan} vlan ${vlan}`);
+  }
+
+  if(svcProf) {
+    ifaceLines.push('port-identification format PPPOE vport 1');
+    ifaceLines.push('port-identification sub-option remote-id enable vport 1');
+    ifaceLines.push('pppoe-intermediate-agent enable vport 1');
+  }
+
+  const ifaceExtra = (document.getElementById('r-iface-extra')?.value||'').trim();
+  if(ifaceExtra) ifaceLines = ifaceLines.concat(ifaceExtra.split('\n').filter(l=>l.trim()));
+
+  // ── pon-onu-mng lines ──
+  let ponLines = [];
+  if(svcProf) {
+    // Profile already configures pon-onu-mng — leave empty by default
+    // User can still type manually if needed
+    ponLines = [];
+  } else if(is4port && !useGem) {
+    const ethVlans = [1,2,3,4].map(n => (gv(`r-eth${n}`)||'').trim() || vlan);
+    ethVlans.forEach((ev, i) => {
+      const ep = `eth_0/${i+1}`;
+      ponLines.push(`vlan-filter ethuni ${ep} pri 0 vlan ${ev}`);
+      ponLines.push(`onu-vlan ethuni ${ep} up-mode add up-pri 0 up-vlan ${ev} down-mode untag`);
+      ponLines.push(`vlan-filter-mode ethuni ${ep} tag-filter vlan-filter untag-filter transparent`);
+    });
+  } else if(useGem) {
+    const gems = _regGetGemServices();
+    if(gems.length > 1) {
+      gems.forEach((g,i) => ponLines.push(`service ${g.name} gemport ${i+1} vlan ${g.vlan}`));
+      ponLines.push('loop-detect ethuni eth_0/1 enable');
+      ponLines.push('vlan port eth_0/1 mode hybrid');
+      ponLines.push(`vlan port eth_0/1 vlan ${gems.map(g=>g.vlan).join(',')}`);
+      gems.forEach((_,i) => ponLines.push(`vlan gemport ${i+1} mode hybrid`));
+    } else if(gems.length === 1) {
+      ponLines.push(`service ${gems[0].name} gemport 1 vlan ${gems[0].vlan}`);
+      ponLines.push(`vlan port eth_0/1 mode hybrid def-vlan ${gems[0].vlan}`);
+      ponLines.push('loop-detect ethuni eth_0/1 enable');
+    } else {
+      ponLines.push(`service INET gemport 1 vlan ${vlan}`);
+      ponLines.push(`vlan port eth_0/1 mode hybrid def-vlan ${vlan}`);
+      ponLines.push('loop-detect ethuni eth_0/1 enable');
+    }
+  } else if(!is4port && !useGem) {
+    ponLines.push(`service INET gemport 1 vlan ${vlan}`);
+    ponLines.push(`vlan port eth_0/1 mode hybrid def-vlan ${vlan}`);
+    ponLines.push('loop-detect ethuni eth_0/1 enable');
+  }
+
+  const ponExtra = (document.getElementById('r-pon-mng-extra')?.value||'').trim();
+  if(ponExtra) ponLines = ponLines.concat(ponExtra.split('\n').filter(l=>l.trim()));
+
+  // Render into editable textareas
+  // Only overwrite if user hasn't manually edited (track with data-auto)
+  const ifaceTa = document.getElementById('r-iface-cmds');
+  const ponTa   = document.getElementById('r-ponmng-cmds');
+  const ifaceSumEl = document.getElementById('r-iface-summary');
+  const ponSumEl   = document.getElementById('r-ponmng-summary');
+
+  if(ifaceTa && ifaceTa.dataset.userEdited !== '1') ifaceTa.value = ifaceLines.join('\n');
+  if(ponTa   && ponTa.dataset.userEdited   !== '1') ponTa.value   = ponLines.join('\n');
+  if(ifaceSumEl) ifaceSumEl.textContent = onuIface ? `(${onuIface})` : '';
+  if(ponSumEl)   ponSumEl.textContent   = onuIface ? `(${onuIface})` : '';
+}
+
+function _regMarkEdited(el) {
+  el.dataset.userEdited = '1';
+}
+function _regClearEdited() {
+  ['r-iface-cmds','r-ponmng-cmds'].forEach(id => {
+    const el = document.getElementById(id);
+    if(el) { delete el.dataset.userEdited; el.value = ''; }
+  });
+  document.getElementById('r-iface-edited')?.textContent && (document.getElementById('r-iface-edited').textContent = '');
+  document.getElementById('r-ponmng-edited')?.textContent && (document.getElementById('r-ponmng-edited').textContent = '');
+  // Re-generate preview after clearing manual edits
+  regUpdatePreview();
+}
+
+function _regGetGemServices() {
+  const gems = [];
+  const rows = document.querySelectorAll('#r-gem-rows > div[id^="gem-row-"]');
+  rows.forEach(row => {
+    const i = row.id.replace('gem-row-','');
+    const name = (document.getElementById(`gem-n-${i}`)?.value||'').trim();
+    const v    = (document.getElementById(`gem-v-${i}`)?.value||'').trim();
+    if(name && v) gems.push({name, vlan: v});
+  });
+  return gems;
+}
+
+function _filterRegOutput(raw) {
+  // Remove ZTE noise: %Info 20272, %Error 20200, ^ marker, Invalid command
+  // But KEEP other %Error lines — they indicate real problems
+  return (raw || '').split('\n').filter(line => {
+    const l = line.trim();
+    if(!l) return false;
+    if(l.startsWith('%Info')) return false;
+    if(l.includes('Enter configuration commands')) return false;
+    if(l.includes('one per line')) return false;
+    if(l.includes('CTRL/Z')) return false;
+    if(l === '^') return false;
+    if(/^%Error 20200/.test(l)) return false;
+    if(/^%Error.*Invalid input detected at/.test(l)) return false;
+    if(l === 'Invalid command') return false;
+    return true;
+  }).join('\n').trim();
+}
+
+function cpText(text){
+  if(!text){toast('Нечего копировать','warn');return;}
+  // Modern clipboard API (requires HTTPS or localhost, must be in user gesture)
+  if(navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text)
+      .then(() => toast('Скопировано','ok'))
+      .catch(() => _cpTextFallback(text));
+    return;
+  }
+  _cpTextFallback(text);
+}
+
+function _cpTextFallback(text){
+  const ta=document.createElement('textarea');
+  ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
+  document.body.appendChild(ta);ta.focus();ta.select();
+  try{document.execCommand('copy');toast('Скопировано','ok');}
+  catch(e){toast('Ошибка копирования — скопируйте вручную','warn');}
+  document.body.removeChild(ta);
+}
+
+function fmtBytes(b){
+  if(b===null||b===undefined)return'—';
+  if(b<1024)return b+' B';
+  if(b<1048576)return(b/1024).toFixed(1)+' KB';
+  if(b<1073741824)return(b/1048576).toFixed(1)+' MB';
+  return(b/1073741824).toFixed(2)+' GB';
+}
+
+function fmtBps(bytesPerSec){
+  // bytes/sec → bits/sec
+  const bps = bytesPerSec * 8;
+  if(bps>=1e9) return(bps/1e9).toFixed(2)+' Gbps';
+  if(bps>=1e6) return(bps/1e6).toFixed(2)+' Mbps';
+  if(bps>=1e3) return(bps/1e3).toFixed(1)+' Kbps';
+  return bps.toFixed(0)+' bps';
+}
+// ════════════════════════════════════
+// DIAG — OLT search + SN search
+// ════════════════════════════════════
+
+let _oltSearchTimer = null;
+let _oltDd = {items: [], idx: 0};
+
+function diagOltSearch(q) {
+  const dd = document.getElementById('d-olt-dropdown');
+  const olts = S.settings?.olts || [];
+  const ql = (q || '').trim().toLowerCase();
+  const matches = ql ? olts.filter(o =>
+    o.name.toLowerCase().includes(ql) || (o.host||'').includes(ql)
+  ) : olts;
+  _oltDd = {items: matches.map(o => o.name), idx: 0};
+
+  if (!matches.length) { dd.classList.add('h'); return; }
+  dd.classList.remove('h');
+  dd.innerHTML = matches.map((o, i) => `
+    <div data-i="${i}" style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--b1)"
+      onmousedown="diagOltSelect('${E(o.name)}','${E(o.name)}')"
+      onmouseover="_oltDdHl(${i})">
+      <span style="color:var(--acc)">${E(o.name)}</span>
+      <span style="color:var(--txt3);margin-left:6px">${E(o.host)}</span>
+    </div>`).join('');
+  _oltDdHl(0);
+}
+
+function _oltDdHl(i) {
+  const dd = document.getElementById('d-olt-dropdown');
+  if(!dd) return;
+  _oltDd.idx = i;
+  dd.querySelectorAll('[data-i]').forEach(el => {
+    const on = +el.dataset.i === i;
+    el.style.background = on ? 'var(--s3)' : '';
+    if(on) el.scrollIntoView({block: 'nearest'});
+  });
+}
+
+function diagOltKey(ev) {
+  const dd = document.getElementById('d-olt-dropdown');
+  const n = _oltDd.items.length;
+  const open = dd && !dd.classList.contains('h');
+  if(ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    ev.preventDefault();
+    if(!open) { diagOltSearch(gv('d-olt-search')); return; }
+    if(!n) return;
+    _oltDdHl((_oltDd.idx + (ev.key === 'ArrowDown' ? 1 : n - 1)) % n);
+  } else if(ev.key === 'Enter') {
+    if(!open || !n) return;
+    ev.preventDefault();
+    const name = _oltDd.items[_oltDd.idx] ?? _oltDd.items[0];
+    diagOltSelect(name, name);
+    document.getElementById('d-onu')?.focus();
+  } else if(ev.key === 'Escape') {
+    dd?.classList.add('h');
+  }
+}
+
+function diagOltSelect(name, display) {
+  const prevOlt = S.diagOlt;
+  gv2('d-olt-search', display);
+  document.getElementById('d-olt').value = name;
+  document.getElementById('d-olt-dropdown').classList.add('h');
+  S.diagOlt = name;
+  // Clear ONU when OLT changes to avoid wrong commands
+  if(prevOlt && prevOlt !== name) {
+    gv2('d-onu', '');
+    S.diagOnu = '';
+  }
+  // Also sync reg/copy selects
+  ['r-olt','cp-s-olt','cp-d-olt'].forEach(id => {
+    const el = document.getElementById(id);
+    if(el) el.value = name;
+  });
+}
+
+function diagOltSearchClear() {
+  gv2('d-olt-search','');
+  document.getElementById('d-olt').value = '';
+  document.getElementById('d-olt-dropdown').classList.add('h');
+}
+
+// Close dropdown on outside click
+document.addEventListener('click', e => {
+  if(!e.target.closest('#d-olt-dropdown') && !e.target.closest('#d-olt-search'))
+    document.getElementById('d-olt-dropdown')?.classList.add('h');
+});
+
+async function diagSearchBySn() {
+  const olt = document.getElementById('d-olt').value || gv('d-olt-search');
+  const sn  = gv('d-sn').trim();
+  if(!olt){ toast('Выберите OLT','warn'); return; }
+  if(!sn){  toast('Введите SN','warn'); return; }
+  setBtnLoad('btn-sn-search', true, '🔍 SN');
+  try {
+    const d = await POST('/diag/search_by_sn', {olt, sn});
+    if(!d.found?.length){
+      toast(`ONU с SN ${sn} не найден`, 'warn');
+    } else if(d.found.length === 1) {
+      gv2('d-onu', d.found[0]);
+      S.diagOnu = d.found[0];
+      toast(`Найден: ${d.found[0]}`, 'ok');
+    } else {
+      // Multiple — show picker modal
+      _showOnuPicker(d.found, sn);
+    }
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-sn-search', false, '🔍 SN'); }
+}
+
+async function diagSearchByMac() {
+  const olt = document.getElementById('d-olt').value || gv('d-olt-search');
+  const raw = gv('d-mac').trim();
+  if(!olt){ toast('Выберите OLT','warn'); return; }
+  const hex = raw.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+  if(hex.length !== 12){ toast('MAC: нужно 12 hex-символов','warn'); return; }
+  const mac = `${hex.slice(0,4)}.${hex.slice(4,8)}.${hex.slice(8)}`;
+  gv2('d-mac', mac);
+  setBtnLoad('btn-mac-search', true, '🔍 MAC');
+  try {
+    const d = await POST('/diag/search_by_mac', {olt, mac});
+    if(!d.found?.length){
+      toast(`MAC ${mac} не найден на ${olt}`, 'warn');
+    } else if(d.found.length === 1) {
+      gv2('d-onu', d.found[0]);
+      S.diagOnu = d.found[0];
+      toast(`Найден: ${d.found[0]}`, 'ok');
+    } else {
+      _showOnuPicker(d.found, mac, 'MAC');
+    }
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-mac-search', false, '🔍 MAC'); }
+}
+
+function _showOnuPicker(onus, sn, kind) {
+  // Reuse a simple inline modal
+  let existing = document.getElementById('onu-picker-modal');
+  if(existing) existing.remove();
+  const m = document.createElement('div');
+  m.id = 'onu-picker-modal';
+  m.className = 'mbk';
+  m.innerHTML = `<div class="modal" style="min-width:320px">
+    <div class="mt">Найдено ${onus.length} ONU с ${kind||'SN'} ${E(sn)}</div>
+    <div style="display:flex;flex-direction:column;gap:5px;margin-bottom:14px">
+      ${onus.map(o=>`<button class="btn bg" onclick="
+        gv2('d-onu','${E(o)}');S.diagOnu='${E(o)}';
+        document.getElementById('onu-picker-modal').remove();
+        toast('Выбран: ${E(o)}','ok')
+      ">${E(o)}</button>`).join('')}
+    </div>
+    <div class="mf"><button class="btn bg" onclick="document.getElementById('onu-picker-modal').remove()">Отмена</button></div>
+  </div>`;
+  document.body.appendChild(m);
+}
+
+// ════════════════════════════════════
+// SIGNALS — filter by attenuation
+// ════════════════════════════════════
+
+// Attenuation = TX_OLT - RX_ONU (downstream) or TX_ONU - RX_OLT (upstream)
+// Threshold: > 31 dB = bad
+// GPON attenuation thresholds:
+// < 28 dB — good (green), 28-31 dB — warning (yellow), > 31 dB — bad (red)
+// Signal thresholds — overridden from S.settings after load
+let ATTEN_WARN = 28;
+let ATTEN_ERR  = 31;
+let RX_WARN    = -25;
+let RX_ERR     = -28;
+
+function _applySignalThresholds() {
+  const s = S.settings || {};
+  ATTEN_WARN = s.atten_warn ?? 28;
+  ATTEN_ERR  = s.atten_err  ?? 31;
+  RX_WARN    = s.rx_warn    ?? -25;
+  RX_ERR     = s.rx_err     ?? -28;
+}
+
+function _calcAtten(sigs) {
+  const res = {};
+  if(sigs.olt_tx !== undefined && sigs.onu_rx !== undefined)
+    res.dn_atten = +(sigs.olt_tx - sigs.onu_rx).toFixed(2);
+  else if(sigs.dn_atten !== undefined)
+    res.dn_atten = sigs.dn_atten;
+  if(sigs.onu_tx !== undefined && sigs.olt_rx !== undefined)
+    res.up_atten = +(sigs.onu_tx - sigs.olt_rx).toFixed(2);
+  else if(sigs.up_atten !== undefined)
+    res.up_atten = sigs.up_atten;
+  return res;
+}
+
+function _attenColor(atten) {
+  if(atten === undefined) return 'var(--txt3)';
+  if(atten > ATTEN_ERR)  return 'var(--err)';
+  if(atten > ATTEN_WARN) return 'var(--warn)';
+  return 'var(--ok)';
+}
+
+function _attenLabel(atten) {
+  if(atten === undefined) return '';
+  if(atten > ATTEN_ERR)  return `⚠️ > ${ATTEN_ERR} dB`;
+  if(atten > ATTEN_WARN) return `${atten} dB`;
+  return 'OK';
+}
+
+function renderSigsFiltered() { _renderSigsFull('d-sigs', S.diagSigData); }
+
+function _renderSigsFull(containerId, sigs) {
+  const el = document.getElementById(containerId);
+  if(!el) return;
+  const atten = _calcAtten(sigs);
+
+  function sigColor(dbm) {
+    if(dbm === undefined || dbm === null) return 'var(--txt3)';
+    return dbm >= RX_WARN ? 'var(--ok)' : dbm >= RX_ERR ? 'var(--warn)' : 'var(--err)';
+  }
+  function attenColor(db) {
+    if(db === undefined || db === null) return 'var(--txt3)';
+    return db <= ATTEN_WARN ? 'var(--ok)' : db <= ATTEN_ERR ? 'var(--warn)' : 'var(--err)';
+  }
+  function sigColorNeutral(dbm) {
+    // For OLT Rx — don't color by absolute level, always neutral
+    return 'var(--txt2)';
+  }
+  function bar(dbm) {
+    if(dbm === undefined) return '';
+    const pct = Math.max(0, Math.min(100, ((dbm+40)/25)*100));
+    const col = sigColor(dbm);
+    return `<div class="sig-bar" style="flex:1"><div class="sig-fill" style="width:${pct}%;background:${col}"></div></div>`;
+  }
+  function sigRow(lbl, dbm, neutral, attenDb) {
+    if(dbm === undefined) return '';
+    // If attenDb provided — color by attenuation, else by absolute rx level
+    const col = attenDb !== undefined ? attenColor(attenDb) : sigColor(dbm);
+    const pct = Math.max(0, Math.min(100, ((dbm+40)/25)*100));
+    return `<div style="display:flex;align-items:center;gap:8px;margin:3px 0">
+      <div style="width:60px;font-size:10px;color:var(--txt3);text-align:right;flex-shrink:0">${lbl}</div>
+      <div style="width:74px;font-size:13px;font-weight:600;color:${col};flex-shrink:0;font-family:monospace">${dbm} <span style="font-size:10px;font-weight:400">dBm</span></div>
+      <div class="sig-bar" style="flex:1"><div class="sig-fill" style="width:${pct}%;background:${col}"></div></div>
+    </div>`;
+  }
+  function attenRow(label, db) {
+    if(db === undefined) return '';
+    const col = attenColor(db);
+    const lbl = _attenLabel(db);
+    return `<div style="display:flex;align-items:center;gap:8px;margin:5px 0 2px 0;padding:4px 0;border-top:1px solid var(--b1)">
+      <div style="width:60px;font-size:9px;color:var(--txt3);text-align:right;flex-shrink:0">${label}</div>
+      <div style="font-size:12px;font-weight:700;color:${col};min-width:74px;flex-shrink:0;font-family:monospace">${db} <span style="font-size:10px;font-weight:400">dB</span></div>
+      <div style="font-size:10px;color:${col}">${lbl}</div>
+    </div>`;
+  }
+  function section(title, rows, attenDb, attenLabel) {
+    const content = rows.filter(Boolean).join('');
+    const att = attenDb !== undefined ? attenRow(attenLabel, attenDb) : '';
+    if(!content && !att) return '';
+    return `<div style="padding:8px 10px;background:var(--s2);border-radius:6px;margin-bottom:6px">
+      <div style="font-size:9px;color:var(--txt3);text-transform:uppercase;letter-spacing:.8px;margin-bottom:4px">${title}</div>
+      ${content}${att}
+    </div>`;
+  }
+
+  const upAttenVal = atten.up_atten;
+  const up = section('↑ Upstream  (ONU → OLT)',
+    [sigRow('ONU Tx', sigs.onu_tx), sigRow('OLT Rx', sigs.olt_rx, false, upAttenVal)],
+    upAttenVal, 'Затухание');
+
+  const dnAttenVal = atten.dn_atten;
+  const dn = section('↓ Downstream  (OLT → ONU)',
+    [sigRow('OLT Tx', sigs.olt_tx), sigRow('ONU Rx', sigs.onu_rx, false, dnAttenVal)],
+    dnAttenVal, 'Затухание');
+
+  el.innerHTML = (up || dn)
+    ? up + dn
+    : '<div style="color:var(--txt3);font-size:11px;padding:8px">Нет данных</div>';
+}
+
+function diagSigsAll() {
+  const s = S.diagSigData;
+  const a = _calcAtten(s);
+  const up = [
+    s.olt_rx !== undefined ? `OLT Rx: ${s.olt_rx} dBm` : '',
+    s.onu_tx !== undefined ? `ONU Tx: ${s.onu_tx} dBm` : '',
+    a.up_atten !== undefined ? `↑ Затухание: ${a.up_atten} dB` : '',
+  ].filter(Boolean).join('  ');
+  const dn = [
+    s.onu_rx !== undefined ? `ONU Rx: ${s.onu_rx} dBm` : '',
+    s.olt_tx !== undefined ? `OLT Tx: ${s.olt_tx} dBm` : '',
+    a.dn_atten !== undefined ? `↓ Затухание: ${a.dn_atten} dB` : '',
+  ].filter(Boolean).join('  ');
+  return [up, dn].filter(Boolean).join('\n');
+}
+
+function diagMacsText() {
+  // Copy all MACs
+  const rows = [...document.querySelectorAll('#d-mac-tbody tr')].map(tr => {
+    const tds = [...tr.querySelectorAll('td')];
+    return [tds[0]?.textContent, tds[1]?.textContent, tds[2]?.textContent]
+      .filter(Boolean).join('\t');
+  });
+  return rows.join('\n');
+}
+
+// ════════════════════════════════════
+// ZABBIX
+// ════════════════════════════════════
+
+let _zbxCandidates = [];
+
+async function zabbixPreview() {
+  // url/token: send current field values; if empty, backend uses saved settings
+  const url    = gv('c-zbx-url').trim();
+  const token  = gv('c-zbx-token').trim();
+  const models = gv('c-zbx-models').split(',').map(x=>x.trim()).filter(Boolean);
+  setBtnLoad('btn-zbx-preview', true, '🔍 Предпросмотр');
+  try {
+    const d = await POST('/zabbix/preview', {url, token, models});
+    _zbxCandidates = d.candidates || [];
+    const wrap = document.getElementById('zbx-preview-wrap');
+    wrap.classList.remove('h');
+    document.getElementById('zbx-preview-count').textContent = `Найдено: ${_zbxCandidates.length}`;
+    const tbody = document.getElementById('zbx-tbody');
+    tbody.innerHTML = _zbxCandidates.map((c,i) => {
+      const dupIp   = c.dup_ip;
+      const dupName = c.dup_name;
+      // Row style: yellow bg if dup_ip (will be skipped on import), grey if only dup_name
+      const rowStyle = dupIp
+        ? 'background:rgba(247,162,79,.12)'
+        : '';
+      const dupBadge = dupIp
+        ? `<span class="badge" style="background:rgba(247,162,79,.3);color:#f7a24f;margin-left:4px" title="Этот IP уже есть в OLT-списке — при импорте будет пропущен">⚠️ дубль IP</span>`
+        : dupName
+          ? `<span class="badge" style="background:rgba(100,100,255,.2);color:var(--acc);margin-left:4px" title="OLT '${E(c.dup_name)}' уже есть — IP ${E(c.dup_current_ip||'?')} → ${E(c.host)}">🔄 обновление IP</span>`
+          : '';
+      return `<tr style="${rowStyle}">
+        <td><input type="checkbox" class="zbx-cb" data-i="${i}" ${dupIp ? '' : 'checked'}></td>
+        <td>
+          <input class="fc" style="padding:3px 6px;font-size:11px" value="${E(c.name)}"
+            oninput="_zbxCandidates[${i}].name=this.value" title="Имя OLT (можно изменить)">
+          <div style="font-size:9px;color:var(--txt3)">${E(c.tech_host||'')}${dupBadge}</div>
+        </td>
+        <td class="mono">${E(c.host)}</td>
+        <td><span class="badge binfo2">${E(c.vendor)}</span></td>
+        <td>${E(c.model)}</td>
+        <td style="font-size:10px;color:var(--txt3);max-width:180px;overflow:hidden;text-overflow:ellipsis" title="${E(c.sysdescr)}">${E(c.sysdescr)}</td>
+      </tr>`;
+    }).join('');
+    const dupCount = _zbxCandidates.filter(c => c.dup_ip).length;
+    if(dupCount) toast(`Найдено ${_zbxCandidates.length} OLT, из них ${dupCount} дублей по IP (сняты галочки)`, 'warn');
+    else toast(`Найдено ${_zbxCandidates.length} OLT`, 'ok');
+    document.getElementById('btn-zbx-import').disabled = false;
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-zbx-preview', false, '🔍 Предпросмотр'); }
+}
+
+function zbxCheckAll(checked) {
+  document.querySelectorAll('.zbx-cb').forEach(cb => cb.checked = checked);
+}
+
+async function zabbixImport() {
+  const selected = _zbxCandidates.filter((_, i) => {
+    const cb = document.querySelector(`.zbx-cb[data-i="${i}"]`);
+    return cb && cb.checked;
+  });
+  if(!selected.length){ toast('Выберите OLT','warn'); return; }
+  const mode = gv('zbx-mode');
+  setBtnLoad('btn-zbx-import', true, '📥 Импорт...');
+  try {
+    const d = await POST('/zabbix/import', {candidates: selected, mode});
+    const parts = [`Добавлено: ${d.added}`, `обновлено: ${d.updated}`, `пропущено: ${d.skipped}`];
+    if(d.dup_ip_skipped) parts.push(`дублей IP пропущено: ${d.dup_ip_skipped}`);
+    toast(parts.join(', '), 'ok');
+    await loadSettings();
+    fillDropdowns();
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-zbx-import', false, '📥 Импортировать выбранные'); }
+}
+
+// ════════════════════════════════════
+// CLEAR BUTTONS for inputs (✕)
+// ════════════════════════════════════
+// Generic clear — for inputs without inline ✕, add data-clearable
+document.addEventListener('DOMContentLoaded', () => {
+  // Sync OLT search display when OLT select changes programmatically
+  const dOlt = document.getElementById('d-olt');
+  if(dOlt) dOlt.addEventListener('change', () => {
+    const name = dOlt.options[dOlt.selectedIndex]?.text?.split(' (')[0] || '';
+    gv2('d-olt-search', name !== '— OLT —' ? name : '');
+  });
+});
+
+// ════════════════════════════════════
+// API KEY MANAGEMENT
+// ════════════════════════════════════
+
+async function apiKeysLoad() {
+  try {
+    const d = await GET('/v1/keys');
+    const tbody = document.getElementById('apikeys-tbody');
+    if(!d.data?.length) {
+      tbody.innerHTML = `<tr><td colspan="6"><div class="empty" style="padding:10px">Нет ключей</div></td></tr>`;
+      return;
+    }
+    tbody.innerHTML = d.data.map(k => `<tr>
+      <td><strong>${E(k.name)}</strong></td>
+      <td><span class="badge ${k.role==='admin'?'binfo2':'bok2'}">${k.role}</span></td>
+      <td style="font-size:10px;color:var(--txt3)">${E(k.created_at||'')}</td>
+      <td>${k.enabled
+        ? '<span class="badge bok2">активен</span>'
+        : '<span class="badge berr2">отключён</span>'}</td>
+      <td class="mono" style="font-size:10.5px;color:var(--txt3)">${E(k.key)}</td>
+      <td style="display:flex;gap:4px">
+        ${k.enabled
+          ? `<button class="btn bw bsm" onclick="apiKeyRevoke('${E(k.name)}','disable')">Откл.</button>`
+          : `<button class="btn bok bsm" onclick="apiKeyRevoke('${E(k.name)}','enable')">Вкл.</button>`}
+        <button class="btn be bsm" onclick="apiKeyRevoke('${E(k.name)}','delete')">✕</button>
+      </td>
+    </tr>`).join('');
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+async function apiKeyCreate() {
+  const name = gv('apikey-name').trim();
+  const role = gv('apikey-role');
+  if(!name){ toast('Введите название','warn'); return; }
+  try {
+    const d = await POST('/v1/keys', {name, role});
+    // Show full key once
+    document.getElementById('apikey-new-val').textContent = d.data.key;
+    document.getElementById('apikey-new-wrap').classList.remove('h');
+    gv2('apikey-name', '');
+    toast('Ключ создан', 'ok');
+    apiKeysLoad();
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+async function apiKeyRevoke(name, action) {
+  if(action === 'delete' && !confirm(`Удалить ключ "${name}"?`)) return;
+  try {
+    await api('DELETE', `/v1/keys/${encodeURIComponent(name)}`, {action});
+    toast(action === 'delete' ? 'Ключ удалён' : action === 'disable' ? 'Ключ отключён' : 'Ключ активирован', 'ok');
+    apiKeysLoad();
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+function cfgTab(id, el) {
+  document.querySelectorAll('.cfg-sub').forEach(s => s.classList.add('h'));
+  document.querySelectorAll('.stab').forEach(t => t.classList.remove('act'));
+  document.getElementById('cfg-'+id).classList.remove('h');
+  el.classList.add('act');
+  if(id === 'apikeys') apiKeysLoad();
+  if(id === 'onu-map') renderModelMap(S.settings?.onu_model_map || []);
+  // Show global save button only for tabs without their own save button
+  const hasSave = ['oxidized','onu-map','addrbook','pools','zabbix','apikeys','esb'].includes(id);
+  const globalSave = document.getElementById('btn-cfg-save');
+  if(globalSave) globalSave.style.display = hasSave ? 'none' : '';
+}
+
+// ════════════════════════════════════
+// REG — profile loading, SN/VLAN auto-detect
+// ════════════════════════════════════
+
+async function regLoadProfiles() {
+  const olt = gv('r-olt');
+  if(!olt){ toast('Выберите OLT','warn'); return; }
+  setBtnLoad('btn-r-profiles', true, '📋');
+  try {
+    const d = await POST('/reg/profiles', {olt});
+    const sel = document.getElementById('r-profile');
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">simple (без remote профиля)</option>' +
+      (d.profiles||[]).map(p => `<option value="${E(p)}" ${p===cur?'selected':''}>${E(p)}</option>`).join('');
+    toast(`Профили загружены: ${(d.profiles||[]).length}`, 'ok');
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-r-profiles', false, '📋'); }
+}
+
+async function regSnChanged() {
+  const sn = gv('r-sn').trim();
+  if(sn.length < 4) return;
+  const olt = document.getElementById('r-olt').value;
+
+  // Reset type and hint — will be re-detected
+  gv2('r-type', '');
+  document.getElementById('r-type-hint').textContent = '';
+
+  try {
+    const d = await POST('/reg/detect', {sn, olt});
+    // Set type from line_profile (SNMP model map not available here)
+    if(d.line_profile || d.onu_type) {
+      gv2('r-type', d.onu_type || d.line_profile);
+      document.getElementById('r-type-hint').textContent = '(по SN)';
+    }
+    if(d.profiles?.length) _regFillProfiles(d.profiles);
+    if(d.line_profile)    _regSetProfile('r-line-profile', d.line_profile);
+    if(d.service_profile) _regSetProfile('r-profile', d.service_profile);
+    if(d.vlan) {
+      gv2('r-vlan', d.vlan);
+      toast(`VLAN ${d.vlan} (профиль: ${d.service_profile||'—'})`, 'ok');
+    }
+  } catch(e) {}
+}
+
+async function regVlanFromProfile() {
+  // Called on profile select change — always fetch and update VLAN
+  const olt     = document.getElementById('r-olt').value;
+  const profile = document.getElementById('r-profile').value;
+  if(!olt) { toast('Выберите OLT', 'warn'); return; }
+  if(!profile) {
+    // simple mode — clear vlan so user enters manually
+    return;
+  }
+  try {
+    const d = await POST('/reg/vlan_from_profile', {olt, profile});
+    // Always update vlan field — even if empty string (clears stale value)
+    gv2('r-vlan', d.vlan || '');
+    if(d.vlan) toast(`VLAN ${d.vlan} ← профиль ${profile}`, 'ok');
+    else toast(`Профиль ${profile}: VLAN не найден — введите вручную`, 'warn');
+  } catch(e) { toast('Ошибка получения VLAN: ' + e.message, 'err'); }
+}
+
+async function regFreeLead() {
+  const olt  = gv('r-olt');
+  const port = gv('r-port').trim();
+  if(!olt || !port || !port.startsWith('gpon-olt_')) return;
+  setBtnLoad('btn-r-lead', true, '🎯');
+  try {
+    const d = await POST('/reg/free_lead', {olt, olt_port: port});
+    if(d.lead) {
+      gv2('r-lead', d.lead);
+      document.getElementById('btn-r-reg').disabled = false;
+      toast(`Свободный лид: ${d.lead}`, 'ok');
+    } else {
+      gv2('r-lead', '');
+      document.getElementById('btn-r-reg').disabled = true;
+      toast('Нет свободных мест на этом порту', 'err');
+    }
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  finally { setBtnLoad('btn-r-lead', false, '🎯'); }
+}
+
+// ════════════════════════════════════
+// REG — OLT search (same pattern as diag)
+// ════════════════════════════════════
+
+function regOltSearch(q) {
+  const dd = document.getElementById('r-olt-dropdown');
+  const olts = S.settings?.olts || [];
+  const ql = q.toLowerCase();
+  const matches = q ? olts.filter(o =>
+    o.name.toLowerCase().includes(ql) || (o.host||'').includes(ql)
+  ) : olts;
+  if(!matches.length) { dd.classList.add('h'); return; }
+  dd.classList.remove('h');
+  dd.innerHTML = matches.map(o => `
+    <div style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--b1)"
+      onmousedown="regOltSelect('${E(o.name)}')"
+      onmouseover="this.style.background='var(--s3)'"
+      onmouseout="this.style.background=''">
+      <span style="color:var(--acc)">${E(o.name)}</span>
+      <span style="color:var(--txt3);margin-left:6px">${E(o.host)}</span>
+    </div>`).join('');
+}
+
+function regOltSelect(name) {
+  gv2('r-olt-search', name);
+  document.getElementById('r-olt').value = name;
+  document.getElementById('r-olt-dropdown').classList.add('h');
+  // Auto-load profiles from OLT
+  regAutoLoadProfiles(name);
+}
+
+async function regAutoLoadProfiles(olt) {
+  if(!olt) return;
+  // If SN is already set (e.g. coming from unconfigured), regSelect already
+  // called /detect which returns profiles — don't duplicate
+  const sn = gv('r-sn').trim();
+  if(sn.length >= 4) return;
+  try {
+    const d = await POST('/reg/profiles', {olt});
+    if(d.profiles?.length) _regFillProfiles(d.profiles);
+  } catch(e) {}
+}
+
+function regOltSearchClear() {
+  gv2('r-olt-search', '');
+  document.getElementById('r-olt').value = '';
+  document.getElementById('r-olt-dropdown').classList.add('h');
+}
+
+document.addEventListener('click', e => {
+  if(!e.target.closest('#r-olt-dropdown') && !e.target.closest('#r-olt-search'))
+    document.getElementById('r-olt-dropdown')?.classList.add('h');
+});
+
+// reg free_lead auto on port change
+async function regFreeLeadAuto() {
+  const olt  = document.getElementById('r-olt').value;
+  const port = gv('r-port').trim();
+  if(!olt || !port) return;
+  // Normalize: gpon-olt_ prefix
+  const oltPort = port.startsWith('gpon-olt_') ? port
+                : port.startsWith('gpon-onu_') ? port.replace('gpon-onu_','gpon-olt_').split(':')[0]
+                : `gpon-olt_${port}`;
+  try {
+    const d = await POST('/reg/free_lead', {olt, olt_port: oltPort});
+    if(d.lead !== null && d.lead !== undefined) {
+      gv2('r-lead', d.lead);
+      document.getElementById('btn-r-reg').disabled = false;
+    } else {
+      gv2('r-lead', '');
+      document.getElementById('btn-r-reg').disabled = true;
+      toast('Все 128 мест заняты!', 'err');
+    }
+  } catch(e) {}
+}
+
+// Override regPortChanged to also auto-fetch lead
+const _origRegPortChanged = typeof regPortChanged === 'function' ? regPortChanged : null;
+function regPortChanged() {
+  document.getElementById('r-type-hint').textContent = '';
+  // Clear stale profile value when port changes
+  const profSel = document.getElementById('r-profile');
+  if(profSel) profSel.value = '';
+  regFreeLeadAuto();
+  // Delay SN check slightly so free_lead completes first (avoid read buffer collision)
+  const sn = gv('r-sn').trim();
+  if(sn.length >= 4) setTimeout(() => regSnChanged(), 400);
+}
+
+// Fetch VLAN when service profile changes
+async function regProfileVlan() {
+  const olt     = document.getElementById('r-olt').value;
+  const profile = gv('r-profile').trim();
+  if(!olt || !profile) return;
+  try {
+    const d = await POST('/reg/vlan_from_profile', {olt, profile});
+    if(d.vlan) { gv2('r-vlan', d.vlan); toast(`VLAN ${d.vlan} из профиля ${profile}`, 'ok'); }
+  } catch(e) {}
+}
+
+// Override regLineProfileChanged
+function regLineProfileChanged() {
+  const lp = gv('r-line-profile');
+  // Show/hide 4-port VLAN section based on line profile
+  const is4 = lp === 'ZTEG-F620G';
+  const el4 = document.getElementById('r-4port-section');
+  if(el4) el4.classList.toggle('h', !is4);
+}
+
+// ════════════════════════════════════
+// REG — Replace ONU workflow
+// ════════════════════════════════════
+
+// State: {onu, lead, replace_confirmed}
+const REP = { onu: null, lead: null, confirmed: false };
+
+async function regCheckReplace() {
+  const olt         = document.getElementById('r-olt').value;
+  const replace_sn  = gv('r-replace-sn').trim();
+  const target_vlan = gv('r-vlan').trim();
+  const sel_port    = gv('r-port').trim();  // already filled if ONU selected from list
+
+  if(!olt)        { toast('Выберите OLT', 'warn'); return; }
+  if(!replace_sn) { toast('Введите SN старой ONU', 'warn'); return; }
+
+  setBtnLoad('btn-r-replace-check', true, '🔍 Найти');
+  REP.onu = null; REP.lead = null; REP.confirmed = false;
+
+  try {
+    const d = await POST('/reg/check_replace', {
+      olt,
+      replace_sn,
+      target_vlan,
+      selected_port: sel_port,
+    });
+
+    const st = document.getElementById('r-replace-status');
+    st.classList.remove('h');
+
+    if(!d.found?.length) {
+      st.style.background = 'rgba(247,79,79,.15)';
+      st.innerHTML = `❌ ONU с SN <b>${E(replace_sn)}</b> не найдена на OLT`;
+      return;
+    }
+
+    const onu = d.target_onu;
+    // Extract lead from gpon-onu_X/X/X:N
+    const leadMatch = onu.match(/:(\d+)$/);
+    const lead = leadMatch ? parseInt(leadMatch[1]) : null;
+
+    // Check if it's on same port as selected
+    const onSamePort = d.same_port?.length > 0;
+
+    if(d.found.length > 1 && !onSamePort) {
+      // Multiple on different ports — show warning
+      st.style.background = 'rgba(247,162,79,.15)';
+      st.innerHTML = `⚠️ Найдено на нескольких портах:<br>` +
+        d.found.map(o => `<code>${E(o)}</code>`).join('<br>') +
+        `<br>Выбрана: <b>${E(onu)}</b>`;
+    }
+
+    // VLAN check
+    let vlanHtml = '';
+    if(d.config_vlans?.length) {
+      if(d.vlan_match) {
+        vlanHtml = `<span style="color:var(--ok)">✅ VLAN совпадает: ${d.config_vlans.join(', ')}</span>`;
+      } else {
+        vlanHtml = `<span style="color:var(--warn)">⚠️ VLAN в конфиге: <b>${d.config_vlans.join(', ')}</b> — текущий VLAN: <b>${E(target_vlan)||'не задан'}</b></span>`;
+      }
+    }
+
+    const color = d.vlan_match ? 'rgba(61,220,132,.12)' : 'rgba(247,162,79,.15)';
+    st.style.background = color;
+    st.innerHTML = `✅ Найдена: <b>${E(onu)}</b>` +
+      (onSamePort ? ' <span style="color:var(--ok)">(тот же порт)</span>' : ' <span style="color:var(--warn)">(другой порт)</span>') +
+      `<br>${vlanHtml}` +
+      `<br><label class="chk-row" style="margin-top:6px">
+        <input type="checkbox" id="r-replace-confirm" ${d.vlan_match ? 'checked' : ''}
+          onchange="REP.confirmed=this.checked">
+        Удалить <b>${E(onu)}</b> и зарегистрировать новую ONU на лиде <b>${lead}</b>
+      </label>`;
+
+    // Pre-fill port and lead
+    const portFromOnu = 'gpon-olt_' + onu.replace('gpon-onu_','').split(':')[0];
+    gv2('r-port', portFromOnu);
+    if(lead !== null) gv2('r-lead', lead);
+
+    REP.onu       = onu;
+    REP.lead      = lead;
+    REP.confirmed = !!d.vlan_match;
+
+    // Refresh profile/vlan/lead based on new port
+    regFreeLeadAuto();
+    const sn = gv('r-sn').trim();
+    if(sn.length >= 4) setTimeout(() => regSnChanged(), 400);
+
+    // Show raw config in terminal
+    termClear('r-term');
+    termPrint('r-term', `--- ${onu} config ---\n${d.config_raw || 'нет данных'}`);
+
+  } catch(e) {
+    toast('Ошибка: ' + e.message, 'err');
+  } finally {
+    setBtnLoad('btn-r-replace-check', false, '🔍 Найти');
+  }
+}
+
+function regReplaceClear() {
+  REP.onu = null; REP.lead = null; REP.confirmed = false;
+  document.getElementById('r-replace-status').classList.add('h');
+}
+
+// ════════════════════════════════════
+// COPY — OLT search (source + dest)
+// ════════════════════════════════════
+
+function cpOltSearch(side, q) {
+  const ddId = `cp-${side}-olt-dropdown`;
+  const dd   = document.getElementById(ddId);
+  const olts = S.settings?.olts || [];
+  const ql   = q.toLowerCase();
+  const matches = q ? olts.filter(o =>
+    o.name.toLowerCase().includes(ql) || (o.host||'').includes(ql)
+  ) : olts;
+
+  if(!matches.length) { dd.classList.add('h'); return; }
+  dd.classList.remove('h');
+  dd.innerHTML = matches.map(o => `
+    <div style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--b1)"
+      onmousedown="cpOltSelect('${side}','${E(o.name)}')"
+      onmouseover="this.style.background='var(--s3)'"
+      onmouseout="this.style.background=''">
+      <span style="color:var(--acc)">${E(o.name)}</span>
+      <span style="color:var(--txt3);margin-left:6px">${E(o.host)}</span>
+    </div>`).join('');
+}
+
+function cpOltSelect(side, name) {
+  document.getElementById(`cp-${side}-olt-search`).value = name;
+  document.getElementById(`cp-${side}-olt`).value = name;
+  document.getElementById(`cp-${side}-olt-dropdown`).classList.add('h');
+}
+
+function cpOltClear(side) {
+  document.getElementById(`cp-${side}-olt-search`).value = '';
+  document.getElementById(`cp-${side}-olt`).value = '';
+  document.getElementById(`cp-${side}-olt-dropdown`).classList.add('h');
+}
+
+document.addEventListener('click', e => {
+  ['s','d'].forEach(side => {
+    const dd = document.getElementById(`cp-${side}-olt-dropdown`);
+    const inp = document.getElementById(`cp-${side}-olt-search`);
+    if(dd && inp && !e.target.closest(`#cp-${side}-olt-dropdown`) && e.target !== inp)
+      dd.classList.add('h');
+  });
+});
+
+// ════════════════════════════════════
+// REG — lookup ONU by SN in DB
+// ════════════════════════════════════
+
+async function diagLookupSn() {
+  // Called from SN search in diag — after finding ONU, also check DB for registration history
+  const sn = gv('d-sn').trim();
+  if(!sn) return;
+  try {
+    const d = await GET(`/reg/lookup?sn=${encodeURIComponent(sn)}`);
+    if(!d.registrations?.length) return;
+    const latest = d.registrations[0];
+    // Show toast with last known registration
+    toast(`${sn} → ${latest.olt} ${latest.onu_iface} (${latest.timestamp.slice(0,10)})`, 'ok');
+  } catch(e) {}
+}
+
+// ════════════════════════════════════
+// AUDIT panel — tabs + data loaders
+// ════════════════════════════════════
+
+function auditInit() {
+  // Load first tab data on nav
+  regHistLoad(1);
+  // Hide admin-only tabs for non-admins
+  if(S.role !== 'admin') {
+    document.querySelectorAll('.adm-only').forEach(el => el.classList.add('h'));
+  }
+}
+
+function auditTab(id, el) {
+  document.querySelectorAll('.audit-sub').forEach(s => s.classList.add('h'));
+  document.querySelectorAll('#audit-tabs .stab').forEach(t => t.classList.remove('act'));
+  document.getElementById('asub-' + id).classList.remove('h');
+  el.classList.add('act');
+  // Lazy-load on first switch
+  if(id === 'mig')  migLoad(1);
+  if(id === 'log')  auditLogLoad(1);
+  if(id === 'reg')  regHistLoad(1);
+}
+
+// ── Registrations tab ─────────────────────────────────────────────────────────
+
+async function regHistLoad(page) {
+  const sn     = gv('rf-sn').trim();
+  const olt    = document.getElementById('rf-olt')?.value    || '';
+  const df     = gv('rf-df').trim();
+  const dt     = gv('rf-dt').trim();
+  const signal = document.getElementById('rf-signal')?.value || '';
+  const per    = 50;
+
+  const params = new URLSearchParams({page, per_page: per});
+  if(sn)     params.set('sn', sn);
+  if(olt)    params.set('olt', olt);
+  if(df)     params.set('date_from', df);
+  if(dt)     params.set('date_to', dt);
+  if(signal) params.set('signal', signal);
+
+  try {
+    const d = await GET(`/reg/registered?${params}`);
+    const tbody = document.getElementById('reg-hist-tbody');
+    if(!d.rows?.length) {
+      tbody.innerHTML = `<tr><td colspan="10"><div class="empty"><div class="ei">📭</div>Нет записей</div></td></tr>`;
+    } else {
+      tbody.innerHTML = d.rows.map(r => {
+        const rx = r.signal_rx != null ? r.signal_rx.toFixed(2) : '—';
+        const rxColor = r.signal_rx == null ? 'var(--txt3)'
+          : r.signal_rx > RX_WARN ? 'var(--ok)'
+          : r.signal_rx > RX_ERR  ? 'var(--warn)' : 'var(--err)';
+        const rxIcon = r.signal_rx == null ? ''
+          : r.signal_rx > RX_WARN ? '✅ '
+          : r.signal_rx > RX_ERR  ? '⚠️ ' : '🔴 ';
+        return `<tr>
+          <td style="font-size:10px;color:var(--txt3);white-space:nowrap">${E((r.timestamp||'').slice(0,16))}</td>
+          <td class="mono" style="font-size:10.5px">${E(r.sn)}</td>
+          <td><span class="badge binfo2" style="cursor:pointer"
+            onclick="document.getElementById('rf-olt').value='${E(r.olt)}';regHistLoad(1)">${E(r.olt)}</span></td>
+          <td class="mono" style="font-size:10px">${E(r.onu_iface)}</td>
+          <td style="font-size:10px">${E(r.onu_type||'')}</td>
+          <td>${E(r.vlan||'')}</td>
+          <td style="font-size:10px;color:var(--txt3);max-width:120px;overflow:hidden;
+              text-overflow:ellipsis;white-space:nowrap" title="${E(r.description||'')}"
+            >${E(r.description||'')}</td>
+          <td style="font-size:11px;color:${rxColor};white-space:nowrap">${rxIcon}${rx}</td>
+          <td style="font-size:10px;color:var(--txt3)">${E(r.operator||'')}</td>
+          <td style="white-space:nowrap">
+            <button class="btn bg bic bsm" title="Диагностика"
+              onclick="regHistOpenDiag('${E(r.olt)}','${E(r.onu_iface)}')">🔍</button>
+            <button class="btn bg bic bsm" title="Найти в аудите"
+              onclick="gv2('audit-sn-search','${E(r.sn)}');
+                       nav('mig',document.querySelector('.ni[onclick*=mig]'));
+                       auditInit();auditLocate()">📋</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+    const pages = Math.ceil((d.total||0) / per);
+    document.getElementById('reg-hist-total').textContent =
+      `Всего: ${d.total}` + (pages > 1 ? ` — стр. ${page} из ${pages}` : '');
+    renderPag('reg-hist-pag', page, pages, regHistLoad);
+  } catch(e) { console.error(e); }
+}
+
+function regHistReset() {
+  ['rf-sn','rf-df','rf-dt'].forEach(id => gv2(id,''));
+  ['rf-olt','rf-signal'].forEach(id => {
+    const el = document.getElementById(id);
+    if(el) el.value = '';
+  });
+  regHistLoad(1);
+}
+
+function oxdGoToCopy(olt, sn) {
+  // Go to copy panel with SN pre-filled and source OLT set
+  nav('copy', document.querySelector('.ni[onclick*="copy"]'));
+  setTimeout(() => {
+    cpOltSelect('s', olt);
+    const snEl = document.getElementById('cp-s-sn');
+    if(snEl) { snEl.value = sn; }
+    toast(`Перенос: ${olt} / ${sn}`, 'ok');
+  }, 150);
+}
+
+function regHistOpenDiag(olt, onu_iface) {
+  nav('diag', document.querySelector('.ni[onclick*="diag"]'));
+  // olt here is already the canonical name resolved server-side via aliases
+  // Use diagOltSelect to set both select value and search field
+  diagOltSelect(olt, olt);
+  gv2('d-onu', onu_iface);
+  S.diagOlt = olt; S.diagOnu = onu_iface;
+  setTimeout(() => diagRun(), 150);
+}
+
+// Populate rf-olt filter from settings
+function _fillRegHistOlts() {
+  const sel = document.getElementById('rf-olt');
+  if(!sel) return;
+  const olts = S.settings?.olts || [];
+  sel.innerHTML = '<option value="">Все</option>' +
+    olts.map(o => `<option value="${E(o.name)}">${E(o.name)}</option>`).join('');
+}
+
+// ── Audit log tab ─────────────────────────────────────────────────────────────
+
+async function auditLogLoad(page) {
+  const q = gv('al-s').trim();
+  const u = gv('al-u').trim();
+  try {
+    const params = new URLSearchParams({page, per_page: 50});
+    if(q) params.set('search', q);
+    if(u) params.set('username', u);
+    const d = await GET('/audit?' + params);
+    const tbody = document.getElementById('audit-log-tbody');
+    const auditRows = d.rows || d.items || [];
+    if(!auditRows.length) {
+      tbody.innerHTML = `<tr><td colspan="6"><div class="empty"><div class="ei">📭</div>Нет записей</div></td></tr>`;
+    } else {
+      tbody.innerHTML = auditRows.map(r => `<tr>
+        <td style="font-size:10px;color:var(--txt3)">${E((r.timestamp||'').slice(0,16))}</td>
+        <td>${E(r.username||'')}</td>
+        <td><span class="badge binfo2">${E(r.action||'')}</span></td>
+        <td style="font-size:10.5px">${E(r.olt||'')}</td>
+        <td style="font-size:10px;color:var(--txt3);max-width:220px;overflow:hidden;text-overflow:ellipsis"
+          title="${E(r.detail||'')}">${E(r.detail||'')}</td>
+        <td><span class="badge ${r.result==='ok'?'bok2':'berr2'}">${E(r.result||'ok')}</span></td>
+      </tr>`).join('');
+    }
+    renderPag('audit-log-pag', page, Math.ceil((d.total||0)/50), auditLogLoad);
+  } catch(e) { console.error(e); }
+}
+
+// rf-olt fill happens in renderCfg — no hook needed
+
+// ════════════════════════════════════
+// AUDIT — locate ONU by SN
+// ════════════════════════════════════
+
+async function auditLocate() {
+  const sn = document.getElementById('audit-sn-search').value.trim();
+  if(!sn) { toast('Введите серийный номер', 'warn'); return; }
+
+  setBtnLoad('btn-audit-locate', true, '🎯 Найти');
+  const res = document.getElementById('audit-locate-result');
+  res.classList.remove('h');
+  res.innerHTML = '⏳ Поиск...';
+
+  try {
+    const d = await GET(`/migrations/locate?sn=${encodeURIComponent(sn)}`);
+
+    if(!d.located) {
+      res.innerHTML = `<span style="color:var(--txt3)">❌ ONU <b>${E(sn)}</b> не найдена в базе</span>`;
+      return;
+    }
+
+    const typeIcon = d.event_type === 'registration' ? '📝' : '🚚';
+    const typeLabel = d.event_type === 'registration' ? 'зарегистрирована' : 'перенесена';
+    const ts = (d.timestamp||'').slice(0, 16);
+
+    // Build history table
+    const histRows = (d.history||[]).map(h => {
+      const icon = h.event_type === 'registration' ? '📝' : '🚚';
+      const label = h.event_type === 'registration' ? 'Регистрация' : 'Перенос';
+      const from = h.source_olt ? `${E(h.source_olt)} ${E(h.source_port||'')} →` : '';
+      return `<tr>
+        <td style="color:var(--txt3)">${E((h.timestamp||'').slice(0,16))}</td>
+        <td>${icon} ${label}</td>
+        <td>${from} <b>${E(h.olt)}</b> ${E(h.port||'')}</td>
+        <td style="color:var(--txt3)">${E(h.operator||'')}</td>
+      </tr>`;
+    }).join('');
+
+    res.innerHTML = `
+      <div style="margin-bottom:8px">
+        ${typeIcon} <b>${E(sn)}</b> — ${typeLabel} <b>${ts}</b>
+        &nbsp;→&nbsp;
+        <span style="color:var(--acc)"><b>${E(d.olt)}</b></span>
+        <span class="mono" style="margin-left:4px">${E(d.port)}</span>
+        <button class="btn bg bsm bic" style="margin-left:8px" title="Открыть в диагностике"
+          onclick="regHistOpenDiag('${E(d.olt)}','${E(d.port)}')">🔍</button>
+      </div>
+      ${histRows ? `<details style="margin-top:6px">
+        <summary style="cursor:pointer;color:var(--txt3);font-size:11px">История (${d.history.length})</summary>
+        <table style="width:100%;margin-top:6px;font-size:11px">
+          <thead><tr style="color:var(--txt3)"><th>Дата</th><th>Событие</th><th>Место</th><th>Оператор</th></tr></thead>
+          <tbody>${histRows}</tbody>
+        </table>
+      </details>` : ''}`;
+
+  } catch(e) {
+    res.innerHTML = `<span style="color:var(--err)">Ошибка: ${E(e.message)}</span>`;
+  } finally {
+    setBtnLoad('btn-audit-locate', false, '🎯 Найти');
+  }
+}
+
+// ════════════════════════════════════
+// AUDIT — reverse lookup (OLT+port → ONU history)
+// ════════════════════════════════════
+
+function auditRevOltSearch(q) {
+  const dd   = document.getElementById('audit-rev-olt-dropdown');
+  const olts = S.settings?.olts || [];
+  const ql   = q.toLowerCase();
+  const hits  = q ? olts.filter(o =>
+    o.name.toLowerCase().includes(ql) || (o.host||'').includes(ql)) : olts;
+  if(!hits.length) { dd.classList.add('h'); return; }
+  dd.classList.remove('h');
+  dd.innerHTML = hits.map(o => `
+    <div style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--b1)"
+      onmousedown="auditRevOltSelect('${E(o.name)}')"
+      onmouseover="this.style.background='var(--s3)'"
+      onmouseout="this.style.background=''">
+      <span style="color:var(--acc)">${E(o.name)}</span>
+      <span style="color:var(--txt3);margin-left:6px">${E(o.host)}</span>
+    </div>`).join('');
+}
+
+function auditRevOltSelect(name) {
+  document.getElementById('audit-rev-olt-search').value = name;
+  document.getElementById('audit-rev-olt').value = name;
+  document.getElementById('audit-rev-olt-dropdown').classList.add('h');
+}
+
+function auditRevOltClear() {
+  document.getElementById('audit-rev-olt-search').value = '';
+  document.getElementById('audit-rev-olt').value = '';
+  document.getElementById('audit-rev-olt-dropdown').classList.add('h');
+}
+
+document.addEventListener('click', e => {
+  if(!e.target.closest('#audit-rev-olt-dropdown') &&
+     !e.target.closest('#audit-rev-olt-search'))
+    document.getElementById('audit-rev-olt-dropdown')?.classList.add('h');
+});
+
+async function auditReverse() {
+  const olt  = document.getElementById('audit-rev-olt').value.trim();
+  const port = gv('audit-rev-port').trim();
+  if(!olt && !port) { toast('Укажите OLT и/или порт', 'warn'); return; }
+
+  setBtnLoad('btn-audit-reverse', true, '🔄 Найти');
+  const res = document.getElementById('audit-reverse-result');
+  res.classList.remove('h');
+  res.innerHTML = '⏳ Поиск...';
+
+  try {
+    const params = new URLSearchParams();
+    if(olt)  params.set('olt', olt);
+    if(port) params.set('port', port);
+    const d = await GET('/migrations/reverse?' + params);
+
+    if(!d.found) {
+      res.innerHTML = `<span style="color:var(--txt3)">Нет данных для ${E(olt)} ${E(port)}</span>`;
+      return;
+    }
+
+    const rows = d.results.map(r => {
+      const lastIcon  = r.last_event === 'registration' ? '📝' : '🚚';
+      const lastLabel = r.last_event === 'registration' ? 'зарег.' : 'перенесена';
+      const ts = (r.last_ts||'').slice(0, 16);
+      const isCurrent = r.last_olt === olt &&
+        (r.last_port === port || port.startsWith('gpon-olt_'));
+      const rowStyle = isCurrent ? '' : 'color:var(--acc)';
+
+      // Build compact history tooltip
+      const histSummary = (r.history||[]).slice(0, 5).map(h => {
+        const icon = h.event_type === 'registration' ? '📝' : '🚚';
+        return `${icon} ${(h.timestamp||'').slice(0,10)} → ${h.olt} ${h.port||''}`;
+      }).join('\n');
+
+      return `<tr>
+        <td class="mono" style="font-size:10.5px">${E(r.sn)}</td>
+        <td style="${rowStyle};font-size:10.5px">
+          <b>${E(r.last_olt)}</b>
+          <span class="mono" style="margin-left:4px">${E(r.last_port)}</span>
+        </td>
+        <td style="font-size:10px;color:var(--txt3)">${lastIcon} ${lastLabel}</td>
+        <td style="font-size:10px;color:var(--txt3)">${E(ts)}</td>
+        <td style="display:flex;gap:3px">
+          <button class="btn bg bic bsm" title="Диагностика текущего места"
+            onclick="regHistOpenDiag('${E(r.last_olt)}','${E(r.last_port)}')">🔍</button>
+          <button class="btn bg bic bsm" title="Найти по SN\n${E(histSummary)}"
+            onclick="gv2('audit-sn-search','${E(r.sn)}');auditLocate()">📋</button>
+        </td>
+      </tr>`;
+    }).join('');
+
+    res.innerHTML = `
+      <div style="margin-bottom:8px;font-size:11px;color:var(--txt2)">
+        Найдено <b>${d.found}</b> ONU связанных с <b>${E(olt||'')}</b> ${E(port||'')}
+        ${d.found > 1 ? '— синим выделены те, что уже переехали' : ''}
+      </div>
+      <div class="tw" style="max-height:280px;overflow-y:auto">
+        <table>
+          <thead><tr>
+            <th>Серийный номер</th>
+            <th>Последнее место</th>
+            <th>Событие</th>
+            <th>Дата</th>
+            <th></th>
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>`;
+
+  } catch(e) {
+    res.innerHTML = `<span style="color:var(--err)">Ошибка: ${E(e.message)}</span>`;
+  } finally {
+    setBtnLoad('btn-audit-reverse', false, '🔄 Найти');
+  }
+}
+
+// ════════════════════════════════════
+// OXIDIZED
+// ════════════════════════════════════
+
+let _oxdSearchTimer = null;
+
+function oxdTab(id, el) {
+  // Correct scope: use el.querySelectorAll on the parent container
+  const oxdPanel = document.getElementById('p-oxd');
+  if(oxdPanel) oxdPanel.querySelectorAll('.audit-sub').forEach(s => s.classList.add('h'));
+  document.querySelectorAll('#oxd-tabs .stab').forEach(t => t.classList.remove('act'));
+  const sub = document.getElementById('osub-' + id);
+  if(sub) sub.classList.remove('h');
+  el.classList.add('act');
+}
+
+async function oxdInit() {
+  try {
+    const d = await GET('/oxidized/status');
+    const line = document.getElementById('oxd-stat-line');
+    if(line) {
+      if(d.total_onus) {
+        line.textContent = `кэш: ${d.total_onus} ONU на ${d.total_olts} OLT, дублей: ${d.duplicates}`;
+        line.style.color = '';
+      } else {
+        line.textContent = 'кэш пустой — выполните синхронизацию в Настройки → Oxidized';
+        line.style.color = 'var(--warn)';
+      }
+      if(d.last_syncs?.length) {
+        const last = d.last_syncs.reduce((a, b) => a.synced_at > b.synced_at ? a : b);
+        const ts = _parseDbTime(last.synced_at);
+        line.textContent += `  |  последняя синхр.: ${ts}`;
+        line.style.color = '';
+      }
+      // Show DB path for debugging
+      if(d.db_path) {
+        const dbEl = document.getElementById('oxd-db-path');
+        if(dbEl) { dbEl.textContent = `БД: ${d.db_path}`; dbEl.classList.remove('h'); }
+      }
+    }
+
+    // Show OLT list in search tab if cache has data
+    const listWrap = document.getElementById('oxd-olt-list-wrap');
+    const listEl   = document.getElementById('oxd-olt-list');
+    if(listEl && d.olt_counts?.length) {
+      const syncMap = {};
+      (d.last_syncs||[]).forEach(s => { syncMap[s.olt_name] = s.synced_at; });
+      // Store for filtering
+      _oxdOltCounts = d.olt_counts.map(r => ({...r, ts: syncMap[r.olt_name] ? _parseDbTime(syncMap[r.olt_name]) : '—'}));
+      oxdRenderOltList('');
+      listWrap?.classList.remove('h');
+    } else if(listWrap) {
+      listWrap.classList.add('h');
+    }
+  } catch(e) {}
+}
+
+let _oxdOltCounts = [];
+
+function oxdRenderOltList(filter) {
+  const listEl = document.getElementById('oxd-olt-list');
+  if(!listEl) return;
+  const q = filter.toLowerCase();
+  const rows = _oxdOltCounts.filter(r => !q || r.olt_name.toLowerCase().includes(q));
+  if(!rows.length) {
+    listEl.innerHTML = `<div style="padding:8px;color:var(--txt3);font-size:11px">Ничего не найдено</div>`;
+    return;
+  }
+  listEl.innerHTML = rows.map(r =>
+    `<div style="display:flex;align-items:center;gap:10px;padding:4px 0;border-bottom:1px solid var(--b1)">
+      <span style="font-size:11px;color:var(--acc);min-width:180px">${E(r.olt_name)}</span>
+      <span class="badge bok2">${r.cnt} ONU</span>
+      <span style="font-size:10px;color:var(--txt3);margin-left:auto">${r.ts}</span>
+      <button class="btn bg bsm" style="font-size:10px" title="Скопировать логины"
+        onclick="oxdCopyLogins('${E(r.olt_name)}')">📋 Логины</button>
+    </div>`
+  ).join('');
+}
+
+function oxdFilterOlts() {
+  const q = document.getElementById('oxd-olt-filter')?.value || '';
+  oxdRenderOltList(q);
+}
+
+async function oxdCopyLogins(olt_name) {
+  const btn = [...document.querySelectorAll('button')]
+    .find(b => b.textContent.includes('Логины') && b.getAttribute('onclick')?.includes(olt_name));
+  if(btn) setBtnLoad(btn.id || null, true, '⏳');
+  try {
+    const d = await GET(`/oxidized/logins?olt=${encodeURIComponent(olt_name)}`);
+    const logins = d.logins || [];
+    if(!logins.length) { toast(`Логины не найдены для ${olt_name}`, 'warn'); return; }
+    cpText(logins.join('\n'));
+    toast(`Скопировано ${logins.length} логинов (${olt_name})`, 'ok');
+  } catch(e) {
+    toast('Ошибка: ' + e.message, 'err');
+  }
+}
+
+function oxdSearchDebounced() {
+  clearTimeout(_oxdSearchTimer);
+  const q = gv('oxd-sn-q').trim();
+  if(q.length >= 4) {
+    _oxdSearchTimer = setTimeout(oxdSearch, 400);
+  } else if(q.length === 0) {
+    // Cleared — show OLT list again, hide results
+    document.getElementById('oxd-search-results')?.classList.add('h');
+    const listWrapEl = document.getElementById('oxd-olt-list-wrap');
+    if(listWrapEl && _oxdOltCounts.length) listWrapEl.classList.remove('h');
+  }
+}
+
+async function oxdSearch() {
+  const q = gv('oxd-sn-q').trim();
+  if(q.length < 4) { toast('Минимум 4 символа', 'warn'); return; }
+
+  // Hide OLT list while searching
+  document.getElementById('oxd-olt-list-wrap')?.classList.add('h');
+
+  setBtnLoad('btn-oxd-search', true, '🔍 Найти');
+  try {
+    const d = await GET(`/oxidized/search?q=${encodeURIComponent(q)}`);
+    const tbody = document.getElementById('oxd-search-tbody');
+    const res   = document.getElementById('oxd-search-results');
+
+    if(!d.results?.length) {
+      tbody.innerHTML = `<tr><td colspan="6"><div class="empty"><div class="ei">🔎</div>Не найдено в кэше Oxidized</div></td></tr>`;
+      res.classList.remove('h');
+      return;
+    }
+
+    tbody.innerHTML = d.results.map(r => {
+      const inSettings = r.in_settings;
+      // canonical_name = resolved OLT name via aliases; olt_name = Oxidized name
+      const cname = r.canonical_name || r.olt_name;
+      const diagBtn = `<button class="btn bg bic bsm"
+           title="${inSettings ? 'Диагностика ONU' : 'OLT не в настройках'}"
+           onclick="regHistOpenDiag('${E(cname)}','${E(r.onu_iface)}')"
+           style="${inSettings ? '' : 'opacity:.6'}">🔍</button>`;
+      const copyBtn = inSettings
+        ? `<button class="btn bg bic bsm" title="Перенос ONU"
+               onclick="oxdGoToCopy('${E(cname)}','${E(r.sn)}')">📋</button>`
+        : '';
+      const ts = (r.updated_at||'').slice(0, 16);
+      return `<tr>
+        <td class="mono" style="font-size:10.5px"><b>${E(r.sn)}</b></td>
+        <td><span class="badge binfo2" title="${E(r.olt_name)}">${E(cname)}</span>
+          ${r.olt_ip ? `<span style="font-size:9px;color:var(--txt3);margin-left:4px">${E(r.olt_ip)}</span>` : ''}</td>
+        <td class="mono" style="font-size:10px">${E(r.onu_iface)}</td>
+        <td style="font-size:10px">${E(r.onu_type||'')}</td>
+        <td style="font-size:10px;color:var(--txt3)">${E(ts)}</td>
+        <td style="display:flex;gap:3px">${diagBtn}${copyBtn}</td>
+      </tr>`;
+    }).join('');
+    res.classList.remove('h');
+    toast(`Найдено ${d.total} ONU`, 'ok');
+  } catch(e) {
+    toast('Ошибка: ' + e.message, 'err');
+  } finally {
+    setBtnLoad('btn-oxd-search', false, '🔍 Найти');
+  }
+}
+
+let _oxdDupsData = [];       // cached duplicates for check/delete
+let _oxdLastStatusMap = {};  // last poll results
+
+async function oxdLoadDups() {
+  setBtnLoad('btn-oxd-dups', true, '🔄 Загрузить');
+  try {
+    const d = await GET('/oxidized/duplicates');
+    const card  = document.getElementById('oxd-dups-card');
+    const tbody = document.getElementById('oxd-dups-tbody');
+
+    if(!d.duplicates?.length) {
+      tbody.innerHTML = `<tr><td colspan="4"><div class="empty"><div class="ei">✅</div>Дублей не найдено</div></td></tr>`;
+      card.classList.remove('h');
+      hide('btn-oxd-dups-check');
+      return;
+    }
+
+    _oxdDupsData = d.duplicates;
+    oxdRenderDups();
+    card.classList.remove('h');
+    show('btn-oxd-dups-check');
+    hide('btn-oxd-dups-delete-all');
+    toast(`Дублей: ${d.total}`, d.total > 0 ? 'warn' : 'ok');
+  } catch(e) {
+    toast('Ошибка: ' + e.message, 'err');
+  } finally {
+    setBtnLoad('btn-oxd-dups', false, '🔄 Загрузить');
+  }
+}
+
+function oxdRenderDups(statusMap) {
+  const tbody = document.getElementById('oxd-dups-tbody');
+
+  // Sort: groups with actionable offline ONU (has online + has deletable offline) first
+  const scored = _oxdDupsData.map(dup => {
+    if(!statusMap) return {dup, score: 0};
+    const hasOnline  = dup.locations.some(l => statusMap[`${l.olt_name}|${l.onu_iface}`]?.status === 'working');
+    const hasOffline = dup.locations.some(l => {
+      const st = statusMap[`${l.olt_name}|${l.onu_iface}`];
+      return st && st.status !== 'working' && st.status !== 'error' && l.in_settings !== false;
+    });
+    return {dup, score: (hasOnline && hasOffline) ? 2 : hasOnline ? 1 : 0};
+  }).sort((a, b) => b.score - a.score);
+
+  tbody.innerHTML = scored.map(({dup}) => {
+    const hasOnline = statusMap && dup.locations.some(l =>
+      statusMap[`${l.olt_name}|${l.onu_iface}`]?.status === 'working');
+
+    const locs = dup.locations.map(l => {
+      const cname = l.canonical_name || l.olt_name;
+      const key   = `${l.olt_name}|${l.onu_iface}`;
+      const st    = statusMap?.[key];
+      const isOnline  = st?.status === 'working';
+      const isDeletable = statusMap && !isOnline && hasOnline && l.in_settings !== false
+                          && st?.status !== 'error';
+      const cbId  = `oxd-del-cb-${key.replace(/[^a-z0-9]/gi,'_')}`;
+
+      let stBadge = '';
+      if(st) {
+        const color = isOnline ? 'var(--ok)' : st.status === 'error' ? 'var(--err)' : 'var(--txt3)';
+        const label = isOnline ? '🟢 online' : `🔴 ${st.status}`;
+        const since = st.last_change ? ` · ${st.last_change}` : '';
+        stBadge = `<span style="font-size:9px;color:${color};margin-left:4px">${label}${E(since)}</span>`;
+      }
+
+      const cb = isDeletable
+        ? `<input type="checkbox" id="${cbId}" checked
+            data-olt="${E(l.olt_name)}" data-iface="${E(l.onu_iface)}"
+            data-cname="${E(cname)}" data-sn="${E(dup.sn)}"
+            class="oxd-del-cb" style="margin-left:6px;cursor:pointer"
+            title="Отметить для удаления">`
+        : '';
+
+      return `<div style="font-size:10px;padding:2px 0;display:flex;align-items:center;flex-wrap:wrap;gap:2px">
+        <span class="badge binfo2" title="${E(l.olt_name)}">${E(cname)}</span>
+        <span class="mono">${E(l.onu_iface)}</span>
+        ${l.in_settings !== false
+          ? `<button class="btn bg bic bsm" title="Диагностика"
+              onclick="regHistOpenDiag('${E(cname)}','${E(l.onu_iface)}')">🔍</button>`
+          : `<span style="font-size:9px;color:var(--txt3)">⚠️ нет в OLT</span>`}
+        ${stBadge}${cb}
+      </div>`;
+    }).join('');
+
+    // Delete button per group — only if has deletable entries
+    const hasDeleteable = statusMap && dup.locations.some(l => {
+      const st = statusMap[`${l.olt_name}|${l.onu_iface}`];
+      return st && !isOnlineSt(st) && hasOnline && l.in_settings !== false;
+    });
+    const delGroupBtn = hasDeleteable
+      ? `<button class="btn berr bsm" style="font-size:10px;margin-top:4px"
+          onclick="oxdDeleteChecked('${E(dup.sn)}')">🗑️ Удалить отмеченные</button>`
+      : '';
+
+    return `<tr>
+      <td class="mono" style="font-size:10.5px;vertical-align:top;padding-top:8px">
+        <b>${E(dup.sn)}</b>
+        <span class="badge berr2" style="margin-left:4px">${dup.olt_count} OLT</span>
+      </td>
+      <td>${locs}${delGroupBtn}</td>
+      <td style="vertical-align:top">
+        <button class="btn bg bsm" style="font-size:10px;white-space:nowrap"
+          onclick="gv2('audit-sn-search','${E(dup.sn)}');
+                   nav('mig',document.querySelector('.ni[onclick*=mig]'));
+                   auditInit();auditLocate()">📋 История</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function isOnlineSt(st) { return st?.status === 'working'; }
+
+async function oxdDeleteAllChecked() {
+  const checked = [...document.querySelectorAll('.oxd-del-cb:checked')];
+  if(!checked.length) { toast('Ничего не отмечено','warn'); return; }
+
+  // Group by OLT
+  const byOlt = {};
+  checked.forEach(cb => {
+    if(!byOlt[cb.dataset.olt]) byOlt[cb.dataset.olt] = [];
+    byOlt[cb.dataset.olt].push({olt_name: cb.dataset.olt, onu_iface: cb.dataset.iface});
+  });
+  const oltList = Object.keys(byOlt);
+  const summary = oltList.map(olt => `${olt}: ${byOlt[olt].length} ONU`).join('\n');
+  if(!confirm(`Удалить ${checked.length} ONU на ${oltList.length} OLT?\n\n${summary}\n\nWrite выполнится по одному разу на каждый OLT.`)) return;
+
+  // Show progress bar
+  const progressId = 'oxd-del-progress';
+  let progressEl = document.getElementById(progressId);
+  if(!progressEl) {
+    progressEl = document.createElement('div');
+    progressEl.id = progressId;
+    progressEl.style.cssText = 'margin-top:8px;font-size:11px';
+    document.getElementById('oxd-dups-card').appendChild(progressEl);
+  }
+
+  const btn = document.getElementById('btn-oxd-dups-delete-all');
+  btn.disabled = true;
+  btn.textContent = '⏳ Удаление...';
+
+  let totalOk = 0, totalFail = 0;
+  const allDeleted = new Set();
+
+  for(let i = 0; i < oltList.length; i++) {
+    const olt = oltList[i];
+    const items = byOlt[olt];
+    progressEl.innerHTML =
+      `<div style="color:var(--txt2)">OLT ${i+1}/${oltList.length}: <b>${E(olt)}</b> — ${items.length} ONU...</div>` +
+      `<div style="margin-top:4px;height:4px;background:var(--b1);border-radius:2px">` +
+      `<div style="width:${Math.round(i/oltList.length*100)}%;height:100%;background:var(--acc);border-radius:2px;transition:width .3s"></div></div>`;
+    try {
+      const res  = await POST('/oxidized/duplicates/delete', {items});
+      const ok   = (res.results||[]).filter(r => r.ok);
+      const fail = (res.results||[]).filter(r => !r.ok);
+      ok.forEach(r => allDeleted.add(`${r.olt_name}|${r.onu_iface}`));
+      totalOk   += ok.length;
+      totalFail += fail.length;
+      const status = fail.length ? `⚠️ ${ok.length} ok, ${fail.length} ошибок` : `✅ ${ok.length} удалено`;
+      progressEl.innerHTML =
+        `<div style="color:var(--txt2)">OLT ${i+1}/${oltList.length}: <b>${E(olt)}</b> — ${status}</div>` +
+        `<div style="margin-top:4px;height:4px;background:var(--b1);border-radius:2px">` +
+        `<div style="width:${Math.round((i+1)/oltList.length*100)}%;height:100%;background:var(--ok);border-radius:2px;transition:width .3s"></div></div>`;
+    } catch(e) {
+      totalFail += items.length;
+      progressEl.innerHTML += `<div style="color:var(--err)">${E(olt)}: ${e.message}</div>`;
+    }
+    // Small pause to let UI update
+    await new Promise(r => setTimeout(r, 100));
+  }
+
+  // Final state
+  progressEl.innerHTML =
+    `<div style="color:var(--ok);margin-top:4px">✅ Готово: ${totalOk} удалено${totalFail ? `, ${totalFail} ошибок` : ''}</div>`;
+  setTimeout(() => { if(progressEl) progressEl.remove(); }, 4000);
+
+  btn.disabled = false;
+  btn.textContent = '🗑️ Удалить все отмеченные';
+
+  // Update data
+  _oxdDupsData = _oxdDupsData
+    .map(d => ({...d, locations: d.locations.filter(l => !allDeleted.has(`${l.olt_name}|${l.onu_iface}`))}))
+    .filter(d => d.locations.length > 1);
+  oxdRenderDups(_oxdLastStatusMap);
+  if(!document.querySelectorAll('.oxd-del-cb').length) hide('btn-oxd-dups-delete-all');
+  if(!_oxdDupsData.length) {
+    document.getElementById('oxd-dups-tbody').innerHTML =
+      `<tr><td colspan="4"><div class="empty"><div class="ei">✅</div>Дублей не найдено</div></td></tr>`;
+    hide('btn-oxd-dups-check'); hide('btn-oxd-dups-delete-all');
+  }
+}
+
+async function oxdDeleteChecked(sn) {
+  const checked = [...document.querySelectorAll('.oxd-del-cb:checked')]
+    .filter(cb => cb.dataset.sn === sn);
+  if(!checked.length) { toast('Ничего не отмечено','warn'); return; }
+  const list = checked.map(cb => `${cb.dataset.cname} (${cb.dataset.iface})`).join('\n');
+  if(!confirm(`Удалить ${checked.length} ONU:\n${list}\n\nИзменения будут сохранены на OLT.`)) return;
+
+  const items = checked.map(cb => ({olt_name: cb.dataset.olt, onu_iface: cb.dataset.iface}));
+  try {
+    const res = await POST('/oxidized/duplicates/delete', {items});
+    const ok   = (res.results || []).filter(r => r.ok);
+    const fail = (res.results || []).filter(r => !r.ok);
+
+    // Remove deleted from local data
+    const deleted = new Set(ok.map(r => `${r.olt_name}|${r.onu_iface}`));
+    _oxdDupsData = _oxdDupsData.map(d => ({
+      ...d,
+      locations: d.locations.filter(l => !deleted.has(`${l.olt_name}|${l.onu_iface}`))
+    })).filter(d => d.locations.length > 1);
+
+    if(ok.length)   toast(`Удалено: ${ok.length} ONU (write выполнен)`, 'ok');
+    if(fail.length) toast(`Ошибок: ${fail.length} — ${fail[0].error || ''}`, 'err');
+  } catch(e) {
+    toast(`Ошибка: ${e.message}`, 'err');
+  }
+
+  oxdRenderDups(_oxdLastStatusMap);
+  if(!_oxdDupsData.length) {
+    document.getElementById('oxd-dups-tbody').innerHTML =
+      `<tr><td colspan="4"><div class="empty"><div class="ei">✅</div>Дублей не найдено</div></td></tr>`;
+    hide('btn-oxd-dups-check');
+  }
+}
+
+async function oxdCheckDups() {
+  if(!_oxdDupsData.length) { toast('Сначала загрузите список','warn'); return; }
+
+  // Count unique OLTs for status message
+  const oltSet = new Set(_oxdDupsData.flatMap(d => d.locations.map(l => l.olt_name)));
+  const oltCount = oltSet.size;
+  const onuCount = _oxdDupsData.reduce((s, d) => s + d.locations.length, 0);
+
+  setBtnLoad('btn-oxd-dups-check', true, `⏳ Опрос ${oltCount} OLT...`);
+
+  // Animated progress while waiting
+  const card = document.getElementById('oxd-dups-card');
+  let progEl = document.getElementById('oxd-check-progress');
+  if(!progEl) {
+    progEl = document.createElement('div');
+    progEl.id = 'oxd-check-progress';
+    progEl.style.cssText = 'margin:6px 0;font-size:11px';
+    card.insertBefore(progEl, card.firstChild);
+  }
+  progEl.innerHTML =
+    `<div style="color:var(--txt2)">Опрашиваем ${oltCount} OLT (${onuCount} ONU) параллельно...</div>` +
+    `<div style="margin-top:3px;height:3px;background:var(--b1);border-radius:2px;overflow:hidden">` +
+    `<div id="oxd-check-bar" style="width:0%;height:100%;background:var(--acc);border-radius:2px;transition:width 30s linear"></div></div>`;
+
+  // Animate bar over expected duration (~2s per OLT SNMP, max 30s)
+  setTimeout(() => {
+    const bar = document.getElementById('oxd-check-bar');
+    if(bar) bar.style.width = '90%';
+  }, 100);
+
+  // Single request — backend runs all OLTs in parallel (ThreadPoolExecutor)
+  const locations = _oxdDupsData.flatMap(d => d.locations.map(l => ({
+    olt_name: l.olt_name, onu_iface: l.onu_iface, sn: d.sn
+  })));
+
+  try {
+    const res = await POST('/oxidized/duplicates/check', {locations});
+    _oxdLastStatusMap = {};
+    for(const r of (res.results || []))
+      _oxdLastStatusMap[`${r.olt_name}|${r.onu_iface}`] = r;
+
+    oxdRenderDups(_oxdLastStatusMap);
+    if(document.querySelectorAll('.oxd-del-cb').length) show('btn-oxd-dups-delete-all');
+
+    const online  = Object.values(_oxdLastStatusMap).filter(r => r.status === 'working').length;
+    const offline = Object.values(_oxdLastStatusMap).filter(r => r.status !== 'working'
+                                                               && r.status !== 'error'
+                                                               && r.status !== 'not_found').length;
+    const nf      = Object.values(_oxdLastStatusMap).filter(r => r.status === 'not_found').length;
+
+    const bar = document.getElementById('oxd-check-bar');
+    if(bar) { bar.style.transition = 'none'; bar.style.width = '100%'; bar.style.background = 'var(--ok)'; }
+    progEl.innerHTML =
+      `<div style="color:var(--ok)">✅ ${oltCount} OLT, ${onuCount} ONU: ` +
+      `${online} online · ${offline} offline${nf ? ` · ${nf} не найдено` : ''}</div>`;
+    setTimeout(() => progEl?.remove(), 5000);
+
+    toast(`${online} online, ${offline} offline`, 'ok');
+  } catch(e) {
+    toast('Ошибка опроса: ' + e.message, 'err');
+    progEl?.remove();
+  } finally {
+    setBtnLoad('btn-oxd-dups-check', false, '📡 Опросить состояние');
+  }
+}
+
+async function oxdDeleteDup(cname, olt_name, onu_iface, sn) {
+  // Route through batch delete (one write per OLT)
+  if(!confirm(`Удалить ${sn} с ${cname} (${onu_iface})?\nИзменения будут сохранены на OLT.`)) return;
+  try {
+    const res = await POST('/oxidized/duplicates/delete', {items: [{olt_name, onu_iface}]});
+    const ok = (res.results || []).find(r => r.ok);
+    if(ok) {
+      toast(`Удалено: ${onu_iface} с ${cname}`, 'ok');
+      _oxdDupsData = _oxdDupsData.map(d => ({
+        ...d,
+        locations: d.locations.filter(l => !(l.olt_name === olt_name && l.onu_iface === onu_iface))
+      })).filter(d => d.locations.length > 1);
+      oxdRenderDups(_oxdLastStatusMap);
+      if(!_oxdDupsData.length) {
+        document.getElementById('oxd-dups-tbody').innerHTML =
+          `<tr><td colspan="4"><div class="empty"><div class="ei">✅</div>Дублей не найдено</div></td></tr>`;
+        hide('btn-oxd-dups-check');
+      }
+    } else {
+      toast('Ошибка: ' + ((res.results||[])[0]?.error || 'неизвестно'), 'err');
+    }
+  } catch(e) {
+    toast('Ошибка удаления: ' + e.message, 'err');
+  }
+}
+
+async function oxdSync(force = false) {
+  const btn = document.getElementById('btn-oxd-sync-cfg') || document.getElementById('btn-oxd-sync');
+  setBtnLoad(btn?.id || 'btn-oxd-sync-cfg', true, '⏳ Синхронизация...');
+  const res = document.getElementById('oxd-sync-result');
+  res?.classList.remove('h');
+  if(res) res.innerHTML = '⏳ Подключаемся к Oxidized...';
+
+  try {
+    // Save only oxidized fields (url/model) without touching other settings
+    // This avoids overwriting auto_sync if the checkbox isn't currently visible
+    const urlField = document.getElementById('c-oxd-url');
+    if(urlField?.value?.trim() && S.settings) {
+      S.settings.oxidized = {
+        ...(S.settings.oxidized || {}),
+        url:   urlField.value.trim(),
+        model: (document.getElementById('c-oxd-model')?.value || 'ZTEOLT, ZTEOLT620').trim(),
+        // Preserve auto_sync — read from checkbox if visible, else from S.settings
+        auto_sync: document.getElementById('c-oxd-auto')?.checked
+                   ?? S.settings.oxidized?.auto_sync ?? false,
+        auto_sync_interval: parseInt(document.getElementById('c-oxd-interval')?.value)
+                            || S.settings.oxidized?.auto_sync_interval || 3600,
+      };
+      await POST('/settings', S.settings);
+    }
+    const d = await POST('/oxidized/sync', {force});
+    const msg = `✅ Обновлено: ${d.updated}, пропущено: ${d.skipped}, ошибок: ${d.errors}`;
+    if(res) res.innerHTML = msg + (d.errors
+      ? `<br><span style="color:var(--err)">${d.details.filter(x=>x.error).map(x=>E(x.olt)+': '+E(x.error)).join('<br>')}</span>`
+      : '');
+    toast(msg, d.errors ? 'warn' : 'ok');
+    await oxdInit();  // refresh stats
+  } catch(e) {
+    if(res) res.innerHTML = `<span style="color:var(--err)">❌ ${E(e.message)}</span>`;
+    toast('Ошибка: ' + e.message, 'err');
+  } finally {
+    setBtnLoad(btn?.id || 'btn-oxd-sync-cfg', false, '🔄 Синхронизировать');
+  }
+}
+
+// Render Oxidized settings in cfgTab
+function renderOxdCfg() {
+  const oxd = S.settings?.oxidized || {};
+  gv2('c-oxd-url',   oxd.url   || '');
+  gv2('c-oxd-model', oxd.model || 'ZTEOLT, ZTEOLT620');
+}
+
+// Oxidized fields now integrated directly into renderCfg() and cfgSave()
+
+async function oxdSyncIPs() {
+  if(!confirm('Обновить IP всех OLT из Oxidized nodes.json?\n\nIP будет взят из Oxidized — пулы соединений для изменённых OLT будут пересозданы.')) return;
+  try {
+    const d = await POST('/oxidized/sync_ips', {});
+    if(d.error) { toast('Ошибка: ' + d.error, 'err'); return; }
+    const upd = d.updated || [];
+    if(!upd.length) {
+      toast(`IP не изменился ни у одного OLT (проверено ${d.total_olts}, в Oxidized ${d.total_oxd})`, 'warn');
+      return;
+    }
+    const lines = upd.map(u => `${u.name}: ${u.old_ip} → ${u.new_ip}`).join('\n');
+    toast(`Обновлено IP: ${upd.length}\n${lines}`, 'ok', 8000);
+    // Reload settings so UI shows new IPs
+    await loadSettings();
+  } catch(e) { toast('Ошибка: ' + e.message, 'err'); }
+}
+
+// ════════════════════════════════════
+// UNCFG ONU NOTIFICATION
+// ════════════════════════════════════
+
+// Track previously seen uncfg SNs to detect new ones
+const _seenUncfg = new Set();
+
+function _notifyNewUncfg(results) {
+  if (!results || typeof results !== 'object') return;
+
+  // Check user pref — from S.settings or localStorage fallback
+  const notifyEnabled = S.settings?.user_prefs?.notify_uncfg
+    || localStorage.getItem('notify_uncfg') === 'true';
+  if (!notifyEnabled) return;
+
+  const newOnus = [];
+  for (const [olt, data] of Object.entries(results)) {
+    for (const r of (data.rogues || [])) {
+      const key = `${olt}:${r.sn}`;
+      if (!_seenUncfg.has(key)) {
+        _seenUncfg.add(key);
+        newOnus.push({olt, ...r});
+      }
+    }
+  }
+  if (!newOnus.length) return;
+
+  const msg = newOnus.length === 1
+    ? `📡 Незарег. ONU: ${newOnus[0].sn} на ${newOnus[0].olt}`
+    : `📡 Новых незарег. ONU: ${newOnus.length}`;
+
+  toast(msg, 'warn');
+
+  if (!('Notification' in window)) return;
+
+  if (Notification.permission === 'granted') {
+    new Notification('OLT Manager — Unconfigured ONU', {
+      body: newOnus.map(o => `${o.olt}: ${o.sn} (${o.port||'—'})`).join('\n'),
+      icon: '/static/favicon.ico',
+      requireInteraction: false,
+    });
+  } else if (Notification.permission === 'default') {
+    // Permission not yet requested — ask now and send if granted
+    Notification.requestPermission().then(perm => {
+      if (perm === 'granted') {
+        new Notification('OLT Manager — Unconfigured ONU', {
+          body: newOnus.map(o => `${o.olt}: ${o.sn} (${o.port||'—'})`).join('\n'),
+          icon: '/static/favicon.ico',
+        });
+      }
+    });
+  }
+  // If 'denied' — only toast, no browser notification
+}
+
+// ════════════════════════════════════
+// BAD SIGNAL NOTIFICATION
+// ════════════════════════════════════
+
+function _notifyBadSignal(d) {
+  const atten = d.atten?.toFixed(1) ?? '?';
+  const sn    = d.sn ? ` | SN: ${d.sn}` : '';
+
+  // 1. In-app toast (always)
+  toast(`⚠️ Плохой сигнал: ${d.olt} ${d.onu} затухание ↓${atten} dB${sn}`, 'err');
+
+  // 2. Browser notification (if permitted and tab not focused)
+  if('Notification' in window) {
+    if(Notification.permission === 'granted') {
+      _sendBrowserNotification(d, atten, sn);
+    } else if(Notification.permission === 'default') {
+      Notification.requestPermission().then(perm => {
+        if(perm === 'granted') _sendBrowserNotification(d, atten, sn);
+      });
+    }
+    // 'denied' — only toast
+  }
+}
+
+function _sendBrowserNotification(d, atten, sn) {
+  const title = `⚠️ Плохой сигнал — ${d.olt}`;
+  const body  = `${d.onu}${sn}\nЗатухание ↓ (OLT→ONU): ${atten} dB`;
+  const n = new Notification(title, {
+    body,
+    icon: '/static/favicon.ico',
+    tag:  `bad-signal-${d.onu}`,  // same ONU replaces previous notification
+    requireInteraction: true,     // stays until dismissed
+  });
+  // Click → open diag for this ONU
+  n.onclick = () => {
+    window.focus();
+    nav('diag', document.querySelector('.ni[onclick*="diag"]'));
+    document.getElementById('d-olt').value = d.olt;
+    gv2('d-olt-search', d.olt);
+    gv2('d-onu', d.onu);
+    S.diagOlt = d.olt; S.diagOnu = d.onu;
+    toast(`Диагностика: ${d.olt} / ${d.onu}`, 'ok');
+    n.close();
+  };
+}
+
+// ════════════════════════════════════
+// SNMP DIAG
+// ════════════════════════════════════
+
+function _snmpOlt() {
+  const olt = S.diagOlt || document.getElementById('d-olt')?.value || '';
+  if(!olt) { toast('Выберите OLT', 'warn'); return null; }
+  document.getElementById('snmp-host').textContent = olt;
+  return olt;
+}
+
+function _fmtBps(bps) {
+  if(bps == null) return '—';
+  if(bps >= 1e9) return (bps/1e9).toFixed(2) + ' Gbps';
+  if(bps >= 1e6) return (bps/1e6).toFixed(1) + ' Mbps';
+  if(bps >= 1e3) return (bps/1e3).toFixed(0) + ' Kbps';
+  return bps + ' bps';
+}
+
+function _statusBadge(st) {
+  return st === 'up'
+    ? '<span class="badge bok2">up</span>'
+    : '<span class="badge berr2">down</span>';
+}
+
+async function snmpSysInfo() {
+  const olt = _snmpOlt(); if(!olt) return;
+  setBtnLoad('btn-snmp-sys', true, '🖥 Системная информация');
+  const card = document.getElementById('snmp-sysinfo-card');
+  card.classList.remove('h');
+  card.innerHTML = '⏳ Запрос...';
+  try {
+    const d = await POST('/diag/snmp/sysinfo', {olt});
+    if(d.error) { card.innerHTML = `<span style="color:var(--err)">❌ ${E(d.error)}</span>`; return; }
+    card.innerHTML = `
+      <div class="fr" style="flex-wrap:wrap;gap:12px 24px">
+        <div><span style="color:var(--txt3)">Имя:</span> <b>${E(d.name||'—')}</b></div>
+        <div><span style="color:var(--txt3)">Uptime:</span> <b>${E(d.uptime_str||'—')}</b></div>
+        <div><span style="color:var(--txt3)">Контакт:</span> ${E(d.contact||'—')}</div>
+        <div><span style="color:var(--txt3)">Расположение:</span> ${E(d.location||'—')}</div>
+      </div>
+      <div style="margin-top:6px;color:var(--txt3);font-size:10px">${E(d.descr||'')}</div>`;
+  } catch(e) {
+    card.innerHTML = `<span style="color:var(--err)">Ошибка: ${E(e.message)}</span>`;
+  } finally {
+    setBtnLoad('btn-snmp-sys', false, '🖥 Системная информация');
+  }
+}
+
+async function snmpInterfaces() {
+  const olt = _snmpOlt(); if(!olt) return;
+  const interval = parseFloat(document.getElementById('snmp-interval')?.value || 5);
+  setBtnLoad('btn-snmp-ifaces', true, `⏳ Опрос ${interval}с...`);
+  const wrap = document.getElementById('snmp-ifaces-wrap');
+  wrap.classList.remove('h');
+  document.getElementById('snmp-ifaces-tbody').innerHTML =
+    `<tr><td colspan="8" style="text-align:center;color:var(--txt3)">
+       ⏳ Два SNMP-опроса с интервалом ${interval}с — ждите...
+     </td></tr>`;
+  try {
+    const d = await POST('/diag/snmp/interfaces', {olt, interval});
+    const ifaces = d.interfaces || [];
+    if(!ifaces.length) {
+      document.getElementById('snmp-ifaces-tbody').innerHTML =
+        '<tr><td colspan="8"><div class="empty"><div class="ei">📡</div>Нет данных</div></td></tr>';
+      return;
+    }
+    document.getElementById('snmp-ifaces-tbody').innerHTML = ifaces.map(i => {
+      const ip = i.in_pct, op = i.out_pct;
+      const ic = !ip ? 'var(--txt2)' : ip > 80 ? 'var(--err)' : ip > 50 ? 'var(--warn)' : 'var(--ok)';
+      const oc = !op ? 'var(--txt2)' : op > 80 ? 'var(--err)' : op > 50 ? 'var(--warn)' : 'var(--ok)';
+      const pct = v => v != null ? v + '%' : '—';
+      return `<tr>
+        <td class="mono" style="font-size:10px;white-space:nowrap">${E(i.name||i.descr||'#'+i.index)}</td>
+        <td style="font-size:10px;color:var(--txt3);max-width:150px;overflow:hidden;
+            text-overflow:ellipsis;white-space:nowrap"
+            title="${E(i.alias||i.descr||'')}">${E(i.alias||i.descr||'')}</td>
+        <td>${_statusBadge(i.status)}</td>
+        <td style="font-size:10px;white-space:nowrap">${i.speed_mbps ? i.speed_mbps+' Mb' : '—'}</td>
+        <td style="font-size:11px;color:${ic};white-space:nowrap">${_fmtBps(i.in_bps)}</td>
+        <td style="font-size:10px;color:${ic}">${pct(ip)}</td>
+        <td style="font-size:11px;color:${oc};white-space:nowrap">${_fmtBps(i.out_bps)}</td>
+        <td style="font-size:10px;color:${oc}">${pct(op)}</td>
+      </tr>`;
+    }).join('');
+    const active = ifaces.filter(i => i.in_bps > 0 || i.out_bps > 0).length;
+    toast(`${ifaces.length} интерфейсов, активных: ${active}`, 'ok');
+  } catch(e) {
+    toast('Ошибка SNMP: ' + e.message, 'err');
+  } finally {
+    setBtnLoad('btn-snmp-ifaces', false, '📊 Интерфейсы + трафик');
+  }
+}
+
+
+// ════════════════════════════════════
+// SNMP OID DEBUG WALK
+// ════════════════════════════════════
+
+async function snmpWalkDebug() {
+  const olt = _snmpOlt(); if(!olt) return;
+  const oid = gv('snmp-debug-oid').trim();
+  if(!oid) { toast('Введите OID', 'warn'); return; }
+
+  setBtnLoad('btn-snmp-walk', true, '🔍 Walk');
+  const res = document.getElementById('snmp-walk-result');
+  res.classList.remove('h');
+  res.textContent = '⏳ Запрос...';
+
+  try {
+    const d = await POST('/diag/snmp/walk_debug', {olt, oid});
+    if(d.error) { res.textContent = '❌ ' + d.error; return; }
+
+    if(!d.rows?.length) {
+      res.textContent = `Нет данных для OID ${d.oid} на ${d.host}`;
+      return;
+    }
+
+    res.innerHTML = `<div style="color:var(--txt3);margin-bottom:4px">
+      ${d.host} — OID ${E(d.oid)} — строк: ${d.count}
+    </div>` + d.rows.map(r =>
+      `<div style="margin-bottom:2px">
+        <span style="color:var(--acc)">.${E(r.suffix)}</span>
+        <span style="color:var(--txt2);margin-left:8px">${E(r.value)}</span>
+      </div>`
+    ).join('');
+  } catch(e) {
+    res.textContent = '❌ ' + e.message;
+  } finally {
+    setBtnLoad('btn-snmp-walk', false, '🔍 Walk');
+  }
+}
+
+// ════════════════════════════════════
+// ADDRESS BOOK
+// ════════════════════════════════════
+
+let _addrAutoFixData = null;
+
+async function addrAutoFixCheck() {
+  const raw    = document.getElementById('addr-autofix-logins').value;
+  const logins = raw.split('\n').map(l => l.trim()).filter(Boolean);
+  if(!logins.length) { toast('Введите логины','warn'); return; }
+
+  const st  = document.getElementById('addr-autofix-status');
+  const btn = document.getElementById('btn-autofix-check');
+  btn.disabled = true; btn.textContent = '⏳';
+  st.innerHTML = `Проверяем ${logins.length} логинов... <span id="autofix-prog">0/${logins.length}</span>`;
+  document.getElementById('btn-autofix-apply').classList.add('h');
+  _addrAutoFixData = null;
+
+  try {
+    // Use POST + fetch streaming to avoid logins in URL (nginx logs)
+    const resp = await fetch('/api/address/autofix_progress', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'},
+      body: JSON.stringify({logins, apply: false})
+    });
+    if(!resp.ok) throw new Error('HTTP ' + resp.status);
+
+    const reader  = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    while(true) {
+      const {done, value} = await reader.read();
+      if(done) break;
+      buf += decoder.decode(value, {stream: true});
+      const lines = buf.split('\n\n');
+      buf = lines.pop();
+      for(const line of lines) {
+        if(!line.startsWith('data: ')) continue;
+        const d = JSON.parse(line.slice(6));
+        if(d.error) throw new Error(d.error);
+        if(d.progress !== undefined) {
+          const pg = document.getElementById('autofix-prog');
+          if(pg) pg.textContent = d.progress + '/' + d.total + ' (найдено: ' + d.fixes + ')';
+        }
+        if(d.done) {
+          const fixes = d.fixes || [];
+          let msg = `Найдено расхождений: <b>${fixes.length}</b>`;
+          if(d.not_bras?.length) msg += ` | Нет на BRAS: ${d.not_bras.length}`;
+          if(d.not_addr?.length) msg += ` | Нет в справочнике: ${d.not_addr.length}`;
+          if(fixes.length) {
+            msg += '<br><br>' + fixes.map(f =>
+              `<span style="color:var(--txt3)">${f.login}:</span> ` +
+              `<span style="color:var(--err)">${f.old_sn}</span> → ` +
+              `<span style="color:var(--ok)">${f.new_sn}</span>`
+            ).join('<br>');
+            _addrAutoFixData = {logins};
+            document.getElementById('btn-autofix-apply').classList.remove('h');
+          }
+          st.innerHTML = msg;
+        }
+      }
+    }
+  } catch(e) {
+    st.textContent = '❌ ' + e.message;
+  } finally {
+    btn.disabled = false; btn.textContent = '🔍 Проверить';
+  }
+}
+
+
+async function addrAutoFixApply() {
+  if(!_addrAutoFixData) return;
+  const {logins} = _addrAutoFixData;
+  const btn = document.getElementById('btn-autofix-apply');
+  btn.disabled = true; btn.textContent = '⏳';
+  const st = document.getElementById('addr-autofix-status');
+  try {
+    const resp2 = await fetch('/api/address/autofix_progress', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({logins, apply: true})});
+    // Read full SSE stream and get last done event
+    const reader = resp2.body.getReader(); const dec = new TextDecoder(); let buf2='', d=null;
+    while(true){const{done,value}=await reader.read(); if(done)break; buf2+=dec.decode(value,{stream:true}); const parts=buf2.split('\n\n'); buf2=parts.pop(); for(const p of parts){if(!p.startsWith('data: '))continue; const ev=JSON.parse(p.slice(6)); if(ev.done)d=ev;}}
+    if(!d || d.error) { st.textContent = '❌ ' + (d?.error || 'Нет ответа'); return; }
+    st.innerHTML = `✅ Исправлено: <b>${d.fixed}</b>${d.errors?.length ? `, ошибок: ${d.errors.length}` : ''}`;
+    document.getElementById('btn-autofix-apply').classList.add('h');
+    _addrAutoFixData = null;
+    toast(`Исправлено ${d.fixed} серийников`, 'ok');
+  } finally {
+    btn.disabled = false; btn.textContent = '✅ Применить';
+  }
+}
+
+async function brasAddrBook(i) {
+  const s = window._sessions?.[i];
+  if(!s) return;
+  const login     = s.username || '';
+  const cpe       = (s.cpe || '').toUpperCase();
+  const circuitId = s.hardware || s.circuit_id || '';
+
+  document.getElementById('bras-addr-info').innerHTML =
+    `Логин: <b>${E(login)}</b>` +
+    (cpe ? ` &nbsp;|&nbsp; CPE: <b class="mono">${E(cpe)}</b>` : '') +
+    (circuitId ? ` &nbsp;|&nbsp; <span style="color:var(--txt3);font-size:10px">${E(circuitId)}</span>` : '');
+  gv2('bras-addr-login',   login);
+  gv2('bras-addr-sn',      cpe);   // CPE = correct SN from BRAS
+  gv2('bras-addr-address', '');
+  gv2('bras-addr-sn-old',  '');
+  document.getElementById('bras-addr-sn-cur').textContent = '';
+  document.getElementById('bras-addr-upd-sn').classList.add('h');
+  openModal('bras-addr-modal');
+
+  // Lookup in address book — first by CPE, then by login
+  let rec = null;
+  if(cpe) {
+    try {
+      const d = await POST('/address/lookup', {sns: [cpe]});
+      if(d[cpe]) rec = {sn: cpe, ...d[cpe]};
+    } catch(e) {}
+  }
+  if(!rec && login) {
+    try {
+      const d = await fetch(`/api/address/by_login?login=${encodeURIComponent(login)}`).then(r=>r.json());
+      if(d.results?.length) rec = d.results[0];
+    } catch(e) {}
+  }
+
+  if(rec) {
+    gv2('bras-addr-address', rec.address);
+    if(rec.sn !== cpe && cpe) {
+      // Found by login with different SN — offer to update SN
+      document.getElementById('bras-addr-sn-cur').textContent = `в справочнике: ${rec.sn}`;
+      gv2('bras-addr-sn-old', rec.sn);
+      const updBtn = document.getElementById('bras-addr-upd-sn');
+      updBtn.classList.remove('h');
+      updBtn.textContent = `🔄 Заменить SN: ${rec.sn} → ${cpe}`;
+    } else {
+      document.getElementById('bras-addr-sn-cur').textContent = `в справочнике ✓`;
+    }
+  }
+}
+
+async function brasAddrUpdSn() {
+  const snOld = gv('bras-addr-sn-old').trim().toUpperCase();
+  const snNew = gv('bras-addr-sn').trim().toUpperCase();
+  const login = gv('bras-addr-login').trim();
+  const addr  = gv('bras-addr-address').trim();
+  if(!snOld || !snNew) return;
+  try {
+    await POST('/address/delete', {sn: snOld});
+    await POST('/address/update', {sn: snNew, login, address: addr});
+    // Update state so Save button won't duplicate
+    gv2('bras-addr-sn-old', snNew);
+    document.getElementById('bras-addr-sn-cur').textContent = 'в справочнике ✓';
+    document.getElementById('bras-addr-upd-sn').classList.add('h');
+    toast(`SN обновлён: ${snOld} → ${snNew}`, 'ok');
+  } catch(e) { toast('Ошибка: '+e.message, 'err'); }
+}
+
+let _brasAddrOldSn = null;
+
+async function brasAddrSave() {
+  const sn      = gv('bras-addr-sn').trim().toUpperCase();
+  const login   = gv('bras-addr-login').trim();
+  const address = gv('bras-addr-address').trim();
+  const snOld   = gv('bras-addr-sn-old').trim().toUpperCase();
+  if(!sn) { toast('Введите SN','warn'); return; }
+  try {
+    // snOld is updated by brasAddrUpdSn to snNew after replacement
+    // so if snOld===sn, the replacement already happened — just update address
+    if(snOld && snOld !== sn) {
+      await POST('/address/delete', {sn: snOld});
+    }
+    await POST('/address/update', {sn, login, address});
+    closeModal('bras-addr-modal');
+    toast(`Сохранено: ${sn}`, 'ok');
+  } catch(e) { toast('Ошибка: '+e.message, 'err'); }
+}
+
+
+
+
+async function addrBookLoad() {
+  try {
+    const d = await GET('/address/stats');
+    const txt = d.total
+      ? `${d.total} записей, обновлено: ${d.updated_at||'—'}${d.last_msg_id ? `, последний msg_id: ${d.last_msg_id}` : ''}`
+      : 'Пусто — загрузите telegram.json';
+    ['addr-stats', 'addr-stats-cfg'].forEach(id => {
+      const el = document.getElementById(id);
+      if(el) el.textContent = txt;
+    });
+    // If search field has value — trigger search immediately
+    // Import button: available for all users (non-admins get incremental only)
+    const importBtn = document.getElementById('addr-import-btn');
+    if(importBtn) importBtn.classList.remove('h');
+    // Full reset checkbox: admin only
+    const fullWrap = document.getElementById('addr-import-full-wrap');
+    if(fullWrap) fullWrap.classList.toggle('h', S.role !== 'admin');
+    const q = document.getElementById('addr-search')?.value?.trim();
+    if(q && q.length >= 1) {
+      addrSearch(q);
+    } else if(d.total > 0) {
+      const r = await GET('/address/list?limit=50');
+      _renderAddrTable(r.results || []);
+      hide('addr-results-card');
+      show('addr-list-wrap');
+    }
+  } catch(e) {}
+}
+
+function _renderAddrTable(rows) {
+  const tbody = document.getElementById('addr-tbody');
+  if(!tbody) return;
+  if(!rows.length) {
+    tbody.innerHTML = '<tr><td colspan=4 style="color:var(--txt3)">Ничего не найдено</td></tr>';
+    return;
+  }
+  tbody.innerHTML = rows.map(r => {
+    const brasBtn = r.login
+      ? `<button class="btn bg bsm bic" title="Найти на BRAS" onclick="addrGoToBras('${E(r.login)}')">🌐</button>`
+      : '';
+    const oxdBtn  = `<button class="btn bg bsm bic" title="Найти в Oxidized" onclick="addrGoToOxd('${E(r.sn)}')">🔍</button>`;
+    const editBtn = `<button class="btn bg bsm bic" title="Редактировать" onclick="addrEditOpen(this)" data-sn="${E(r.sn)}" data-login="${E(r.login)}" data-addr="${E(r.address)}">✏️</button>`;
+    return `<tr>
+      <td class="mono">${E(r.sn)}</td>
+      <td>${E(r.login)}</td>
+      <td>${E(r.address)}</td>
+      <td style="white-space:nowrap">${brasBtn} ${oxdBtn} ${editBtn}</td>
+    </tr>`;
+  }).join('');
+}
+
+let _addrEditSn = null;
+
+function addrEditOpen(elOrNull) {
+  let sn = '', login = '', address = '';
+  const isNew = !elOrNull || elOrNull === null;
+  if(!isNew) {
+    sn      = elOrNull.dataset.sn    || '';
+    login   = elOrNull.dataset.login || '';
+    address = elOrNull.dataset.addr  || '';
+  }
+  _addrEditSn = isNew ? null : sn;
+  gv2('addr-edit-sn',    sn);
+  gv2('addr-edit-login', login);
+  gv2('addr-edit-addr',  address);
+  gv2('addr-edit-sn-old', sn);  // remember original SN for update
+  document.getElementById('addr-edit-del').classList.toggle('h', isNew);
+  document.getElementById('addr-edit-sn').readOnly = false;  // always editable
+  openModal('addr-edit-modal');
+}
+
+async function addrEditSave() {
+  const sn      = gv('addr-edit-sn').trim().toUpperCase();
+  const snOld   = gv('addr-edit-sn-old').trim().toUpperCase();
+  const login   = gv('addr-edit-login').trim();
+  const address = gv('addr-edit-addr').trim();
+  if(!sn) { toast('Введите SN','warn'); return; }
+  try {
+    // If SN changed — delete old record first
+    if(snOld && snOld !== sn) {
+      await POST('/address/delete', {sn: snOld});
+    }
+    await POST('/address/update', {sn, login, address});
+    closeModal('addr-edit-modal');
+    toast('Сохранено','ok');
+    const q = document.getElementById('addr-search')?.value?.trim();
+    if(q?.length >= 1) addrSearch(q);
+    else addrBookLoad();
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+async function addrEditDelete() {
+  if(!_addrEditSn) return;
+  if(!confirm(`Удалить ${_addrEditSn}?`)) return;
+  try {
+    await POST('/address/delete', {sn: _addrEditSn});
+    closeModal('addr-edit-modal');
+    toast('Удалено','ok');
+    const q = document.getElementById('addr-search')?.value?.trim();
+    if(q?.length >= 1) addrSearch(q);
+    else addrBookLoad();
+  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+}
+
+function addrGoToBras(login) {
+  nav('bras', document.querySelector('.ni[onclick*="bras"]'));
+  document.getElementById('bq').value = login;
+  brasSearch();
+}
+
+function addrGoToOxd(sn) {
+  nav('oxd', document.querySelector('.ni[onclick*="oxd"]'));
+  gv2('oxd-sn-q', sn);
+  oxdSearch();
+}
+
+async function addrImport(input, full=false) {
+  const file = input.files[0];
+  if(!file) return;
+  const st = document.getElementById('addr-import-status');
+  st.textContent = '⏳ Парсинг и загрузка...';
+  const fd = new FormData();
+  fd.append('file', file);
+  if(full) fd.append('full', '1');
+  try {
+    const r = await fetch('/api/address/import', {method:'POST', body: fd, headers: {'X-Requested-With':'XMLHttpRequest'}});
+    let d;
+    try { d = await r.json(); } catch(e) {
+      st.textContent = `❌ Сервер вернул ошибку (${r.status})`;
+      return;
+    }
+    if(d.error) { st.textContent = '❌ ' + d.error; return; }
+    const mode = d.incremental ? `инкрементально (с msg_id ${d.since_id})` : 'полностью';
+    st.textContent = `✅ Импортировано ${d.count} записей ${mode}, новый msg_id: ${d.max_id}`;
+    addrBookLoad();
+    toast(`Адресная книга: +${d.count} записей`, 'ok');
+  } catch(e) { st.textContent = '❌ ' + e.message; }
+  input.value = '';
+}
+
+let _addrSearchTimer = null;
+function addrSearch(q) {
+  clearTimeout(_addrSearchTimer);
+  if(q.length < 1) { addrBookLoad(); return; }
+  _addrSearchTimer = setTimeout(async () => {
+    try {
+      const d = await fetch(`/api/address/search?q=${encodeURIComponent(q)}`).then(r=>r.json());
+      // Show search results, hide main list
+      const searchTbody = document.getElementById('addr-search-tbody');
+      const searchCard  = document.getElementById('addr-results-card');
+      if(searchTbody) {
+        const rows = d.results || [];
+        searchTbody.innerHTML = rows.length
+          ? rows.map(r => {
+              const brasBtn = r.login
+                ? `<button class="btn bg bsm bic" title="Найти на BRAS" onclick="addrGoToBras('${E(r.login)}')">🌐</button>`
+                : '';
+              const oxdBtn = `<button class="btn bg bsm bic" title="Найти в Oxidized" onclick="addrGoToOxd('${E(r.sn)}')">🔍</button>`;
+              const editBtn = `<button class="btn bg bsm bic" title="Редактировать" onclick="addrEditOpen(this)"
+                data-sn="${E(r.sn)}" data-login="${E(r.login)}" data-addr="${E(r.address)}">✏️</button>`;
+              return `<tr>
+                <td class="mono">${E(r.sn)}</td>
+                <td>${E(r.login)}</td>
+                <td>${E(r.address)}</td>
+                <td style="white-space:nowrap">${brasBtn} ${oxdBtn} ${editBtn}</td>
+              </tr>`;
+            }).join('')
+          : `<tr><td colspan=4 style="color:var(--txt3)">Ничего не найдено</td></tr>`;
+      }
+      show('addr-results-card');
+      hide('addr-list-wrap');
+    } catch(e) {}
+  }, 350);
+}
+
+function addrSearchFromBras(q) {
+  nav('addr', document.querySelector('.ni[onclick*="addr"]'));
+  const el = document.getElementById('addr-search');
+  if(el) { el.value = q; addrSearch(q); }
+}
+
+function addrSearchDebounced() {
+  const q = document.getElementById('addr-search')?.value?.trim() || '';
+  clearTimeout(window._addrSearchTimer);
+  window._addrSearchTimer = setTimeout(() => addrSearch(q), 300);
+}
+
+function addrImportModal() { openModal('addr-import-modal'); }
+function addrAutoFixModal() { openModal('addr-autofix-modal'); }
+
+
+// ─── ESB Batch MAC Search ─────────────────────────────────────────────────────
+
+let _esbBatchResults = [];
+
+async function esbBatchSearch() {
+  const raw = document.getElementById('esb-batch-input')?.value || '';
+  const macs = raw.split('\n').map(s => s.trim()).filter(Boolean);
+  if(!macs.length) { toast('Введите MAC-адреса','warn'); return; }
+
+  setBtnLoad('btn-esb-batch', true, '🔍 Найти');
+  hide('esb-batch-result');
+  hide('btn-esb-batch-copy');
+
+  try {
+    const d = await POST('/esb/batch', {macs});
+    _esbBatchResults = d.results || [];
+
+    const lines = _esbBatchResults.map(r => {
+      if(!r.found) return `${r.mac.padEnd(17)}  —  не найден${r.error ? ' ('+r.error+')' : ''}`;
+      const onus = (r.port && r.llid) ? `gpon-onu_${r.port}:${r.llid}` : '';
+      const loginCol = r.lk_login
+        ? `${r.lk_login} (${r.pppoe || '—'})`
+        : (r.pppoe || '—');
+      return [
+        r.mac.padEnd(17),
+        loginCol.padEnd(30),
+        (r.olt || '').padEnd(18),
+        onus,
+      ].join('  ').trimEnd();
+    });
+
+    document.getElementById('esb-batch-table').textContent = lines.join('\n');
+    document.getElementById('esb-batch-stats').textContent =
+      `найдено ${d.found} из ${d.total}`;
+    show('esb-batch-result');
+    if(d.found) show('btn-esb-batch-copy');
+  } catch(e) {
+    toast('Ошибка: ' + e.message, 'err');
+  } finally {
+    setBtnLoad('btn-esb-batch', false, '🔍 Найти');
+  }
+}
+
+function esbBatchCopy() {
+  const logins = _esbBatchResults
+    .filter(r => r.found && r.login)
+    .map(r => r.lk_login || r.pppoe || r.login);
+  if(!logins.length) { toast('Нет логинов','warn'); return; }
+  cpText(logins.join('\n'));
+  toast('Скопировано логинов: ' + logins.length, 'ok');
+}
+
+// ─── ESB Multi-record sort ───────────────────────────────────────────────────
+
+let _esbMultiRecords = [];
+let _esbMultiSort    = {col: 'User_Name', asc: true};
+
+function esbMultiRender() {
+  const {col, asc} = _esbMultiSort;
+  const colKey = {login:'User_Name', sn:'onusn', olt:'_olt_real', onu:'_iface'}[col] || col;
+  const sorted = [..._esbMultiRecords].sort((a, b) => {
+    const av = (colKey === '_iface' ? a._iface : (a[colKey]||'') ).toLowerCase();
+    const bv = (colKey === '_iface' ? b._iface : (b[colKey]||'') ).toLowerCase();
+    return asc ? av.localeCompare(bv) : bv.localeCompare(av);
+  });
+  const arrow = asc ? '↑' : '↓';
+  const th = (key, label) => {
+    const active = col === key;
+    return `<th style="padding:2px 6px;text-align:left;cursor:pointer;user-select:none;${active?'color:var(--acc)':''}"
+      onclick="esbMultiSortBy('${key}')">${label}${active?' '+arrow:''}</th>`;
+  };
+  const rows = sorted.map(r => {
+    const rOlt   = r._olt_real || r.olt || '';
+    const rIface = r._iface || '';
+    const rLogin = r.User_Name || '';
+    const rSn    = r.onusn || '';
+    let btns = '';
+    if(rIface && rOlt)
+      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
+        onclick="nav('diag',document.querySelector('.ni[onclick*=diag]'));
+        setTimeout(()=>{ diagOltSelect('${E(rOlt)}','${E(rOlt)}'); gv2('d-onu','${E(rIface)}'); setTimeout(diagRun,300); },200)">🔍</button>`;
+    if(rLogin)
+      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
+        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${E(rLogin)}');brasSearch()">🌐</button>`;
+    if(rSn)
+      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
+        onclick="cpText('${E(rSn)}')">📋SN</button>`;
+    if(rIface)
+      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
+        onclick="cpText('${E(rIface)}')">📋ONU</button>`;
+    return `<tr style="border-top:1px solid var(--brd)">
+      <td style="padding:3px 6px">${E(rLogin||'—')}</td>
+      <td style="padding:3px 6px">${E(rSn||'—')}</td>
+      <td style="padding:3px 6px">${E(rOlt||'—')}</td>
+      <td style="padding:3px 6px">${E(rIface||'—')}</td>
+      <td style="padding:3px 4px;white-space:nowrap">${btns}</td>
+    </tr>`;
+  }).join('');
+  document.getElementById('esb-result-grid').innerHTML =
+    `<div class="dk" style="grid-column:1/-1;color:var(--acc);margin-bottom:4px">Найдено записей: ${_esbMultiRecords.length}</div>` +
+    `<div style="grid-column:1/-1"><table style="font-size:11px;border-collapse:collapse;width:100%">` +
+    `<tr style="color:var(--txt3)">${th('login','ЛОГИН')}${th('sn','SN')}${th('olt','OLT')}${th('onu','ONU')}<th></th></tr>` +
+    rows + `</table></div>`;
+}
+
+function esbMultiSortBy(col) {
+  if(_esbMultiSort.col === col) _esbMultiSort.asc = !_esbMultiSort.asc;
+  else { _esbMultiSort.col = col; _esbMultiSort.asc = true; }
+  esbMultiRender();
+}
+
+// ─── ESB Search ───────────────────────────────────────────────────────────────
+
+async function esbSearch(force=false) {
+  const q = document.getElementById('esb-q')?.value?.trim();
+  if(!q) { toast('Введите логин или серийный номер','warn'); return; }
+
+  setBtnLoad('btn-esb-search', true, '🔍 Найти');
+  hide('esb-result-card'); hide('esb-error-card');
+
+  try {
+    const url = `/esb/search?q=${encodeURIComponent(q)}` + (force ? '&force=1' : '');
+    const d = await GET(url);
+
+    if(!d.found) {
+      const hint = d.hint ? `\n${d.hint}` : '';
+      document.getElementById('esb-error-text').textContent = `Абонент не найден: ${q}${hint}`;
+      show('esb-error-card'); return;
+    }
+
+    const data = d.data || {};
+    const bras = data._bras || null;
+    const addr = data._address || null;
+    const onuIface = (data.port && data.llid) ? `gpon-onu_${data.port}:${data.llid}` : '—';
+
+    // Multiple records — sortable table
+    if(d.count > 1 && d.all) {
+      _esbMultiRecords = d.all.map(r => ({
+        ...r,
+        _iface: (r.port && r.llid) ? `gpon-onu_${r.port}:${r.llid}` : '',
+        _olt_real: r._olt_real || r.olt || '',
+      }));
+      _esbMultiSort = {col: 'login', asc: true};
+      document.getElementById('esb-result-card').style.maxWidth = '';
+      esbMultiRender();
+    } else {
+      const fields = [
+        ['Логин',        data.User_Name || '—'],
+        ['ONU SN',       data.onusn     || '—'],
+        ['OLT',          data._olt_real || data.olt || '—'],
+        ['ONU',          onuIface],
+        ['Адрес',        addr?.address  || '—'],
+        ['Получен',      data.recv_date ? new Date(data.recv_date).toLocaleString('ru') : '—'],
+        ['Обновлён',     data.last_update_date ? new Date(data.last_update_date).toLocaleString('ru') : '—'],
+        ['Источник',     (d.cached ? '📦 кэш' : '') + (d.source || '—')],
+      ];
+      document.getElementById('esb-result-card').style.maxWidth = '500px';
+      document.getElementById('esb-result-grid').innerHTML =
+        fields.map(([k,v]) => `<div class="dk">${E(k)}</div><div class="dv">${E(String(v))}</div>`).join('');
+    }
+
+    // Cache badge
+    d.cached ? show('esb-cache-badge') : hide('esb-cache-badge');
+
+    // BRAS block hidden — use BRAS button to look up session
+    hide('esb-bras-wrap');
+
+    // Action buttons — only for single record mode
+    let actions = '';
+    if(!(d.count > 1 && d.all)) {
+      const sn      = data.onusn || '';
+      const login   = data.User_Name || '';
+      const olt     = data._olt_real || data.olt || '';
+      const llid    = data.llid || '';
+      const onuAddr = (data.port && llid) ? `gpon-onu_${data.port}:${llid}` : '';
+      if(onuAddr && olt) {
+        actions += `<button class="btn bg bsm"
+          onclick="nav('diag',document.querySelector('.ni[onclick*=diag]'));
+          setTimeout(()=>{ diagOltSelect('${E(olt)}','${E(olt)}'); gv2('d-onu','${E(onuAddr)}'); setTimeout(diagRun, 300); }, 200)">
+          🔍 Диагностика</button>`;
+      } else if(sn) {
+        actions += `<button class="btn bg bsm"
+          onclick="nav('diag',document.querySelector('.ni[onclick*=diag]'));
+          setTimeout(()=>{ gv2('d-sn','${E(sn)}'); document.getElementById('d-sn').dispatchEvent(new Event('input')); }, 150)">
+          🔍 Диагностика</button>`;
+      }
+      if(login) actions += `<button class="btn bg bsm"
+        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${E(login)}');brasSearch()">
+        🌐 BRAS</button>`;
+      if(sn) actions += `<button class="btn bg bsm" onclick="cpText('${E(sn)}')">📋 SN</button>`;
+      if(onuIface !== '—') actions += `<button class="btn bg bsm" onclick="cpText('${E(onuIface)}')">📋 ONU</button>`;
+    }
+    document.getElementById('esb-actions').innerHTML = actions;
+
+    show('esb-result-card');
+  } catch(e) {
+    document.getElementById('esb-error-text').textContent = 'Ошибка: ' + e.message;
+    show('esb-error-card');
+  } finally {
+    setBtnLoad('btn-esb-search', false, '🔍 Найти');
+  }
+}
+
+// ESB settings — load/save token
+function _esbRenderCfg(s) {
+  const token = s?.esb?.token || '';
+  // Show placeholder if token exists but masked
+  gv2('c-esb-token', token.startsWith('***') ? '' : token);
+  if(token) {
+    const inp = document.getElementById('c-esb-token');
+    if(inp) inp.placeholder = '(сохранён)';
+  }
+}
+
+function _esbCollectCfg(s) {
+  const token = gv('c-esb-token').trim();
+  if(!s.esb) s.esb = {};
+  if(token) s.esb.token = token;
+  // If empty — keep existing token (don't overwrite with empty)
+}
+
+
+// ════════════════════════════════════
+// АВАРИИ
+// ════════════════════════════════════
+let _incArchive = 0;
+const _INC_ST = {active:'🔴 Активна', partial:'🟠 Частично восстановлена', recovered:'🟢 Восстановлена',
+                 closed:'⚪ Закрыта', merged:'↳ В составе'};
+const _INC_TAG = {mass_dying_gasp:'⚡ Массовый DyingGasp', mass_los:'✂️ Массовый LOS',
+                  olt_unreachable:'📵 OLT недоступна', switch_down:'📵 Коммутатор недоступен',
+                  uplink_down:'🔌 Аплинк/коммутатор', power_outage:'⚡ Питание узла', olt_ports:'🧩 Много портов OLT', switch_ports:'🧩 Много интерфейсов коммутатора'};
+
+function _incNotify(d){
+  // Браузерное уведомление — всем подключённым пользователям (socket.io broadcast)
+  toast('🚨 '+d.text.replace(/\n/g,' · '), 'err', 20000);
+  incLoad();
+  if(!('Notification' in window)) return;
+  const show = () => {
+    try{
+      const n = new Notification('🚨 Авария #'+d.id+' — '+(d.olt||'')+' '+(d.port||''), {
+        body: d.text, tag: 'incident-'+d.id, requireInteraction: true});
+      n.onclick = () => { window.focus(); nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); n.close(); };
+    }catch(e){}
+  };
+  if(Notification.permission === 'granted') show();
+  else if(Notification.permission === 'default')
+    Notification.requestPermission().then(p => { if(p === 'granted') show(); });
+}
+// разрешение на уведомления просим при первом клике (требование браузеров)
+document.addEventListener('click', function _r(){
+  if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
+  document.removeEventListener('click', _r);
+}, {once:true});
+
+function incTab(a){
+  _incArchive = a;
+  document.getElementById('inc-tab-a').className = 'btn bsm ' + (a ? 'bg' : 'bw');
+  document.getElementById('inc-tab-h').className = 'btn bsm ' + (a ? 'bw' : 'bg');
+  incLoad();
+}
+function _incBadges(i){
+  let h = '';
+  if(i.cause_tag) h += `<span class="badge berr2">${E(_INC_TAG[i.cause_tag]||i.cause_tag)}</span> `;
+  if(i.olt_reach === 'down') h += '<span class="badge berr2">узел недоступен</span> ';
+  return h || '—';
+}
+async function incLoad(){
+  try{
+    const d = await GET('/incidents' + (_incArchive ? '?archive=1' : ''));
+    const list = d.incidents || [];
+    if(!_incArchive){
+      const b = document.getElementById('inc-badge');
+      if(b){ b.textContent = list.length; b.classList.toggle('h', !list.length); }
+    }
+    const el = document.getElementById('inc-out');
+    if(!el) return;
+    if(!list.length){ el.innerHTML = '<div class="empty"><div class="ei">✅</div>Нет аварий</div>'; return; }
+    el.innerHTML = '<div class="tw"><table><thead><tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th></tr></thead><tbody>' +
+      list.map(i => `<tr style="cursor:pointer" onclick="incOpen(${i.id})">
+        <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':(i.affected_ports.length>1?' <span class="badge">+'+(i.affected_ports.length-1)+'</span>':'')}</td>
+        <td>${E(i.started_at)}</td><td>${i.peak_stops}</td>
+        <td>${i.recovery_pct>=0 ? i.recovery_pct+'% ('+i.sessions_recovered+'/'+i.sessions_total+')' : '—'}</td>
+        <td>${_incBadges(i)}</td><td>${_INC_ST[i.status]||E(i.status)}</td></tr>`).join('') + '</tbody></table></div>';
+  }catch(e){}
+}
+async function incOpen(id){
+  const i = await GET('/incidents/'+id);
+  const sess = i.sessions || [];
+  const off = sess.filter(x => !x.recovered), on = sess.filter(x => x.recovered);
+  const snmp = i.cause ? Object.entries(i.cause.causes).map(([k,v])=>k+': '+v).join(', ') : '';
+  const term = i.terminate ? Object.entries(i.terminate).map(([k,v])=>k+': '+v).join(', ') : '';
+  const row = x => `<tr><td>${E(x.login||x.mac)}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td><td>${E(x.stopped_at)}</td><td>${E(x.started_at||'')}</td></tr>`;
+  const ev = i.rca?.evidence;
+  document.getElementById('inc-card').innerHTML = `<div class="card"><div class="ct">Авария #${i.id} — ${E(i.title)}</div>
+    <div style="font-size:12px;line-height:1.8">
+      ${_INC_ST[i.status]||E(i.status)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
+      ${i.recovery_pct>=0 ? `Восстановление: <b>${i.recovery_pct}%</b> (${i.sessions_recovered} из ${i.sessions_total} сессий)<br>` : ''}
+      ${i.cause_note ? '<b style="color:var(--err)">'+E(i.cause_note)+'</b><br>' : ''}
+      ${i.olt_reach ? 'Доступность узла: <b>'+E({up:'в сети',down:'НЕ ОТВЕЧАЕТ',unknown_olt:'OLT нет в настройках'}[i.olt_reach]||i.olt_reach)+'</b><br>' : ''}
+      ${snmp ? 'Причины отключения ONU (SNMP): '+E(snmp)+'<br>' : ''}
+      ${term ? 'Acct-Terminate-Cause: '+E(term)+'<br>' : ''}
+      ${i.enrich_error ? '<span style="color:var(--err)">'+E(i.enrich_error)+'</span><br>' : ''}
+      ${i.affected_ports.length ? 'Затронуто: '+E(i.affected_ports.join(', '))+'<br>' : ''}
+      ${i.closed_at ? 'Закрыта: '+E(i.closed_at)+' ('+E(i.closed_by)+') '+E(i.close_reason) : ''}
+    </div>
+    <div style="margin-top:8px;display:flex;gap:8px">
+      ${['active','partial','merged'].includes(i.status) ? `<button class="btn bg bsm" onclick="incRefresh(${i.id})">🔄 Обновить данные</button>` : ''}
+      ${['active','partial'].includes(i.status) ? `<button class="btn be bsm" onclick="incClose(${i.id})">Закрыть аварию</button>` : ''}
+    </div>
+    ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    ${ev && ev.syslog?.length ? `<div class="ct" style="margin-top:12px">Syslog коммутатора</div><div style="font-size:11px;font-family:monospace">${ev.syslog.map(l=>E(l.ts+' '+l.msg)).join('<br>')}</div>` : ''}
+    ${off.length ? `<div class="ct" style="margin-top:12px">Офлайн (${off.length})</div><div class="tw" style="max-height:260px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th></th></tr></thead><tbody>${off.map(row).join('')}</tbody></table></div>` : ''}
+    ${on.length ? `<div class="ct" style="margin-top:12px">Восстановились (${on.length})</div><div class="tw" style="max-height:200px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>Поднялся</th></tr></thead><tbody>${on.map(row).join('')}</tbody></table></div>` : ''}
+    ${i.logs?.length ? `<div class="ct" style="margin-top:12px">Syslog оборудования (${i.logs.length})</div><div style="font-size:11px;font-family:monospace;max-height:260px;overflow:auto">${i.logs.map(l=>E(l.ts+' '+l.host+' '+l.msg)).join('<br>')}</div>` : ''}
+  </div>`;
+  document.getElementById('inc-card').scrollIntoView({behavior:'smooth'});
+}
+async function incRefresh(id){
+  toast('Обновляю…','ok');
+  try{ await POST('/incidents/'+id+'/refresh', {}); await incOpen(id); incLoad(); }
+  catch(e){ toast(e.message||'Ошибка','err'); }
+}
+async function incClose(id){
+  const reason = prompt('Причина закрытия (необязательно):');
+  if(reason === null) return;
+  try{ await POST('/incidents/'+id+'/close', {reason}); toast('Авария закрыта','ok'); document.getElementById('inc-card').innerHTML=''; incLoad(); }
+  catch(e){ toast(e.message||'Ошибка','err'); }
+}
+
+// ── Настройки аварий ──
+const _INC_FIELDS = [
+  ['Причина отключения ONU', null],
+  ['mass_ratio','Массовый DyingGasp/LOS: доля ONU, %',60,'number'],
+  ['mass_min','Массовый: минимум ONU с одной причиной',5,'number'],
+  ['window_min','Окно давности отключения, мин',15,'number'],
+  ['Обработка', null],
+  ['notify_delay_sec','Задержка уведомления (сбор шторма), сек',15,'number'],
+  ['recovery_full_pct','Порог полного восстановления, %',100,'number'],
+  ['recheck_sec','Период фоновой сверки Start, сек',120,'number'],
+  ['Labels алертов', null],
+  ['label_olt','Label OLT','olt','text'],
+  ['label_port','Label PON-порта','pon_port','text'],
+  ['label_switch','Label коммутатора (через запятую)','switch,device','text'],
+  ['label_iface','Label интерфейса (через запятую)','ifname,interface','text'],
+  ['skip_alertname_re','alertname «восстановления» (regex)','start|recover','text'],
+  ['Уведомления (браузер всем пользователям — всегда)', null],
+  ['telegram_token','Telegram bot token','','password'],
+  ['telegram_chat_id','Telegram chat id','','text'],
+  ['notify_url','Webhook-URL уведомлений','','text'],
+  ['VictoriaLogs', null],
+  ['vlogs_url','URL (http://host:9428)','','text'],
+  ['vlogs_user','Пользователь','','text'],
+  ['vlogs_password','Пароль','','password'],
+  ['vl_radius_filter','Доп. фильтр Radius (LogsQL)','','text'],
+  ['vl_f_status','Поле статуса Acct','Acct-Status-Type','text'],
+  ['vl_stop_value','Значение Stop','Stop','text'],
+  ['vl_start_value','Значение Start','Start','text'],
+  ['vl_f_login','Поле логина','User-Name','text'],
+  ['vl_f_mac','Поле MAC','Calling-Station-Id','text'],
+  ['vl_f_cause','Поле Terminate-Cause','Acct-Terminate-Cause','text'],
+  ['vl_f_circuit','Поле Circuit-ID','Agent-Circuit-Id','text'],
+  ['vl_syslog_filter','Доп. фильтр syslog (LogsQL)','','text'],
+  ['vl_f_host','Поле hostname в syslog','hostname','text'],
+  ['RCA / группировка', null],
+  ['rca_window_min','Окно группировки, мин',15,'number'],
+  ['rca_port_min','Портов на OLT для «OLT-аварии»',3,'number'],
+  ['rca_olt_min','OLT за узлом/коммутатором для группировки',2,'number'],
+];
+function _incCfgRender(s){
+  const el = document.getElementById('cfg-inc-body'); if(!el) return;
+  const v = s.incidents || {};
+  let h = '<div class="card">';
+  for(const f of _INC_FIELDS){
+    if(f[1] === null){ h += `</div><div class="card"><div class="ct">${f[0]}</div>`; continue; }
+    const [k,l,d,t] = f;
+    let val = v[k] ?? d;
+    if(k === 'mass_ratio' && v[k] !== undefined && v[k] <= 1) val = Math.round(v[k]*100);
+    h += `<div class="fg" style="max-width:420px"><label class="fl">${l}</label><input class="fc" type="${t}" id="inc-c-${k}" value="${E(String(val))}"></div>`;
+  }
+  const topo = JSON.stringify(v.topology || {olts:{}, switches:{}}, null, 2);
+  h += `</div><div class="card"><div class="ct">Топология</div>
+    <div style="font-size:11px;color:var(--txt3);margin-bottom:6px">{"olts":{"OLT1":{"uplink":"SW1","site":"Узел-5"}},"switches":{"SW1":{"ip":"10.0.0.2","parent":"SW-CORE","syslog":["sw1"]}}}</div>
+    <textarea class="fc" id="inc-c-topology" rows="10" style="font-family:monospace;font-size:11px">${E(topo)}</textarea></div>`;
+  el.innerHTML = h;
+}
+function _incCfgCollect(s){
+  if(!document.getElementById('inc-c-topology')) return true;   // вкладка не рендерилась
+  const v = Object.assign({}, s.incidents || {});
+  for(const f of _INC_FIELDS){
+    if(f[1] === null) continue;
+    const [k,,,t] = f;
+    const raw = gv('inc-c-'+k).trim();
+    v[k] = t === 'number' ? (raw === '' ? undefined : parseFloat(raw)) : raw;
+  }
+  if(v.mass_ratio !== undefined) v.mass_ratio = Math.min(100, Math.max(1, v.mass_ratio)) / 100;
+  try{ v.topology = JSON.parse(gv('inc-c-topology') || '{}'); }
+  catch(e){ toast('Топология: неверный JSON','err'); return false; }
+  s.incidents = v;
+  return true;
+}
