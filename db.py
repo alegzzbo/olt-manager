@@ -6,6 +6,7 @@ Backend chosen from config.py (env-vars OLT_DB_TYPE etc.).
 Settings and users are stored in the DB (tables: app_settings, app_users).
 DB connection params live in config.py only — no chicken-and-egg.
 """
+import copy
 import json
 import logging
 import os
@@ -85,6 +86,15 @@ class _PooledConn:
         else:
             self._c.rollback()
         return False
+
+    def __del__(self):
+        # Close a connection that was abandoned before close() returned it to the pool.
+        try:
+            if not self._closed:
+                object.__setattr__(self, '_closed', True)
+                self._c.close()
+        except Exception:
+            pass
 
     def close(self):
         if self._closed:
@@ -815,6 +825,7 @@ def _deep_merge(base: dict, override: dict) -> dict:
 import threading as _threading
 _settings_cache: dict | None = None
 _settings_lock = _threading.Lock()
+_settings_version = 0
 
 
 def _load_settings_from_db() -> dict:
@@ -895,27 +906,40 @@ def _save_settings_kv(s: dict) -> None:
             execute(conn, sql, (key, encoded))
 
 
+def load_settings_with_version() -> tuple[dict, int]:
+    """Return a settings snapshot and the version captured under the same lock."""
+    global _settings_cache, _settings_version
+    with _settings_lock:
+        if _settings_cache is None:
+            _settings_cache = _load_settings_from_db()
+            _settings_version += 1
+        return copy.deepcopy(_settings_cache), _settings_version
+
+
+def settings_version() -> int:
+    """Return the current settings-cache generation."""
+    with _settings_lock:
+        return _settings_version
+
+
 def load_settings() -> dict:
-    global _settings_cache
-    if _settings_cache is None:
-        with _settings_lock:
-            if _settings_cache is None:
-                _settings_cache = _load_settings_from_db()
-    return _settings_cache
+    return load_settings_with_version()[0]
 
 
 def invalidate_settings_cache() -> None:
-    global _settings_cache
+    global _settings_cache, _settings_version
     with _settings_lock:
         _settings_cache = None
+        _settings_version += 1
 
 
 def save_settings(s: dict) -> None:
-    global _settings_cache
+    global _settings_cache, _settings_version
     s.pop('db', None)
-    _save_settings_kv(s)
     with _settings_lock:
+        _save_settings_kv(s)
         _settings_cache = json.loads(json.dumps(s))  # deep copy
+        _settings_version += 1
 
 
 # ─── USERS (stored in app_users table) ───────────────────────────────────────

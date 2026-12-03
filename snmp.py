@@ -1033,11 +1033,23 @@ def snmp_onu_states_get(host: str, community: str,
         vals = {}
         try:
             async with _session(host, community, timeout) as s:
-                for oid in all_oids:
+                # GET multiple OIDs per packet to avoid one network round-trip
+                # per value. Keep packets bounded for older OLT firmware.
+                batch_size = 24
+                for offset in range(0, len(all_oids), batch_size):
+                    batch = all_oids[offset:offset + batch_size]
                     try:
-                        vals[oid] = await s.get(oid)
-                    except Exception:
-                        vals[oid] = None
+                        vals.update(await s.get_many(batch))
+                    except Exception as batch_error:
+                        # Preserve the old per-OID fallback for agents that
+                        # reject multi-varbind GET requests.
+                        log.debug('SNMP GET-many failed for %s (%d OIDs): %r',
+                                  host, len(batch), batch_error)
+                        for oid in batch:
+                            try:
+                                vals[oid] = await s.get(oid)
+                            except Exception:
+                                vals[oid] = None
         except Exception as e:
             log.warning(f'snmp_onu_states_get {host}: {e!r}')
             return []

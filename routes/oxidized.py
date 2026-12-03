@@ -1115,8 +1115,6 @@ def sync_ips_from_oxidized():
         if n and i:
             node_info.setdefault(n, {})['ip'] = i
 
-    def _norm(s): return s.lower().replace('-','_').replace(' ','_')
-
     olts    = settings.get('olts', [])
     # Build alias map too
     alias_map = {}

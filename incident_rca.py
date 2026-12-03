@@ -256,7 +256,6 @@ def _switch_evidence(c, name, info, ent, olts) -> dict:
         if vl.enabled(c):
             hosts = list(info.get('syslog') or []) + [name] + ([info['ip']] if info.get('ip') else [])
             first = min(i['started_at'] for o in olts for i in _incs(ent[o]['ids']))
-            start = I._ago(0)
             import datetime
             start = (datetime.datetime.strptime(first, '%Y-%m-%d %H:%M:%S')
                      - datetime.timedelta(minutes=c['syslog_before_min'])).strftime('%Y-%m-%d %H:%M:%S')

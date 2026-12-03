@@ -90,6 +90,8 @@ def _safe_err(e: Exception, code: int = 500) -> tuple:
     from connection_manager import OltUnreachable
     if isinstance(e, OltUnreachable):
         return err(str(e), 503)
+    if isinstance(e, ValueError) and str(e).startswith('OLT ') and str(e).endswith(' not found in settings'):
+        return err('Unknown OLT', 404)
     logging.getLogger(__name__).warning(f'API error: {e}\n{traceback.format_exc()}')
     detail = str(e) if os.environ.get('OLT_DEBUG') else 'Internal server error'
     return err(detail, code)

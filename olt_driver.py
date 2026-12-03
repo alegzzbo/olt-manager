@@ -14,9 +14,11 @@ Supported vendors:
   custom  — user-defined login sequence and command templates
 """
 from __future__ import annotations
-from db import load_settings, invalidate_settings_cache as _inv_settings
+from db import (load_settings, load_settings_with_version, settings_version,
+                invalidate_settings_cache as _inv_settings)
 from connection_manager import cm
 import logging
+import threading as _threading
 
 log = logging.getLogger(__name__)
 
@@ -94,53 +96,54 @@ def host_is_c620(host: str) -> bool:
 # Rebuilt lazily from settings whenever settings change.
 # Maps name_lower and alias_lower → resolved config dict.
 _olt_cfg_cache: dict | None = None
-_olt_cfg_settings_id: int = -1  # id() of the settings dict last used to build cache
+_olt_cfg_settings_version: int = -1
+_olt_cfg_lock = _threading.Lock()
 
 def _get_olt_cfg_cache() -> dict:
     """Return (and lazily rebuild) the OLT config lookup dict."""
-    global _olt_cfg_cache, _olt_cfg_settings_id
-    s = load_settings()
-    sid = id(s)
-    if _olt_cfg_cache is not None and sid == _olt_cfg_settings_id:
-        return _olt_cfg_cache
-    cache: dict = {}
-    global_creds = s.get('olt_credentials', {})
-    for olt in s.get('olts', []):
-        vendor   = olt.get('vendor', 'zte').lower()
-        username = olt.get('username')  or global_creds.get('username', '')
-        password = olt.get('password')  or global_creds.get('password', '')
-        community= olt.get('community') or global_creds.get('community', 'public')
-        login_cfg= VENDOR_LOGIN.get(vendor, VENDOR_LOGIN['zte'])
-        cfg = {
-            'name':            olt['name'],
-            'host':            olt['host'],
-            'vendor':          vendor,
-            'username':        username,
-            'password':        password,
-            'community':       community,
-            'username_prompt': olt.get('username_prompt') or login_cfg['username_prompt'],
-            'password_prompt': olt.get('password_prompt') or login_cfg['password_prompt'],
-            'prompt':          olt.get('prompt')          or login_cfg['prompt'],
-            'aliases':         olt.get('aliases', []),
-            'cmds':            dict(VENDOR_CMDS.get(vendor, VENDOR_CMDS['zte'])),
-        }
-        if vendor == 'custom' and 'cmd_overrides' in olt:
-            cfg['cmds'].update(olt['cmd_overrides'])
-        # Index by exact name and lowercase name
-        cache[olt['name']] = cfg
-        cache[olt['name'].lower()] = cfg
-        cache.setdefault('\0' + norm_olt_name(olt['name']), cfg)
-        # Index by aliases
-        aliases = olt.get('aliases') or []
-        if isinstance(aliases, str):
-            aliases = [a.strip() for a in aliases.split(',') if a.strip()]
-        for a in aliases:
-            cache[a] = cfg
-            cache[a.lower()] = cfg
-            cache.setdefault('\0' + norm_olt_name(a), cfg)
-    _olt_cfg_cache = cache
-    _olt_cfg_settings_id = sid
-    return cache
+    global _olt_cfg_cache, _olt_cfg_settings_version
+    with _olt_cfg_lock:
+        version = settings_version()
+        if _olt_cfg_cache is not None and version == _olt_cfg_settings_version:
+            return _olt_cfg_cache
+        # Capture settings and their generation atomically on cache misses.
+        s, version = load_settings_with_version()
+        cache: dict = {}
+        global_creds = s.get('olt_credentials', {})
+        for olt in s.get('olts', []):
+            vendor   = olt.get('vendor', 'zte').lower()
+            username = olt.get('username')  or global_creds.get('username', '')
+            password = olt.get('password')  or global_creds.get('password', '')
+            community= olt.get('community') or global_creds.get('community', 'public')
+            login_cfg= VENDOR_LOGIN.get(vendor, VENDOR_LOGIN['zte'])
+            cfg = {
+                'name':            olt['name'],
+                'host':            olt['host'],
+                'vendor':          vendor,
+                'username':        username,
+                'password':        password,
+                'community':       community,
+                'username_prompt': olt.get('username_prompt') or login_cfg['username_prompt'],
+                'password_prompt': olt.get('password_prompt') or login_cfg['password_prompt'],
+                'prompt':          olt.get('prompt')          or login_cfg['prompt'],
+                'aliases':         olt.get('aliases', []),
+                'cmds':            dict(VENDOR_CMDS.get(vendor, VENDOR_CMDS['zte'])),
+            }
+            if vendor == 'custom' and 'cmd_overrides' in olt:
+                cfg['cmds'].update(olt['cmd_overrides'])
+            cache[olt['name']] = cfg
+            cache[olt['name'].lower()] = cfg
+            cache.setdefault('\0' + norm_olt_name(olt['name']), cfg)
+            aliases = olt.get('aliases') or []
+            if isinstance(aliases, str):
+                aliases = [a.strip() for a in aliases.split(',') if a.strip()]
+            for alias in aliases:
+                cache[alias] = cfg
+                cache[alias.lower()] = cfg
+                cache.setdefault('\0' + norm_olt_name(alias), cfg)
+        _olt_cfg_cache = cache
+        _olt_cfg_settings_version = version
+        return cache
 
 
 # ─── VENDOR COMMAND TABLES ────────────────────────────────────────────────────

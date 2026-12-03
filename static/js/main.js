@@ -471,7 +471,7 @@ function renderOltCfg(onlyList = false) {
             ${vendors.map(v=>`<option value="${v}" ${(o.vendor||'zte')===v?'selected':''}>${v==='zte'?'ZTE C320/C300':v==='zte_c620'?'ZTE C620':v.toUpperCase()}</option>`).join('')}
           </select></div>
         <button class="btn be bic bsm" style="margin-top:14px" title="Удалить OLT"
-          onclick="if(confirm('Удалить OLT ${E(o.name||'?')}?')){S.settings.olts.splice(${i},1);renderOltCfg();fillDropdowns()}">✕</button>
+          onclick="if(confirm('Удалить OLT ${EA(o.name||'?')}?')){S.settings.olts.splice(${i},1);renderOltCfg();fillDropdowns()}">✕</button>
       </div>
       <div class="fr" style="margin-bottom:7px">
         <div class="fg"><label class="fl">Логин (пусто = глобальный)</label>
@@ -640,8 +640,8 @@ async function usersLoad() {
     tbody.innerHTML = d.users.map(u=>`<tr>
       <td>${E(u.username)}</td>
       <td><span class="badge ${u.role==='admin'?'binfo2':'bok2'}">${u.role}</span></td>
-      <td><button class="btn bg bsm" onclick="openPwModal('${E(u.username)}')">🔑 Сменить</button></td>
-      <td>${u.username!=='admin'?`<button class="btn be bsm" onclick="userDel('${E(u.username)}')">✕</button>`:''}</td>
+      <td><button class="btn bg bsm" onclick="openPwModal('${EA(u.username)}')">🔑 Сменить</button></td>
+      <td>${u.username!=='admin'?`<button class="btn be bsm" onclick="userDel('${EA(u.username)}')">✕</button>`:''}</td>
     </tr>`).join('');
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
 }
@@ -725,7 +725,7 @@ function renderBrasSessions(sessions) {
     const q = gv('bq').trim();
     tbody.innerHTML = `<tr><td colspan="12"><div class="empty"><div class="ei">🔎</div>Не найдено
       ${q ? `<div style="margin-top:8px;display:flex;gap:6px;justify-content:center;flex-wrap:wrap">
-        <button class="btn bg bsm" onclick="addrSearchFromBras('${E(q)}')">
+        <button class="btn bg bsm" onclick="addrSearchFromBras('${EA(q)}')">
           📒 Адресная книга
         </button>
         <button class="btn bg bsm" onclick="nav('esb',document.querySelector('.ni[onclick*=esb]'));
@@ -751,10 +751,10 @@ function renderBrasSessions(sessions) {
     return `<tr onclick="brasSelect(${i})" id="br-${i}" style="${rowStyle}">
       <td><span class="badge binfo2">${E(s.bras||'')}</span></td>
       <td class="mono" style="font-size:10.5px"
-          ondblclick="event.stopPropagation();cpText('${E(s.interface||'')}');toast('Interface скопирован','ok')"
+          ondblclick="event.stopPropagation();cpText('${EA(s.interface||'')}');toast('Interface скопирован','ok')"
           title="Dbl — копировать">${E(s.interface||'—')}</td>
       <td class="mono"
-          ondblclick="event.stopPropagation();cpText('${E(s.ip||'')}');toast('IP скопирован','ok')"
+          ondblclick="event.stopPropagation();cpText('${EA(s.ip||'')}');toast('IP скопирован','ok')"
           title="Dbl — копировать">${E(s.ip||'—')}</td>
       <td class="mono mac-cell"
           data-mac="${E(s.mac||'')}"
@@ -764,21 +764,21 @@ function renderBrasSessions(sessions) {
           title="Dbl — открыть в мониторинге / копировать"
           >${E(s.mac||'—')}</td>
       <td style="font-size:10px;color:var(--txt3)"
-          ondblclick="event.stopPropagation();cpText('${E(s.vendor||'')}');toast('Вендор скопирован','ok')">${E(s.vendor||'')}</td>
-      <td ondblclick="event.stopPropagation();cpText('${E(s.username||'')}');toast('Логин скопирован','ok')"
+          ondblclick="event.stopPropagation();cpText('${EA(s.vendor||'')}');toast('Вендор скопирован','ok')">${E(s.vendor||'')}</td>
+      <td ondblclick="event.stopPropagation();cpText('${EA(s.username||'')}');toast('Логин скопирован','ok')"
           title="Dbl — копировать">${E(s.username||'—')}</td>
       <td class="mono" style="font-size:10.5px;color:var(--acc);cursor:pointer" ${hwClick}
-          ondblclick="event.stopPropagation();cpText('${E(s.hardware||'')}');toast('Hardware скопирован','ok')">${hw}</td>
+          ondblclick="event.stopPropagation();cpText('${EA(s.hardware||'')}');toast('Hardware скопирован','ok')">${hw}</td>
       <td style="font-size:10.5px"
-          ondblclick="event.stopPropagation();cpText('${E(s.cpe||'')}');toast('CPE скопирован','ok')">${E(s.cpe||'—')}</td>
+          ondblclick="event.stopPropagation();cpText('${EA(s.cpe||'')}');toast('CPE скопирован','ok')">${E(s.cpe||'—')}</td>
       <td class="mono" style="font-size:10.5px"
-          ondblclick="event.stopPropagation();cpText('${E(s.port||'')}');toast('Port скопирован','ok')">${E(s.port||'—')}</td>
+          ondblclick="event.stopPropagation();cpText('${EA(s.port||'')}');toast('Port скопирован','ok')">${E(s.port||'—')}</td>
       <td style="font-size:10px;color:var(--txt3)"
-          ondblclick="event.stopPropagation();cpText('${E(s.created||'')}');toast('Дата скопирована','ok')">${E(s.created||'—')}</td>
+          ondblclick="event.stopPropagation();cpText('${EA(s.created||'')}');toast('Дата скопирована','ok')">${E(s.created||'—')}</td>
       <td style="font-size:10px"
-          ondblclick="event.stopPropagation();cpText('${E(s.in_policy||'')}');toast('Policy In скопирован','ok')">${E(s.in_policy||'—')}</td>
+          ondblclick="event.stopPropagation();cpText('${EA(s.in_policy||'')}');toast('Policy In скопирован','ok')">${E(s.in_policy||'—')}</td>
       <td style="font-size:10px"
-          ondblclick="event.stopPropagation();cpText('${E(s.out_policy||'')}');toast('Policy Out скопирован','ok')">${E(s.out_policy||'—')}</td>
+          ondblclick="event.stopPropagation();cpText('${EA(s.out_policy||'')}');toast('Policy Out скопирован','ok')">${E(s.out_policy||'—')}</td>
       <td onclick="event.stopPropagation()">
         <button class="btn bg bsm bic" title="Адресный справочник" onclick="brasAddrBook(${i})">📒</button>
       </td>
@@ -1153,12 +1153,12 @@ function renderDiag(d) {
       <td>${E(m.vlan)}</td>
       <td style="color:var(--txt3)">${E(m.vendor)}</td>
       <td style="display:flex;gap:3px">
-        <button class="btn bg bic bsm" onclick="cpText('${E(m.mac)}')" title="Копировать">📋</button>
+        <button class="btn bg bic bsm" onclick="cpText('${EA(m.mac)}')" title="Копировать">📋</button>
         <button class="btn bg bic bsm" title="BRAS" onclick="
           nav('bras',document.querySelector('.ni[onclick*=bras]'));
           document.getElementById('bq').value='${E(m.mac)}';brasSearch()
         ">🌐</button>
-        ${isNag ? `<button class="btn bg bic bsm" title="Открыть в мониторинге" onclick="openNagtechMac('${E(m.mac)}')">🖥</button>` : ''}
+        ${isNag ? `<button class="btn bg bic bsm" title="Открыть в мониторинге" onclick="openNagtechMac('${EA(m.mac)}')">🖥</button>` : ''}
       </td></tr>`;
     }).join('');
     show('d-mac-card');
@@ -1263,8 +1263,8 @@ async function refreshCard(type) {
             <td>${E(m.vlan)}</td>
             <td style="color:var(--txt3)">${E(m.vendor)}</td>
             <td style="display:flex;gap:3px">
-              <button class="btn bg bic bsm" onclick="cpText('${mac}')">📋</button>
-              <button class="btn bg bic bsm" title="BRAS" onclick="brasGoMac('${mac}')">🌐</button>
+              <button class="btn bg bic bsm" onclick="cpText('${EA(mac)}')">📋</button>
+              <button class="btn bg bic bsm" title="BRAS" onclick="brasGoMac('${EA(mac)}')">🌐</button>
               ${isNagtech ? `<button class="btn bg bic bsm" title="Открыть в мониторинге" onclick="macNavBtn(this)">🖥</button>` : ''}
             </td>
           </tr>`;
@@ -1598,10 +1598,10 @@ function _showMacBrasPicker(macs) {
     <div style="display:flex;flex-direction:column;gap:5px;margin-bottom:14px">
       ${macs.map(mac => `<button class="btn bg" onclick="
         nav('bras',document.querySelector('.ni[onclick*=bras]'));
-        document.getElementById('bq').value='${mac}';
+        document.getElementById('bq').value='${EA(mac)}';
         brasSearch();
         document.getElementById('mac-bras-modal').remove()
-      ">${mac}</button>`).join('')}
+      ">${E(mac)}</button>`).join('')}
     </div>
     <div class="mf"><button class="btn bg" onclick="document.getElementById('mac-bras-modal').remove()">Отмена</button></div>
   </div>`;
@@ -1895,7 +1895,7 @@ function _renderPortStateTable(states, showTime) {
   if(hdr) hdr.classList.toggle('h', !showTime);
   const _po = _portOlt();
   document.getElementById('d-port-state-tbody').innerHTML = states.map(s => `<tr style="cursor:pointer" title="Перейти в диагностику ONU"
-    onclick="regHistOpenDiag('${E(_po)}','gpon-onu_${E(s.idx)}')">
+    onclick="regHistOpenDiag('${EA(_po)}','gpon-onu_${EA(s.idx)}')">
     <td onclick="event.stopPropagation()"><input type="checkbox" class="port-onu-cb" data-idx="${E(s.idx)}"></td>
     <td class="mono" style="font-size:10.5px">${E(s.idx)}</td>
     <td>${E(s.admin)}</td><td>${E(s.omcc)}</td>
@@ -2169,7 +2169,7 @@ function diagOltStateFilter() {
     const onu_iface = s.idx ? `gpon-onu_${s.idx}` : '';
     const clickable = olt && onu_iface;
     return `<tr style="${clickable ? 'cursor:pointer' : ''}"
-      ${clickable ? `onclick="regHistOpenDiag('${E(olt)}','${E(onu_iface)}')"
+      ${clickable ? `onclick="regHistOpenDiag('${EA(olt)}','${EA(onu_iface)}')"
         title="Перейти в диагностику"` : ''}>
       <td class="mono" style="font-size:10.5px;color:var(--acc)">${E(s.idx)}</td>
       <td>${E(s.admin)}</td>
@@ -2607,12 +2607,12 @@ async function regUncfg(){
       tbody.innerHTML=d.onus.map(o=>{
         const stype = o.suggested_type || _resolveOnuType(o.model||'', S.settings?.onu_model_map||[], (_findKnownOlt(olt)||{}).vendor);
         const stypeAttr = E(stype);
-        return `<tr onclick="regSelect('${E(o.port)}','${E(o.sn)}',${o.lead},'${stypeAttr}')">
+        return `<tr onclick="regSelect('${EA(o.port)}','${EA(o.sn)}',${o.lead},'${stypeAttr}')">
           <td class="mono" style="font-size:10px">${E(o.port)}</td>
           <td class="mono">${E(o.sn)}</td>
           <td style="font-size:10px;color:var(--txt3)">${E(o.model||o.state||'')}</td>
           <td style="font-size:10px;color:var(--ok)">${E(stype)}</td>
-          <td><button class="btn bg bsm" onclick="event.stopPropagation();regSelect('${E(o.port)}','${E(o.sn)}',${o.lead},'${stypeAttr}')">→</button></td>
+          <td><button class="btn bg bsm" onclick="event.stopPropagation();regSelect('${EA(o.port)}','${EA(o.sn)}',${o.lead},'${stypeAttr}')">→</button></td>
         </tr>`;
       }).join('');
     }
@@ -2799,10 +2799,10 @@ async function regDo(){
           <button class="btn bg bsm" onclick="cpText(this.dataset.clip)" data-clip="${E(clipFull)}">
             📋 ${E(clipText)}
           </button>
-          <button class="btn bg bsm" onclick="regHistOpenDiag('${E(olt)}','${E(d.onu_iface)}')">
+          <button class="btn bg bsm" onclick="regHistOpenDiag('${EA(olt)}','${EA(d.onu_iface)}')">
             🔍 Диагностика
           </button>
-          <button class="btn bg bsm" onclick="cpText(_diagLink('${E(olt)}','${E(d.onu_iface)}'))">
+          <button class="btn bg bsm" onclick="cpText(_diagLink('${EA(olt)}','${EA(d.onu_iface)}'))">
             🔗 Ссылка
           </button>
         </div>`;
@@ -2849,7 +2849,7 @@ async function regDo(){
       const actEl = document.getElementById('r-post-actions');
       if(actEl) {
         actEl.innerHTML = `<div style="display:flex;gap:8px;align-items:center;margin-top:8px">
-          <button class="btn be bsm" onclick="regHistOpenDiag('${E(olt)}','${E(onuMatch[0])}')">
+          <button class="btn be bsm" onclick="regHistOpenDiag('${EA(olt)}','${EA(onuMatch[0])}')">
             🔍 Диагностика ${E(onuMatch[0])}
           </button></div>`;
         actEl.classList.remove('h');
@@ -3109,13 +3109,13 @@ function _cpShowConflicts(conflicts, existingOnus) {
         <span style="font-size:10px;color:var(--warn)">⚠️ ${E(c.reason)}</span>
       </div>
       <div class="fr" style="gap:8px;align-items:center;flex-wrap:wrap">
-        <select class="fc cp-conflict-sel" data-ci="${ci}"
+        <select class="fc cp-conflict-sel" id="cp-conflict-sel-${E(c.sn)}" data-ci="${ci}"
           style="font-size:11px;max-width:320px">
           <option value="">— пропустить —</option>
           ${opts}
         </select>
-        ${isOxd ? `<button class="btn bg bsm" data-ci="${ci}" data-previd="${previewId}"
-          onclick="_cpLoadConflictPreviewIdx(${ci}, '${previewId}')">👁 Показать конфиги</button>` : ''}
+        ${isOxd ? `<button class="btn bg bsm" id="btn-cfprev-${E(c.sn)}" data-ci="${ci}" data-previd="${previewId}"
+          onclick="_cpLoadConflictPreviewIdx(${ci}, '${EA(previewId)}')">👁 Показать конфиги</button>` : ''}
       </div>
       <div id="${previewId}" class="h" style="margin-top:10px"></div>
     </div>`;
@@ -3152,7 +3152,7 @@ function _cpConflictSelChange(sn, sel, matches, previewId) {
   if(!pv || pv.classList.contains('h')) return;
   // Highlight selected card
   pv.querySelectorAll('.cfprev-card').forEach((card, i) => {
-    const selected = sel.value && JSON.stringify(matches[i]) === sel.value;
+    const selected = sel && sel.value && JSON.stringify(matches[i]) === sel.value;
     card.style.border = selected
       ? '2px solid var(--acc)'
       : '1px solid var(--b1)';
@@ -3190,9 +3190,9 @@ async function _cpLoadConflictPreview(sn, matches, previewId) {
       return `<div class="cfprev-card" style="flex:1;min-width:220px;border:${border};
           border-radius:6px;padding:8px;background:var(--s3);cursor:pointer"
         onclick="
-          const sel=document.getElementById('cp-conflict-sel-${sn}');
-          if(sel){sel.value=JSON.stringify(${JSON.stringify(matches[i])});}
-          _cpConflictSelChange('${sn}',sel,${JSON.stringify(matches)}, '${previewId}')
+          const sel=document.getElementById('cp-conflict-sel-${EA(sn)}');
+          if(sel){sel.value=JSON.stringify(${E(JSON.stringify(matches[i]))});}
+          _cpConflictSelChange('${EA(sn)}',sel,${E(JSON.stringify(matches))}, '${EA(previewId)}')
         ">
         <div style="font-size:11px;font-weight:bold;margin-bottom:4px;color:var(--acc)">
           ${E(p.olt_name)}
@@ -3454,7 +3454,7 @@ function renderRogue(results, total){
         <td style="font-size:10px;color:var(--ok)">${E(stype)}</td>
         <td>
           <button class="btn bp bsm" style="font-size:10px;white-space:nowrap"
-            onclick="regGoToOlt('${E(olt)}','${E(r.port||'')}','${E(r.sn||'')}','${E(stype)}')">
+            onclick="regGoToOlt('${EA(olt)}','${EA(r.port||'')}','${EA(r.sn||'')}','${EA(stype)}')">
             📝 Зарег.
           </button>
         </td>
@@ -3598,6 +3598,9 @@ function hide(id){show(id,false);}
 
 // escape html
 function E(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+
+// escape for JS string literal inside an HTML attribute: onclick="fn('${EA(v)}')"
+function EA(s){return E(String(s==null?'':s).replace(/[^A-Za-z0-9 .,:\/@_-]/g,c=>'\\u'+('0000'+c.charCodeAt(0).toString(16)).slice(-4)));}
 
 // button loading — sets text + spinner, no disabled (avoids spinner-stuck bug)
 function setBtnLoad(id, on, label) {
@@ -4104,7 +4107,7 @@ function diagOltSearch(q) {
   dd.classList.remove('h');
   dd.innerHTML = matches.map((o, i) => `
     <div data-i="${i}" style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--b1)"
-      onmousedown="diagOltSelect('${E(o.name)}','${E(o.name)}')"
+      onmousedown="diagOltSelect('${EA(o.name)}','${EA(o.name)}')"
       onmouseover="_oltDdHl(${i})">
       <span style="color:var(--acc)">${E(o.name)}</span>
       <span style="color:var(--txt3);margin-left:6px">${E(o.host)}</span>
@@ -4496,9 +4499,9 @@ async function apiKeysLoad() {
       <td class="mono" style="font-size:10.5px;color:var(--txt3)">${E(k.key)}</td>
       <td style="display:flex;gap:4px">
         ${k.enabled
-          ? `<button class="btn bw bsm" onclick="apiKeyRevoke('${E(k.name)}','disable')">Откл.</button>`
-          : `<button class="btn bok bsm" onclick="apiKeyRevoke('${E(k.name)}','enable')">Вкл.</button>`}
-        <button class="btn be bsm" onclick="apiKeyRevoke('${E(k.name)}','delete')">✕</button>
+          ? `<button class="btn bw bsm" onclick="apiKeyRevoke('${EA(k.name)}','disable')">Откл.</button>`
+          : `<button class="btn bok bsm" onclick="apiKeyRevoke('${EA(k.name)}','enable')">Вкл.</button>`}
+        <button class="btn be bsm" onclick="apiKeyRevoke('${EA(k.name)}','delete')">✕</button>
       </td>
     </tr>`).join('');
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
@@ -4639,7 +4642,7 @@ function regOltSearch(q) {
   dd.classList.remove('h');
   dd.innerHTML = matches.map(o => `
     <div style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--b1)"
-      onmousedown="regOltSelect('${E(o.name)}')"
+      onmousedown="regOltSelect('${EA(o.name)}')"
       onmouseover="this.style.background='var(--s3)'"
       onmouseout="this.style.background=''">
       <span style="color:var(--acc)">${E(o.name)}</span>
@@ -4853,7 +4856,7 @@ function cpOltSearch(side, q) {
   dd.classList.remove('h');
   dd.innerHTML = matches.map(o => `
     <div style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--b1)"
-      onmousedown="cpOltSelect('${side}','${E(o.name)}')"
+      onmousedown="cpOltSelect('${side}','${EA(o.name)}')"
       onmouseover="this.style.background='var(--s3)'"
       onmouseout="this.style.background=''">
       <span style="color:var(--acc)">${E(o.name)}</span>
@@ -4958,7 +4961,7 @@ async function regHistLoad(page) {
           <td style="font-size:10px;color:var(--txt3);white-space:nowrap">${E((r.timestamp||'').slice(0,16))}</td>
           <td class="mono" style="font-size:10.5px">${E(r.sn)}</td>
           <td><span class="badge binfo2" style="cursor:pointer"
-            onclick="document.getElementById('rf-olt').value='${E(r.olt)}';regHistLoad(1)">${E(r.olt)}</span></td>
+            onclick="document.getElementById('rf-olt').value='${EA(r.olt)}';regHistLoad(1)">${E(r.olt)}</span></td>
           <td class="mono" style="font-size:10px">${E(r.onu_iface)}</td>
           <td style="font-size:10px">${E(r.onu_type||'')}</td>
           <td>${E(r.vlan||'')}</td>
@@ -4969,7 +4972,7 @@ async function regHistLoad(page) {
           <td style="font-size:10px;color:var(--txt3)">${E(r.operator||'')}</td>
           <td style="white-space:nowrap">
             <button class="btn bg bic bsm" title="Диагностика"
-              onclick="regHistOpenDiag('${E(r.olt)}','${E(r.onu_iface)}')">🔍</button>
+              onclick="regHistOpenDiag('${EA(r.olt)}','${EA(r.onu_iface)}')">🔍</button>
             <button class="btn bg bic bsm" title="Найти в аудите"
               onclick="gv2('audit-sn-search','${E(r.sn)}');
                        nav('mig',document.querySelector('.ni[onclick*=mig]'));
@@ -5100,7 +5103,7 @@ async function auditLocate() {
         <span style="color:var(--acc)"><b>${E(d.olt)}</b></span>
         <span class="mono" style="margin-left:4px">${E(d.port)}</span>
         <button class="btn bg bsm bic" style="margin-left:8px" title="Открыть в диагностике"
-          onclick="regHistOpenDiag('${E(d.olt)}','${E(d.port)}')">🔍</button>
+          onclick="regHistOpenDiag('${EA(d.olt)}','${EA(d.port)}')">🔍</button>
       </div>
       ${histRows ? `<details style="margin-top:6px">
         <summary style="cursor:pointer;color:var(--txt3);font-size:11px">История (${d.history.length})</summary>
@@ -5131,7 +5134,7 @@ function auditRevOltSearch(q) {
   dd.classList.remove('h');
   dd.innerHTML = hits.map(o => `
     <div style="padding:6px 10px;cursor:pointer;font-size:11px;border-bottom:1px solid var(--b1)"
-      onmousedown="auditRevOltSelect('${E(o.name)}')"
+      onmousedown="auditRevOltSelect('${EA(o.name)}')"
       onmouseover="this.style.background='var(--s3)'"
       onmouseout="this.style.background=''">
       <span style="color:var(--acc)">${E(o.name)}</span>
@@ -5202,9 +5205,9 @@ async function auditReverse() {
         <td style="font-size:10px;color:var(--txt3)">${E(ts)}</td>
         <td style="display:flex;gap:3px">
           <button class="btn bg bic bsm" title="Диагностика текущего места"
-            onclick="regHistOpenDiag('${E(r.last_olt)}','${E(r.last_port)}')">🔍</button>
+            onclick="regHistOpenDiag('${EA(r.last_olt)}','${EA(r.last_port)}')">🔍</button>
           <button class="btn bg bic bsm" title="Найти по SN\n${E(histSummary)}"
-            onclick="gv2('audit-sn-search','${E(r.sn)}');auditLocate()">📋</button>
+            onclick="gv2('audit-sn-search','${EA(r.sn)}');auditLocate()">📋</button>
         </td>
       </tr>`;
     }).join('');
@@ -5308,7 +5311,7 @@ function oxdRenderOltList(filter) {
       <span class="badge bok2">${r.cnt} ONU</span>
       <span style="font-size:10px;color:var(--txt3);margin-left:auto">${r.ts}</span>
       <button class="btn bg bsm" style="font-size:10px" title="Скопировать логины"
-        onclick="oxdCopyLogins('${E(r.olt_name)}')">📋 Логины</button>
+        onclick="oxdCopyLogins('${EA(r.olt_name)}')">📋 Логины</button>
     </div>`
   ).join('');
 }
@@ -5371,11 +5374,11 @@ async function oxdSearch() {
       const cname = r.canonical_name || r.olt_name;
       const diagBtn = `<button class="btn bg bic bsm"
            title="${inSettings ? 'Диагностика ONU' : 'OLT не в настройках'}"
-           onclick="regHistOpenDiag('${E(cname)}','${E(r.onu_iface)}')"
+           onclick="regHistOpenDiag('${EA(cname)}','${EA(r.onu_iface)}')"
            style="${inSettings ? '' : 'opacity:.6'}">🔍</button>`;
       const copyBtn = inSettings
         ? `<button class="btn bg bic bsm" title="Перенос ONU"
-               onclick="oxdGoToCopy('${E(cname)}','${E(r.sn)}')">📋</button>`
+               onclick="oxdGoToCopy('${EA(cname)}','${EA(r.sn)}')">📋</button>`
         : '';
       const ts = (r.updated_at||'').slice(0, 16);
       return `<tr>
@@ -5475,7 +5478,7 @@ function oxdRenderDups(statusMap) {
         <span class="mono">${E(l.onu_iface)}</span>
         ${l.in_settings !== false
           ? `<button class="btn bg bic bsm" title="Диагностика"
-              onclick="regHistOpenDiag('${E(cname)}','${E(l.onu_iface)}')">🔍</button>`
+              onclick="regHistOpenDiag('${EA(cname)}','${EA(l.onu_iface)}')">🔍</button>`
           : `<span style="font-size:9px;color:var(--txt3)">⚠️ нет в OLT</span>`}
         ${stBadge}${cb}
       </div>`;
@@ -5488,7 +5491,7 @@ function oxdRenderDups(statusMap) {
     });
     const delGroupBtn = hasDeleteable
       ? `<button class="btn berr bsm" style="font-size:10px;margin-top:4px"
-          onclick="oxdDeleteChecked('${E(dup.sn)}')">🗑️ Удалить отмеченные</button>`
+          onclick="oxdDeleteChecked('${EA(dup.sn)}')">🗑️ Удалить отмеченные</button>`
       : '';
 
     return `<tr>
@@ -6065,9 +6068,9 @@ async function addrAutoFixCheck() {
           if(d.not_addr?.length) msg += ` | Нет в справочнике: ${d.not_addr.length}`;
           if(fixes.length) {
             msg += '<br><br>' + fixes.map(f =>
-              `<span style="color:var(--txt3)">${f.login}:</span> ` +
-              `<span style="color:var(--err)">${f.old_sn}</span> → ` +
-              `<span style="color:var(--ok)">${f.new_sn}</span>`
+              `<span style="color:var(--txt3)">${E(f.login)}:</span> ` +
+              `<span style="color:var(--err)">${E(f.old_sn)}</span> → ` +
+              `<span style="color:var(--ok)">${E(f.new_sn)}</span>`
             ).join('<br>');
             _addrAutoFixData = {logins};
             document.getElementById('btn-autofix-apply').classList.remove('h');
@@ -6232,9 +6235,9 @@ function _renderAddrTable(rows) {
   }
   tbody.innerHTML = rows.map(r => {
     const brasBtn = r.login
-      ? `<button class="btn bg bsm bic" title="Найти на BRAS" onclick="addrGoToBras('${E(r.login)}')">🌐</button>`
+      ? `<button class="btn bg bsm bic" title="Найти на BRAS" onclick="addrGoToBras('${EA(r.login)}')">🌐</button>`
       : '';
-    const oxdBtn  = `<button class="btn bg bsm bic" title="Найти в Oxidized" onclick="addrGoToOxd('${E(r.sn)}')">🔍</button>`;
+    const oxdBtn  = `<button class="btn bg bsm bic" title="Найти в Oxidized" onclick="addrGoToOxd('${EA(r.sn)}')">🔍</button>`;
     const editBtn = `<button class="btn bg bsm bic" title="Редактировать" onclick="addrEditOpen(this)" data-sn="${E(r.sn)}" data-login="${E(r.login)}" data-addr="${E(r.address)}">✏️</button>`;
     return `<tr>
       <td class="mono">${E(r.sn)}</td>
@@ -6349,9 +6352,9 @@ function addrSearch(q) {
         searchTbody.innerHTML = rows.length
           ? rows.map(r => {
               const brasBtn = r.login
-                ? `<button class="btn bg bsm bic" title="Найти на BRAS" onclick="addrGoToBras('${E(r.login)}')">🌐</button>`
+                ? `<button class="btn bg bsm bic" title="Найти на BRAS" onclick="addrGoToBras('${EA(r.login)}')">🌐</button>`
                 : '';
-              const oxdBtn = `<button class="btn bg bsm bic" title="Найти в Oxidized" onclick="addrGoToOxd('${E(r.sn)}')">🔍</button>`;
+              const oxdBtn = `<button class="btn bg bsm bic" title="Найти в Oxidized" onclick="addrGoToOxd('${EA(r.sn)}')">🔍</button>`;
               const editBtn = `<button class="btn bg bsm bic" title="Редактировать" onclick="addrEditOpen(this)"
                 data-sn="${E(r.sn)}" data-login="${E(r.login)}" data-addr="${E(r.address)}">✏️</button>`;
               return `<tr>
@@ -6454,7 +6457,7 @@ function esbMultiRender() {
   const th = (key, label) => {
     const active = col === key;
     return `<th style="padding:2px 6px;text-align:left;cursor:pointer;user-select:none;${active?'color:var(--acc)':''}"
-      onclick="esbMultiSortBy('${key}')">${label}${active?' '+arrow:''}</th>`;
+      onclick="esbMultiSortBy('${EA(key)}')">${E(label)}${active?' '+arrow:''}</th>`;
   };
   const rows = sorted.map(r => {
     const rOlt   = r._olt_real || r.olt || '';
@@ -6468,13 +6471,13 @@ function esbMultiRender() {
         setTimeout(()=>{ diagOltSelect('${E(rOlt)}','${E(rOlt)}'); gv2('d-onu','${E(rIface)}'); setTimeout(diagRun,300); },200)">🔍</button>`;
     if(rLogin)
       btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${E(rLogin)}');brasSearch()">🌐</button>`;
+        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${EA(rLogin)}');brasSearch()">🌐</button>`;
     if(rSn)
       btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="cpText('${E(rSn)}')">📋SN</button>`;
+        onclick="cpText('${EA(rSn)}')">📋SN</button>`;
     if(rIface)
       btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="cpText('${E(rIface)}')">📋ONU</button>`;
+        onclick="cpText('${EA(rIface)}')">📋ONU</button>`;
     return `<tr style="border-top:1px solid var(--brd)">
       <td style="padding:3px 6px">${E(rLogin||'—')}</td>
       <td style="padding:3px 6px">${E(rSn||'—')}</td>
@@ -6572,10 +6575,10 @@ async function esbSearch(force=false) {
           🔍 Диагностика</button>`;
       }
       if(login) actions += `<button class="btn bg bsm"
-        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${E(login)}');brasSearch()">
+        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${EA(login)}');brasSearch()">
         🌐 BRAS</button>`;
-      if(sn) actions += `<button class="btn bg bsm" onclick="cpText('${E(sn)}')">📋 SN</button>`;
-      if(onuIface !== '—') actions += `<button class="btn bg bsm" onclick="cpText('${E(onuIface)}')">📋 ONU</button>`;
+      if(sn) actions += `<button class="btn bg bsm" onclick="cpText('${EA(sn)}')">📋 SN</button>`;
+      if(onuIface !== '—') actions += `<button class="btn bg bsm" onclick="cpText('${EA(onuIface)}')">📋 ONU</button>`;
     }
     document.getElementById('esb-actions').innerHTML = actions;
 

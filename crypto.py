@@ -15,24 +15,6 @@ import logging
 
 log = logging.getLogger(__name__)
 
-# Fields in settings that should be encrypted
-SENSITIVE_FIELDS = {
-    # OLT credentials
-    ('olt_credentials', 'password'),
-    # BRAS connections: settings['bras'] is a list of dicts
-    # handled separately in encrypt/decrypt_settings
-    # Zabbix
-    ('zabbix', 'token'),
-    ('zabbix', 'api_token'),
-    # Oxidized
-    ('oxidized', 'token'),
-    ('incidents', 'telegram_token'),
-    ('incidents', 'vlogs_password'),
-}
-
-# Per-OLT password: settings['olts'][N]['password']
-# Per-BRAS password: settings['bras'][N]['password']
-
 _PREFIX = 'enc:'  # prefix to identify encrypted values
 
 
@@ -123,68 +105,36 @@ def decrypt_value(value: str) -> str:
         return value
 
 
-def encrypt_settings(s: dict) -> dict:
-    """Return a copy of settings with sensitive fields encrypted."""
+def _transform_settings(s: dict, transform) -> dict:
+    """Copy settings and transform all supported secret fields consistently."""
     import copy
     s = copy.deepcopy(s)
 
-    # olt_credentials.password
-    if s.get('olt_credentials', {}).get('password'):
-        s['olt_credentials']['password'] = encrypt_value(s['olt_credentials']['password'])
+    def transform_fields(container, fields):
+        if not isinstance(container, dict):
+            return
+        for field in fields:
+            value = container.get(field)
+            if value:
+                container[field] = transform(value)
 
-    # Per-OLT passwords
-    for olt in s.get('olts', []):
-        if olt.get('password'):
-            olt['password'] = encrypt_value(olt['password'])
-
-    # Per-BRAS passwords
-    for bras in s.get('bras', []):
-        if bras.get('password'):
-            bras['password'] = encrypt_value(bras['password'])
-
-    # Zabbix token
-    if s.get('zabbix', {}).get('token'):
-        s['zabbix']['token'] = encrypt_value(s['zabbix']['token'])
-    if s.get('zabbix', {}).get('api_token'):
-        s['zabbix']['api_token'] = encrypt_value(s['zabbix']['api_token'])
-
-    # Oxidized token
-    if s.get('oxidized', {}).get('token'):
-        s['oxidized']['token'] = encrypt_value(s['oxidized']['token'])
-
-    for k in ('telegram_token', 'vlogs_password'):
-        if s.get('incidents', {}).get(k):
-            s['incidents'][k] = encrypt_value(s['incidents'][k])
-
+    transform_fields(s.get('olt_credentials'), ('password',))
+    for collection in ('olts', 'bras'):
+        items = s.get(collection)
+        if isinstance(items, list):
+            for item in items:
+                transform_fields(item, ('password',))
+    transform_fields(s.get('zabbix'), ('token', 'api_token'))
+    transform_fields(s.get('oxidized'), ('token',))
+    transform_fields(s.get('incidents'), ('telegram_token', 'vlogs_password'))
     return s
+
+
+def encrypt_settings(s: dict) -> dict:
+    """Return a copy of settings with sensitive fields encrypted."""
+    return _transform_settings(s, encrypt_value)
 
 
 def decrypt_settings(s: dict) -> dict:
     """Return a copy of settings with sensitive fields decrypted."""
-    import copy
-    s = copy.deepcopy(s)
-
-    if s.get('olt_credentials', {}).get('password'):
-        s['olt_credentials']['password'] = decrypt_value(s['olt_credentials']['password'])
-
-    for olt in s.get('olts', []):
-        if olt.get('password'):
-            olt['password'] = decrypt_value(olt['password'])
-
-    for bras in s.get('bras', []):
-        if bras.get('password'):
-            bras['password'] = decrypt_value(bras['password'])
-
-    if s.get('zabbix', {}).get('token'):
-        s['zabbix']['token'] = decrypt_value(s['zabbix']['token'])
-    if s.get('zabbix', {}).get('api_token'):
-        s['zabbix']['api_token'] = decrypt_value(s['zabbix']['api_token'])
-
-    if s.get('oxidized', {}).get('token'):
-        s['oxidized']['token'] = decrypt_value(s['oxidized']['token'])
-
-    for k in ('telegram_token', 'vlogs_password'):
-        if s.get('incidents', {}).get(k):
-            s['incidents'][k] = decrypt_value(s['incidents'][k])
-
-    return s
+    return _transform_settings(s, decrypt_value)
