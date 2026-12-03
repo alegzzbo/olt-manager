@@ -20,7 +20,7 @@ try:
     from app import safe_error
 except ImportError:
     def safe_error(e): return str(e)
-from olt_driver import olt_run, olt_run_write, get_olt_config, cmd as vcmd
+from olt_driver import olt_run, olt_run_write, get_olt_config, cmd as vcmd, onu_to_vport
 from parsers import (
     parse_onu_detail_info, parse_signals, parse_mac_table,
     parse_eth_interfaces, parse_onu_state, parse_port_signals, _mac_vendor,
@@ -463,10 +463,22 @@ def port_interface():
         return jsonify({'error': safe_error(e)}), 500
 
 
+def _parse_vport_idx(raw_val) -> int:
+    """Validate optional vport index (1..64, default 1)."""
+    if raw_val in (None, ''):
+        return 1
+    idx = int(raw_val)
+    if not (1 <= idx <= 64):
+        raise ValueError('vport_idx должен быть от 1 до 64')
+    return idx
+
+
 @diag_bp.post('/onu_config')
 @login_required
 def onu_config():
-    """sh onu running config <onu>"""
+    """sh onu running config <onu> (and vport config for ZTE C620)."""
+    import olt_driver as _od
+
     d = request.json or {}
     olt_name = d.get('olt'); onu_addr = d.get('onu_addr', '')
     if onu_addr:
@@ -475,15 +487,26 @@ def onu_config():
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     try:
-        cfg  = get_olt_config(olt_name)
+        vport_idx = _parse_vport_idx(d.get('vport_idx'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Некорректный vport_idx (ожидается 1..64)'}), 400
+    try:
+        cfg = _od.get_olt_config(olt_name)
         if cfg['vendor'] == 'zte_c620':
+            vport = _od.onu_to_vport(onu_addr, vport_idx)
             # interface gpon_onu + pon-onu-mng ('$'-terminated) and vport (service-port)
-            outs = olt_run(olt_name, [(vcmd(cfg, 'run_onu', onu=onu_addr), cfg['prompt']),
-                                      (vcmd(cfg, 'run_vport', onu=onu_addr), cfg['prompt'])], 20)
+            outs = _od.olt_run(
+                olt_name,
+                [
+                    (_od.cmd(cfg, 'run_onu', onu=onu_addr), cfg['prompt']),
+                    (_od.cmd(cfg, 'run_vport', onu=onu_addr, vport_idx=vport_idx), cfg['prompt']),
+                ],
+                20,
+            )
             raw = '\n'.join(o for o in outs if o and o.strip())
-            return jsonify({'raw': raw})
-        outs = olt_run(olt_name, [(f'sh onu running config {onu_addr}', cfg['prompt'])], 15)
-        return jsonify({'raw': outs[0] if outs else ''})
+            return jsonify({'raw': raw, 'vport': vport, 'vport_idx': vport_idx, 'is_c620': True})
+        outs = _od.olt_run(olt_name, [(f'sh onu running config {onu_addr}', cfg['prompt'])], 15)
+        return jsonify({'raw': outs[0] if outs else '', 'is_c620': False})
     except Exception as e: return jsonify({'error': safe_error(e)}), 500
 
 
@@ -511,25 +534,36 @@ def iface_config():
 @diag_bp.post('/apply_cfg')
 @login_required
 def apply_cfg():
-    """Apply interface and/or pon-onu-mng commands to an ONU.
+    """Apply interface, vport (ZTE C620), and/or pon-onu-mng commands to an ONU.
 
     Body:
       olt, onu_addr,
       iface_cmds   — newline-separated lines for 'interface <onu>' section
+      vport_cmds   — newline-separated lines for 'interface vport-X/X/X.N:<vport_idx>' (C620)
+      vport_idx    — optional vport index (1..64, default 1)
       pon_mng_cmds — newline-separated lines for 'pon-onu-mng <onu>' section
       do_write     — bool, whether to run 'write' after applying
     """
+    import olt_driver as _od
+
     d = request.json or {}
-    olt_name = d.get('olt', '').strip()
-    onu_addr = d.get('onu_addr', '').strip()
+    olt_name = (d.get('olt') or '').strip()
+    onu_addr = (d.get('onu_addr') or '').strip()
     iface_lines   = [l.strip() for l in (d.get('iface_cmds') or '').splitlines() if l.strip()]
+    vport_lines   = [l.strip() for l in (d.get('vport_cmds') or '').splitlines() if l.strip()]
     pon_mng_lines = [l.strip() for l in (d.get('pon_mng_cmds') or '').splitlines() if l.strip()]
     do_write = bool(d.get('do_write', False))
 
     if not olt_name or not onu_addr:
         return jsonify({'error': 'olt and onu_addr required'}), 400
-    if not iface_lines and not pon_mng_lines:
+    if not iface_lines and not vport_lines and not pon_mng_lines:
         return jsonify({'error': 'Нет команд для применения'}), 400
+    if any('\x00' in ln for ln in (*iface_lines, *vport_lines, *pon_mng_lines)):
+        return jsonify({'error': 'Недопустимый символ в командах'}), 400
+    try:
+        vport_idx = _parse_vport_idx(d.get('vport_idx'))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Некорректный vport_idx (ожидается 1..64)'}), 400
     try:
         onu_addr = _safe_onu_iface(onu_addr)
     except ValueError as e:
@@ -538,18 +572,28 @@ def apply_cfg():
         return jsonify({'error': 'bad onu_addr'}), 400
 
     try:
-        cfg  = get_olt_config(olt_name)
+        cfg  = _od.get_olt_config(olt_name)
+        if vport_lines and cfg['vendor'] != 'zte_c620':
+            return jsonify({'error': 'Редактирование vport поддерживается только для ZTE C620'}), 400
         p    = cfg['prompt']
         C    = '(config)#'
         G    = 'pon-onu-mng'
         if cfg['vendor'] == 'zte_c620':
             C = G = p
 
-        cmds = [('conf t', C)]
+        cmds = [(_od.cmd(cfg, 'conf_t') or 'conf t', C)]
 
         if iface_lines:
             cmds.append((f'interface {onu_addr}', p))
             for line in iface_lines:
+                cmds.append((line, p))
+            cmds.append(('!', p))
+
+        vport = ''
+        if vport_lines:
+            vport = _od.onu_to_vport(onu_addr, vport_idx)
+            cmds.append((f'interface {vport}', p))
+            for line in vport_lines:
                 cmds.append((line, p))
             cmds.append(('!', p))
 
@@ -562,17 +606,17 @@ def apply_cfg():
         cmds.append(('exit', p))
 
         if do_write:
-            write_cmd = vcmd(cfg, 'write')
+            write_cmd = _od.cmd(cfg, 'write')
             cmds.append((write_cmd, p))
-            outs = olt_run_write(olt_name, cmds, 90)
+            outs = _od.olt_run_write(olt_name, cmds, 90)
         else:
-            outs = olt_run(olt_name, cmds, 30)
+            outs = _od.olt_run(olt_name, cmds, 30)
 
         from logger import audit, get_current_user
         audit(get_current_user(), 'apply_cfg', olt_name,
-              f'{onu_addr} iface={len(iface_lines)} pon={len(pon_mng_lines)} write={do_write}')
+              f'{onu_addr} iface={len(iface_lines)} vport={len(vport_lines)} pon={len(pon_mng_lines)} write={do_write}')
 
-        return jsonify({'raw': '\n'.join(o for o in outs if o), 'ok': True})
+        return jsonify({'raw': '\n'.join(o for o in outs if o), 'ok': True, 'vport': vport})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 

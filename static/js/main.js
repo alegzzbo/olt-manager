@@ -2248,12 +2248,41 @@ async function diagOltStateTime() {
 
 // ── Edit interface / pon-onu-mng card ────────────────────────────────────────
 
+let _editCfgKey = '';
+
+function _onuToVport(onuAddr, idx = 1) {
+  const m = String(onuAddr || '').match(/(\d+\/\d+\/\d+):(\d+)/);
+  return m ? `vport-${m[1]}.${m[2]}:${idx}` : '';
+}
+
+function diagGetVportIdx() {
+  const raw = parseInt(document.getElementById('d-edit-vport-idx')?.value || '1', 10);
+  return Number.isFinite(raw) ? Math.max(1, Math.min(64, raw)) : 1;
+}
+
+function diagUpdateVportLabel() {
+  const lblEl = document.getElementById('d-edit-vport-label');
+  if (lblEl) lblEl.textContent = _onuToVport(S.diagOnu, diagGetVportIdx());
+}
+
 function diagOpenEditCfg() {
   if(!S.diagOlt || !S.diagOnu) { toast('Сначала выполните диагностику', 'warn'); return; }
   const lbl = S.diagOnu;
-  document.getElementById('d-edit-cfg-onu').textContent  = lbl;
+  const key = `${S.diagOlt}|${lbl}`;
+  if(_editCfgKey !== key) {
+    _editCfgKey = key;
+    gv2('d-edit-iface-cmds', '');
+    gv2('d-edit-vport-cmds', '');
+    gv2('d-edit-pon-cmds',   '');
+    const idxEl = document.getElementById('d-edit-vport-idx');
+    if (idxEl) idxEl.value = '1';
+  }
+  const isC620 = (_findKnownOlt(S.diagOlt)?.vendor || '').toLowerCase() === 'zte_c620';
+  document.getElementById('d-edit-cfg-onu').textContent     = lbl;
   document.getElementById('d-edit-iface-label').textContent = lbl;
   document.getElementById('d-edit-pon-label').textContent   = lbl;
+  document.getElementById('d-edit-vport-wrap')?.classList.toggle('h', !isC620);
+  diagUpdateVportLabel();
   show('d-edit-cfg-card');
   document.getElementById('d-edit-cfg-card').scrollIntoView({behavior:'smooth', block:'nearest'});
 }
@@ -2273,8 +2302,8 @@ function _extractCfgSection(raw, startRe) {
     // Detect section start
     if(!inside && startRe.test(t)) { inside = true; continue; }
     if(!inside) continue;
-    // Detect section end
-    if(/^[!#]\s*$/.test(t) || /^interface\s+\S/.test(t) || /^pon-onu-mng\s+\S/.test(t) || /^exit\s*$/.test(t)) break;
+    // Detect section end ('$' is ZTE C620 section terminator)
+    if(/^[!$#]\s*$/.test(t) || /^end\s*$/i.test(t) || /^interface\s+\S/.test(t) || /^pon-onu-mng\s+\S/.test(t) || /^exit\s*$/.test(t)) break;
     // Skip profile-managed blocks: ==Configured by profile:...== ... ==End==
     if(/^==\s*Configured by profile/i.test(t)) { inProfile = true; continue; }
     if(inProfile) {
@@ -2289,20 +2318,33 @@ function _extractCfgSection(raw, startRe) {
 async function diagLoadCurrentCfg() {
   if(!S.diagOlt || !S.diagOnu) { toast('Сначала выполните диагностику', 'warn'); return; }
   const st = document.getElementById('d-edit-cfg-status');
+  const vportIdx = diagGetVportIdx();
   st.style.color = 'var(--txt2)';
   st.textContent = '⏳ Загрузка...';
   try {
     const [ri, rc] = await Promise.allSettled([
       POST('/diag/iface_config', {olt: S.diagOlt, onu_addr: S.diagOnu}),
-      POST('/diag/onu_config',   {olt: S.diagOlt, onu_addr: S.diagOnu}),
+      POST('/diag/onu_config',   {olt: S.diagOlt, onu_addr: S.diagOnu, vport_idx: vportIdx}),
     ]);
     const ifaceRaw = ri.status === 'fulfilled' ? (ri.value.raw || '') : '';
     const ponRaw   = rc.status === 'fulfilled' ? (rc.value.raw || '') : '';
+    const vportName = rc.status === 'fulfilled' && rc.value.vport ? rc.value.vport : _onuToVport(S.diagOnu, vportIdx);
+    const vportRe   = vportName
+      ? new RegExp('^interface\\s+' + vportName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:$|\\s)', 'i')
+      : /^interface\s+vport-/i;
 
     const ifaceCmds = _extractCfgSection(ifaceRaw, /^interface\s+gpon-onu/i);
+    const vportCmds = _extractCfgSection(ponRaw,   vportRe);
     const ponCmds   = _extractCfgSection(ponRaw,   /^pon-onu-mng\s+gpon-onu/i);
 
+    const isC620 = (rc.status === 'fulfilled' && !!rc.value.is_c620)
+      || (_findKnownOlt(S.diagOlt)?.vendor || '').toLowerCase() === 'zte_c620'
+      || Boolean(vportCmds);
+    document.getElementById('d-edit-vport-wrap')?.classList.toggle('h', !isC620);
+    diagUpdateVportLabel();
+
     gv2('d-edit-iface-cmds', ifaceCmds);
+    gv2('d-edit-vport-cmds', vportCmds);
     gv2('d-edit-pon-cmds',   ponCmds);
     st.textContent = '✅ Загружено (блоки профиля исключены)';
     setTimeout(() => { if(st.textContent.startsWith('✅')) st.textContent = ''; }, 4000);
@@ -2315,11 +2357,14 @@ async function diagLoadCurrentCfg() {
 async function diagApplyEditCfg() {
   if(!S.diagOlt || !S.diagOnu) { toast('Сначала выполните диагностику', 'warn'); return; }
   const ifaceCmds  = (document.getElementById('d-edit-iface-cmds')?.value  || '').trim();
+  const vportVisible = !document.getElementById('d-edit-vport-wrap')?.classList.contains('h');
+  const vportCmds  = vportVisible ? (document.getElementById('d-edit-vport-cmds')?.value || '').trim() : '';
+  const vportIdx   = diagGetVportIdx();
   const ponCmds    = (document.getElementById('d-edit-pon-cmds')?.value    || '').trim();
   const doWrite    = document.getElementById('d-edit-cfg-write')?.checked;
   const st         = document.getElementById('d-edit-cfg-status');
 
-  if(!ifaceCmds && !ponCmds) { toast('Нет команд для применения', 'warn'); return; }
+  if(!ifaceCmds && !vportCmds && !ponCmds) { toast('Нет команд для применения', 'warn'); return; }
 
   const msg = doWrite
     ? `Применить конфигурацию к ${S.diagOnu} и записать в память (write)?`
@@ -2333,6 +2378,8 @@ async function diagApplyEditCfg() {
       olt:          S.diagOlt,
       onu_addr:     S.diagOnu,
       iface_cmds:   ifaceCmds,
+      vport_cmds:   vportCmds,
+      vport_idx:    vportIdx,
       pon_mng_cmds: ponCmds,
       do_write:     doWrite,
     });

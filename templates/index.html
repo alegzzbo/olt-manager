@@ -276,6 +276,17 @@
               style="font-family:monospace;font-size:11px"
               placeholder="service-port 1 vport 1 user-vlan 1401 vlan 1401&#10;..."></textarea>
           </div>
+          <div class="fg h" id="d-edit-vport-wrap" style="margin-bottom:6px">
+            <div style="display:flex;align-items:center;gap:6px;margin-bottom:4px">
+              <label class="fl" style="font-size:11px;margin:0">interface <span id="d-edit-vport-label" style="color:var(--acc)"></span></label>
+              <span style="font-size:10px;color:var(--txt3);margin-left:auto">vport #:</span>
+              <input class="fc bsm" id="d-edit-vport-idx" type="number" min="1" max="64" value="1"
+                style="width:54px;padding:2px 5px;font-size:11px" oninput="diagUpdateVportLabel()">
+            </div>
+            <textarea class="fc" id="d-edit-vport-cmds" rows="4"
+              style="font-family:monospace;font-size:11px"
+              placeholder="service-port 1 user-vlan untagged vlan 1415&#10;port-identification operator-profile service-port 1 POINT"></textarea>
+          </div>
           <div class="fg" style="margin-bottom:8px">
             <label class="fl" style="font-size:11px">pon-onu-mng <span id="d-edit-pon-label" style="color:var(--acc)"></span></label>
             <textarea class="fc" id="d-edit-pon-cmds" rows="4"
