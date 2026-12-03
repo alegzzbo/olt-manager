@@ -2893,6 +2893,18 @@ function regPollStart(){
 // COPY ONU
 // ════════════════════════════════════
 
+const _cpOriginalVlanConfigs = new WeakMap();
+
+function _cpTrackOnu(onu) {
+  const row = {...onu, checked: true};
+  _cpOriginalVlanConfigs.set(row, {
+    interface_lines: [...(onu.interface_lines || [])],
+    pon_mng_lines: [...(onu.pon_mng_lines || [])],
+    vport_lines: [...(onu.vport_lines || [])],
+  });
+  return row;
+}
+
 function cpSrcChange(val) {
   // SN mode source toggle
   const oxdDiv = document.getElementById('cp-src-oxidized');
@@ -2992,7 +3004,7 @@ async function copyRead() {
     }
 
     if(d.onus?.length) {
-      S.copyOnus = d.onus.map(o => ({...o, checked: true}));
+      S.copyOnus = d.onus.map(_cpTrackOnu);
       renderCopyTable();
       show('cp-list-card');
       const cntEl = document.getElementById('cp-cnt');
@@ -3252,7 +3264,7 @@ async function _cpResolveConflicts(conflicts) {
         const olt = document.getElementById('cp-s-olt').value;
         d = await POST('/copy/read_by_sn', {olt, sns: [c.sn], _force_iface: choice});
       }
-      if(d.onus?.length) toAdd.push(...d.onus.map(o => ({...o, checked: true})));
+      if(d.onus?.length) toAdd.push(...d.onus.map(_cpTrackOnu));
     } catch(e) {
       toast(`Ошибка загрузки ${c.sn}: ${e.message}`, 'err');
     }
@@ -3301,18 +3313,32 @@ async function copyWrite(){
   const olt=gv('cp-d-olt'),op=gv('cp-op'),notes=gv('cp-notes');
   let port=gv('cp-d-port').trim();
   if(port && !port.startsWith('gpon-olt_')) port = 'gpon-olt_' + port;
-  const sel=S.copyOnus.filter(o=>o.checked);
+  const selected=S.copyOnus.filter(o=>o.checked);
   const vlan_rules = _cpGetVlanRules();
   if(!olt||!port){toast('Укажите цель','warn');return;}
-  if(!sel.length){toast('Нет выбранных','warn');return;}
+  if(!selected.length){toast('Нет выбранных','warn');return;}
+  const sel=selected.map(o=>({...o}));
+  const original_vlan_configs=selected.map(o=>_cpOriginalVlanConfigs.get(o) || o);
   const rDesc = vlan_rules.length
     ? `\nЗамены VLAN: ${vlan_rules.map(r=>r.from_vlan+'→'+r.to_vlan).join(', ')}`
     : '';
-  if(!confirm(`Записать ${sel.length} ONU на ${olt} ${port}?${rDesc}`))return;
-  setBtnLoad('btn-cp-write',true,'📤 Записать');
-  termClear('cp-term');
-  termPrint('cp-term',`⏳ Запуск переноса ${sel.length} ONU...`);
+  setBtnLoad('btn-cp-write',true,'Проверка VLAN');
+  let taskStarted = false;
   try{
+    const preview=await POST('/copy/generate',{olt,target_port:port,onus:sel,vlan_rules,original_vlan_configs});
+    const unchanged=preview.unchanged_vlan_onus;
+    if(!Array.isArray(unchanged)) throw new Error('Не удалось проверить изменение VLAN');
+    let warning = '';
+    if(unchanged.length) {
+      const sns = unchanged.slice(0, 6).join(', ');
+      const more = unchanged.length > 6 ? ` и ещё ${unchanged.length - 6}` : '';
+      warning = `\n\n⚠️ Изменение VLAN не обнаружено у ${unchanged.length} ONU (${sns}${more}).`;
+    }
+    if(!confirm(`Записать ${sel.length} ONU на ${olt} ${port}?${rDesc}${warning}`))return;
+
+    setBtnLoad('btn-cp-write',true,'📤 Записать');
+    termClear('cp-term');
+    termPrint('cp-term',`⏳ Запуск переноса ${sel.length} ONU...`);
     const d=await POST('/copy/write',{olt,target_port:port,onus:sel,operator:op,notes,vlan_rules});
     if(d.error){ termPrint('cp-term','❌ '+d.error,'te'); toast('Ошибка: '+d.error,'err'); return; }
     const task_id = d.task_id;
@@ -3335,10 +3361,12 @@ async function copyWrite(){
       window._sock?.off('copy_progress', onProgress);
       setBtnLoad('btn-cp-write', false, '📤 Записать');
     }, 300000);
+    taskStarted = true;
   }catch(e){
     termPrint('cp-term','❌ '+e.message,'te');
     toast('Ошибка: '+e.message,'err');
-    setBtnLoad('btn-cp-write',false,'📤 Записать');
+  }finally{
+    if(!taskStarted) setBtnLoad('btn-cp-write',false,'📤 Записать');
   }
 }
 

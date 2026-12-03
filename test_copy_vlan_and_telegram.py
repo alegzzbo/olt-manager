@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import runpy
@@ -76,6 +77,50 @@ class CopyVlanTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn('interface vport-1/1/1.1:1', response.json['commands'])
         self.assertIn('service-port 1 user-vlan untagged vlan 200', response.json['commands'])
+
+    def test_vlan_check_uses_original_configs_and_effective_rules(self):
+        client = _authenticated_client(copy_bp)
+        configs = [
+            {'sn': 'RULE', 'vport_lines': ['service-port 12 user-vlan untagged vlan 100']},
+            {'sn': 'UNCHANGED', 'vport_lines': ['service-port 12 user-vlan untagged vlan 150']},
+            {'sn': 'EDITED', 'pon_mng_lines': ['service INET gemport 1 vlan 350']},
+            {'sn': 'UNKNOWN', 'interface_lines': ['description vlan 100']},
+            {'sn': 'SWAPPED', 'vport_lines': ['service-port 1 user-vlan 350 vlan 450']},
+        ]
+        originals = [*configs[:2], {'pon_mng_lines': ['service INET gemport 1 vlan 150']}, *configs[3:]]
+        rules = [*self.rules, {'from_vlan': '350', 'to_vlan': '450'}, {'from_vlan': '450', 'to_vlan': '350'}]
+        with patch('routes.copy_onu.get_olt_config', return_value={'vendor': 'zte_c620'}):
+            response = client.post('/api/copy/generate', json={
+                'olt': 'C620', 'target_port': 'gpon-olt_1/1/1', 'onus': configs,
+                'original_vlan_configs': originals, 'vlan_rules': rules,
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json['unchanged_vlan_onus'], ['UNCHANGED', 'UNKNOWN'])
+
+    def test_write_sends_the_same_mapped_vlan_as_preview(self):
+        client = _authenticated_client(copy_bp)
+        config = {'vendor': 'zte_c620', 'name': 'C620', 'prompt': '#', 'cmds': {'write': 'write'}}
+        payload = {
+            'olt': 'C620', 'target_port': 'gpon-olt_1/1/1', 'vlan_rules': self.rules,
+            'onus': [{'sn': 'ZTEGC1234567', 'type': 'F660',
+                      'vport_lines': ['service-port 100 user-vlan untagged vlan 100']}],
+        }
+        with (
+            patch('routes.copy_onu.get_olt_config', return_value=config),
+            patch('routes.copy_onu.olt_run', return_value=['']),
+            patch('routes.copy_onu.olt_run_write') as write,
+            patch('connection_manager.cm._submit_bg', side_effect=asyncio.run),
+            patch('routes.copy_onu.db_conn', return_value=nullcontext(None)),
+            patch('routes.copy_onu.execute'),
+            patch('routes.copy_onu.audit'),
+        ):
+            preview = client.post('/api/copy/generate', json=payload)
+            response = client.post('/api/copy/write', json=payload)
+        self.assertEqual(response.status_code, 200)
+        expected = 'service-port 100 user-vlan untagged vlan 200'
+        self.assertIn(expected, preview.json['commands'])
+        sent = [cmd for call in write.call_args_list for cmd, _ in call.args[1]]
+        self.assertIn(expected, sent)
 
 
 def _authenticated_client(blueprint):

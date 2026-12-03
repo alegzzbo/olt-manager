@@ -499,6 +499,7 @@ _VLAN_FIELD = re.compile(
     re.IGNORECASE,
 )
 _VLAN_LIST_ITEM = re.compile(r'((?:^|,)\s*)([0-9]+)(?=\s*(?:,|$))')
+_VLAN_SECTIONS = ('interface_lines', 'pon_mng_lines', 'vport_lines')
 
 
 def _apply_vlan_rules(lines: list[str], rules: list[dict]) -> list[str]:
@@ -532,6 +533,30 @@ def _apply_vlan_rules(lines: list[str], rules: list[dict]) -> list[str]:
             for line in lines]
 
 
+def _remap_onu_vlans(onu: dict, rules: list[dict]) -> dict:
+    if not rules:
+        return onu
+    return {**onu, **{section: _apply_vlan_rules(onu.get(section, []), rules)
+                      for section in _VLAN_SECTIONS}}
+
+
+def _vlan_signature(onu: dict, sections: tuple[str, ...]) -> list[tuple[str, str, str]]:
+    fields = []
+    for section in sections:
+        for line in onu.get(section, []):
+            if not _VLAN_COMMAND.match(line):
+                continue
+            for match in _VLAN_FIELD.finditer(line):
+                if match['field'] is None:
+                    continue
+                name = match['field'].strip().lower()
+                for value in match['values'].split(','):
+                    # Keep ranges intact and ignore spacing and leading zeroes.
+                    normalized = '-'.join(part.strip().lstrip('0') or '0' for part in value.split('-'))
+                    fields.append((section, name, normalized))
+    return fields
+
+
 @copy_bp.post('/write')
 @login_required
 @validated(parse_copy_write)
@@ -546,11 +571,7 @@ def write(data):
     user       = get_current_user()
     task_id    = str(uuid.uuid4())[:8]
 
-    if vlan_rules:
-        for onu in onus:
-            onu['interface_lines'] = _apply_vlan_rules(onu.get('interface_lines', []), vlan_rules)
-            onu['pon_mng_lines']   = _apply_vlan_rules(onu.get('pon_mng_lines', []),   vlan_rules)
-            onu['vport_lines']     = _apply_vlan_rules(onu.get('vport_lines', []),     vlan_rules)
+    onus = [_remap_onu_vlans(onu, vlan_rules) for onu in onus]
 
     try:
         cfg = get_olt_config(olt_name)
@@ -776,12 +797,19 @@ def generate():
     except Exception:
         cfg = None
 
-    if vlan_rules:
-        onus = [{**o,
-                 'interface_lines': _apply_vlan_rules(o.get('interface_lines', []), vlan_rules),
-                 'pon_mng_lines':   _apply_vlan_rules(o.get('pon_mng_lines', []),   vlan_rules),
-                 'vport_lines':     _apply_vlan_rules(o.get('vport_lines', []),     vlan_rules),
-                 } for o in onus]
+    originals = d.get('original_vlan_configs')
+    onus = [_remap_onu_vlans(onu, vlan_rules) for onu in onus]
+    if originals is not None:
+        if (not isinstance(originals, list) or len(originals) != len(onus)
+                or not all(isinstance(original, dict) for original in originals)):
+            return jsonify({'error': 'Не удалось сопоставить исходные настройки VLAN'}), 400
+        sections = _VLAN_SECTIONS if _is_c620(cfg) else _VLAN_SECTIONS[:-1]
+        unchanged = []
+        for original, onu in zip(originals, onus):
+            current = _vlan_signature(onu, sections)
+            if not current or current == _vlan_signature(original, sections):
+                unchanged.append(onu.get('sn') or onu.get('onu_port') or 'ONU')
+        return jsonify({'unchanged_vlan_onus': unchanged})
 
     if _is_c620(cfg):
         # same sequence the write phase sends (names shown in canonical form)
