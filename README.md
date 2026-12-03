@@ -26,6 +26,8 @@
 
 ## Быстрый старт (для администратора)
 
+Для установки из ZIP выполните `python scripts/package_deploy.py` в корне репозитория и передайте на сервер `archives/olt-man-deploy.zip`. Порядок установки описан в [DEPLOY_README.md](DEPLOY_README.md).
+
 ```bash
 python3 -m venv venv
 venv/bin/pip install -r requirements.txt gunicorn

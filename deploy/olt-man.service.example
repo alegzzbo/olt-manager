@@ -1,0 +1,23 @@
+[Unit]
+Description=OLT Manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=olt-man
+Group=olt-man
+WorkingDirectory=/opt/olt-man
+EnvironmentFile=/etc/olt-man.env
+ExecStart=/opt/olt-man/venv/bin/gunicorn -c gunicorn.conf.py 'app:create_app()'
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=olt-man
+
+[Install]
+WantedBy=multi-user.target

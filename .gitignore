@@ -34,3 +34,4 @@ users.json
 deploy.sh
 commit.cmd
 patch/
+/archives/
