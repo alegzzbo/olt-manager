@@ -488,19 +488,48 @@ def read():
     return jsonify({'task_id': task_id})
 
 
+_VLAN_COMMAND = re.compile(
+    r'^\s*(?:no\s+)?(?:service-port|service|vlan(?:-filter)?|onu-vlan|switchport)(?=\s|$)',
+    re.IGNORECASE,
+)
+_VLAN_FIELD = re.compile(
+    r'''"[^"]*"|'[^']*'|(?<!\S)description\b.*$|'''
+    r'(?<!\S)(?P<field>(?:(?:user-|def-|up-|down-|inner-|outer-|[sc]-?)?vlan)\s+)'
+    r'(?P<values>[0-9]+(?:\s*[-,]\s*[0-9]+)*)(?!\S)',
+    re.IGNORECASE,
+)
+_VLAN_LIST_ITEM = re.compile(r'((?:^|,)\s*)([0-9]+)(?=\s*(?:,|$))')
+
+
 def _apply_vlan_rules(lines: list[str], rules: list[dict]) -> list[str]:
     if not rules:
         return lines
-    result = []
-    for line in lines:
-        for rule in rules:
-            fv = str(rule.get('from_vlan', '')).strip()
-            tv = str(rule.get('to_vlan', '')).strip()
-            if not fv or not tv or fv == tv:
-                continue
-            line = re.sub(r'\b' + re.escape(fv) + r'\b', tv, line)
-        result.append(line)
-    return result
+    mapping = {}
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        source = str(rule.get('from_vlan', '')).strip()
+        target = str(rule.get('to_vlan', '')).strip()
+        if (re.fullmatch(r'[0-9]{1,4}', source) and re.fullmatch(r'[0-9]{1,4}', target)
+                and 1 <= int(source) <= 4094 and 1 <= int(target) <= 4094 and source != target):
+            mapping.setdefault(source, target)
+    if not mapping:
+        return lines
+
+    def replace_field(match: re.Match) -> str:
+        field = match['field']
+        if field is None:
+            return match[0]
+
+        def replace_item(item: re.Match) -> str:
+            original = item[2]
+            return item[1] + mapping.get(original, original)
+
+        # A range covers multiple VLANs, so replacing its endpoints changes its meaning.
+        return field + _VLAN_LIST_ITEM.sub(replace_item, match['values'])
+
+    return [_VLAN_FIELD.sub(replace_field, line) if _VLAN_COMMAND.match(line) else line
+            for line in lines]
 
 
 @copy_bp.post('/write')

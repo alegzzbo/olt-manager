@@ -1,6 +1,9 @@
 """Parse Telegram chat export JSON to build address book: {sn -> (login, address)}"""
-import re
+import json
 import logging
+from os import PathLike
+import re
+from typing import BinaryIO
 
 log = logging.getLogger(__name__)
 
@@ -67,7 +70,9 @@ def _clean_address(text: str) -> str:
     for pat in _STOP_PATTERNS:
         text = re.split(pat, text, flags=re.I)[0]
     text = re.sub(rf'(?<=[\s,.\-\u2013\u2014])({_DAYS}).*$', '', text, flags=re.I)
-    text = re.sub(r'[\s,.\-]+\d{{1,2}}(?:\s*-\s*\d{{1,2}})?$', '', text)
+    # A bare number may be a house or flat number. Strip only marked dates.
+    text = re.sub(r'[\s,;]+дата(?:\s*:\s*|\s+)\d{1,2}(?:\s*[-–—]\s*\d{1,2})?\s*$',
+                  '', text, flags=re.I)
     text = re.split(
         r'\b(переоформление|переоформить|подкл|подключение)\b(?!\s+на\b).*',
         text, flags=re.I)[0]
@@ -108,17 +113,18 @@ def _db_lookup(old_sn: str):
     return None
 
 
-def parse_telegram(path: str, since_id: int = 0) -> tuple:
+def parse_telegram(path: str | PathLike[str] | BinaryIO, since_id: int = 0) -> tuple:
     """
-    Parse Telegram JSON export. Logic identical to original script.
+    Parse a Telegram JSON export from a path or an already open upload stream.
     since_id: skip new message processing for id <= since_id.
               addr_map always built for ALL messages for reply lookup.
     Returns (dict{sn: (login, address)}, max_message_id).
     """
-    import json
-
-    with open(path, encoding='utf-8-sig') as f:
-        data = json.load(f)
+    if isinstance(path, (str, PathLike)):
+        with open(path, encoding='utf-8-sig') as f:
+            data = json.load(f)
+    else:
+        data = json.load(path)
 
     messages = data.get('messages', [])
     max_id = max((m['id'] for m in messages), default=0)
@@ -227,16 +233,16 @@ def parse_telegram(path: str, since_id: int = 0) -> tuple:
 
 
 def save_address_book(db: dict) -> int:
-    from db import db_conn, execute, upsert_sql
+    if not db:
+        return 0
+    from db import db_conn, executemany, upsert_sql
     import datetime
     now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
-    count = 0
     sql = upsert_sql('address_book', ['sn', 'login', 'address', 'updated_at'], 'sn')
+    rows = ((sn, login, address, now) for sn, (login, address) in db.items())
     with db_conn() as conn:
-        for sn, (login, address) in db.items():
-            execute(conn, sql, (sn, login, address, now))
-            count += 1
-    return count
+        executemany(conn, sql, rows)
+    return len(db)
 
 
 def lookup_address(sn: str) -> dict:

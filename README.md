@@ -6,6 +6,7 @@
 
 | Я хочу… | Документ |
 |---|---|
+| Продолжить разработку с Codex | [AGENTS.md](AGENTS.md) и [skills.md](skills.md) |
 | Пользоваться программой (диагностика, регистрация, перенос) | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) — пошаговая инструкция «для новичка» |
 | Установить, настроить, обновить, обезопасить | [docs/ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md) |
 | Подключиться из своего скрипта (REST API) | [API.md](API.md) |

@@ -1,7 +1,6 @@
 """Address book routes — /api/address/"""
 import logging
-import os
-import tempfile
+from threading import Lock
 
 from flask import Blueprint, jsonify, request
 from auth import login_required
@@ -13,6 +12,7 @@ from logger import audit, get_current_user
 
 log = logging.getLogger(__name__)
 address_bp = Blueprint('address', __name__, url_prefix='/api/address')
+_telegram_import_lock = Lock()
 
 
 @address_bp.post('/import')
@@ -32,13 +32,9 @@ def import_telegram():
     if not f.filename.endswith('.json'):
         return jsonify({'error': 'json file required'}), 400
 
-    force_full = request.form.get('full', '') == '1'
-
+    if not _telegram_import_lock.acquire(blocking=False):
+        return jsonify({'error': 'Импорт Telegram уже выполняется'}), 409
     try:
-        with tempfile.NamedTemporaryFile(suffix='.json', delete=False) as tmp:
-            f.save(tmp.name)
-            tmp_path = tmp.name
-
         from telegram_parser import parse_telegram, save_address_book
         from db import load_settings, save_settings
 
@@ -46,9 +42,8 @@ def import_telegram():
         s = load_settings()
         since_id = 0 if force_full else int(s.get('tg_last_msg_id', 0))
 
-        db, max_id = parse_telegram(tmp_path, since_id=since_id)
+        db, max_id = parse_telegram(f.stream, since_id=since_id)
         count = save_address_book(db)
-        os.unlink(tmp_path)
 
         # Save new max_id
         s['tg_last_msg_id'] = max_id
@@ -64,6 +59,8 @@ def import_telegram():
     except Exception as e:
         log.error(f'address import error: {e}')
         return jsonify({'error': safe_error(e)}), 500
+    finally:
+        _telegram_import_lock.release()
 
 
 @address_bp.post('/autofix_sn')
