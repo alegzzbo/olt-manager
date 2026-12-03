@@ -35,7 +35,7 @@ DB_PASSWORD = os.environ.get('OLT_DB_PASSWORD', 'changeme')
 # ─── APP DEFAULTS ─────────────────────────────────────────────────────────────
 
 OXIDIZED_URL   = os.environ.get('OLT_OXIDIZED_URL', '')
-OXIDIZED_MODEL = os.environ.get('OLT_OXIDIZED_MODEL', 'ZTEOLT')
+OXIDIZED_MODEL = os.environ.get('OLT_OXIDIZED_MODEL', 'ZTEOLT, ZTEOLT620')
 
 DEFAULT_SETTINGS = {
     'bras': [],
