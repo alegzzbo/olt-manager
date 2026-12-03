@@ -12,6 +12,7 @@ Keys stored in settings.json api_keys list (plaintext — treat file as secret).
 Each key has: key, name, role ('admin'|'user'), created_at, enabled.
 """
 import datetime
+from ipaddress import ip_address
 import re
 import secrets
 
@@ -623,6 +624,33 @@ def _uncfg_view(onus: list) -> list:
     return [{'sn': o.get('sn', ''), 'port': o.get('port', ''), 'model': o.get('model', ''),
              'version': o.get('version', ''), 'suggested_type': o.get('suggested_type', '')}
             for o in onus]
+
+
+@api_v1.get('/olt/lookup')
+@api_required
+def v1_olt_lookup():
+    """Resolve a configured management IP to the OLT name used by API v1."""
+    values = request.args.getlist('ip')
+    if len(values) != 1:
+        return err('Exactly one ip parameter is required')
+    try:
+        address = ip_address(values[0].strip())
+    except ValueError:
+        return err('Invalid IPv4 or IPv6 address')
+
+    matches = []
+    for olt in load_settings().get('olts', []):
+        try:
+            host = ip_address(str(olt.get('host', '')).strip())
+        except ValueError:
+            continue
+        if host == address:
+            matches.append(olt['name'])
+    if not matches:
+        return err('OLT not found', 404)
+    if len(matches) > 1:
+        return err('Multiple OLTs configured with this IP', 409)
+    return ok(data={'olt': matches[0], 'ip': str(address)})
 
 
 @api_v1.get('/olt/unconfigured')
