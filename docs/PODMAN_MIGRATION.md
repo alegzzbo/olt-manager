@@ -1,0 +1,222 @@
+# Перенос OLT Manager на Podman
+
+Инструкция для Linux-сервера с systemd, где OLT Manager уже работает как `olt-man.service`, а Podman ещё предстоит установить. Сначала соберите образ и проверьте его на пустой SQLite. Действующий сервис можно оставить включённым до раздела 5. Для первого переноса используйте ту же версию приложения, что уже работает на сервере: это упрощает откат и исключает одновременную смену схемы БД.
+
+Примеры рассчитаны на системный Podman и обратный прокси на том же сервере. Команда `sudo podman` и системная служба используют общее хранилище образов. Сам Gunicorn будет работать под UID 10001 внутри контейнера. Сохраните **один контейнер приложения и один worker Gunicorn**: Telnet-сессии и блокировки переносов ONU принадлежат процессу. [Конфигурация Gunicorn](../gunicorn.conf.py) · [Руководство администратора](ADMIN_GUIDE.md)
+
+## 1. Установить Podman
+
+Определите дистрибутив и посмотрите, откуда запускается действующая служба.
+
+```bash
+cat /etc/os-release
+systemctl show olt-man.service -p WorkingDirectory -p FragmentPath -p EnvironmentFiles
+systemctl is-enabled olt-man.service
+```
+
+Запишите исходное состояние автозапуска для отката. Выполните **один** блок установки для своей ОС.
+
+**Debian / Ubuntu**
+
+```bash
+sudo apt-get update
+sudo apt-get install -y podman unzip curl
+```
+
+**Fedora / RHEL 9 и совместимые дистрибутивы**
+
+```bash
+sudo dnf install -y podman unzip curl
+```
+
+Проверьте установку и наличие Quadlet — генератора, который превращает описание контейнера в службу systemd.
+
+```bash
+sudo podman --version
+sudo podman info --format '{{.Host.CgroupsVersion}}'
+ls /usr/lib/systemd/system-generators/podman-system-generator
+```
+
+Для системной службы ниже нужны cgroup `v2` и установленный генератор. Его путь может отличаться: проверьте состав пакета вашего дистрибутива. Если пакет старый и Quadlet в нём отсутствует, пробный контейнер из раздела 3 всё равно можно запустить. Обновите Podman до поддерживаемой дистрибутивом версии с Quadlet перед переключением службы. [Установка Podman](https://podman.io/docs/installation) · [Требования Quadlet](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html)
+
+## 2. Собрать образ из архива
+
+В примере используется архив релиза `59e2a1d`. Укажите фактический путь к архиву и тег своей версии. Команды сборки выполняйте в одном сеансе Bash. Для загрузки базового образа и зависимостей серверу нужен доступ к реестру образов, репозиторию Debian и PyPI либо к их внутренним зеркалам.
+
+```bash
+archive=/путь/к/olt-man-deploy.zip
+build_dir=$(mktemp -d)
+unzip -q "$archive" -d "$build_dir" && cd "$build_dir"
+```
+
+Убедитесь, что в новом каталоге есть `app.py`, `config.py.example` и `requirements-deploy.txt`. Используйте чистую распаковку релиза: рабочие секреты и БД передаются отдельно. Создайте `Containerfile` в этом каталоге.
+
+```bash
+cat > Containerfile <<'EOF'
+FROM docker.io/library/python:3.12-slim
+WORKDIR /app
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/oltman
+
+RUN apt-get update && apt-get install -y --no-install-recommends iputils-ping \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 10001 oltman && useradd -u 10001 -g oltman -m oltman
+
+COPY requirements.txt requirements-deploy.txt ./
+RUN python -m pip install --no-cache-dir -r requirements-deploy.txt
+COPY *.py ./
+COPY config.py.example ./config.py
+COPY routes/ ./routes/
+COPY templates/ ./templates/
+COPY static/ ./static/
+
+USER 10001:10001
+EXPOSE 5000
+CMD ["gunicorn", "-c", "gunicorn.conf.py", "app:create_app()"]
+EOF
+
+sudo podman build -t localhost/olt-man:59e2a1d .
+```
+
+## 3. Проверить образ до переноса данных
+
+Пробный экземпляр создаёт временную SQLite внутри контейнера, без списка рабочих OLT. Порт 15000 доступен с самого сервера. Для чистой установки приложение создаёт пользователя `admin` с начальным паролем `admin`; этот пробный экземпляр оставьте на loopback.
+
+```bash
+sudo podman run -d --name olt-man-smoke \
+  -p 127.0.0.1:15000:5000 \
+  -e OLT_DB_TYPE=sqlite -e OLT_DB_PATH=/tmp/olt-smoke/olt_manager.db \
+  -e OLT_WARMUP=0 -e OLT_HEALTH=0 \
+  localhost/olt-man:59e2a1d
+
+curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:15000/api/version
+curl -fsS -o /dev/null -w 'login HTTP %{http_code}\n' http://127.0.0.1:15000/login
+sudo podman logs --tail 50 olt-man-smoke
+```
+
+Ожидаются JSON с версиями файлов, HTTP 200 для страницы входа и успешный запуск Gunicorn. Если проверка прошла, удалите только пробный экземпляр с его временной БД.
+
+```bash
+sudo podman stop olt-man-smoke && sudo podman rm olt-man-smoke
+```
+
+## 4. Подготовить рабочие настройки и службу
+
+**Ключи и конфигурация.** Сохраните защищённые копии действующих `config.py`, env-файла и unit-файла с его переопределениями. В образе `config.py` создан из [примера конфигурации](../config.py.example). Если на сервере в нём были собственные значения, перенесите их в соответствующие `OLT_*` переменные либо подключите адаптированную копию файла только для чтения в `/app/config.py`. В последнем случае пользователь контейнера должен иметь право её читать.
+
+Подготовьте отдельный файл `/etc/olt-man-podman.env` с правами `0600` и владельцем `root`. Если действующая служба читает `/etc/olt-man.env`, при **первом** переносе удобно начать с его копии:
+
+```bash
+sudo install -m 600 -o root -g root /etc/olt-man.env /etc/olt-man-podman.env
+sudoedit /etc/olt-man-podman.env
+```
+
+Если исходного env-файла нет, создайте новый через `sudo install -m 600 /dev/null /etc/olt-man-podman.env` и перенесите фактические настройки службы. Формат — одна строка `ИМЯ=значение`. Сохраните прежние `OLT_ENCRYPT_KEY`, `OLT_SECRET` и параметры HTTPS. Если приложение брало ключи из рабочей БД, перенесите эту БД вместе с таблицей `app_settings` и оставьте соответствующие переменные незаданными. Новый ключ Fernet не сможет расшифровать ранее сохранённые пароли.
+
+| Действующая БД | Что указать в рабочем env-файле | Что подключить к контейнеру |
+|---|---|---|
+| SQLite | `OLT_DB_TYPE=sqlite` и `OLT_DB_PATH=/data/olt_manager.db` | Каталог с согласованной копией БД из раздела 5 |
+| MariaDB | `OLT_DB_TYPE=mariadb` и действующие `OLT_DB_HOST`, `OLT_DB_PORT`, `OLT_DB_NAME`, `OLT_DB_USER`, `OLT_DB_PASSWORD` | Существующую БД по сети. Для обычной контейнерной сети укажите доступный из контейнера адрес сервера БД |
+
+**Системная служба.** Подготовьте следующий файл в каталоге сборки. Его установка в systemd выполняется только при переключении. Пример сохраняет адрес upstream `127.0.0.1:5000` для обратного прокси.
+
+```bash
+cat > olt-man-podman.container <<'EOF'
+[Unit]
+Description=OLT Manager (Podman)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+Image=localhost/olt-man:59e2a1d
+ContainerName=olt-man
+EnvironmentFile=/etc/olt-man-podman.env
+PublishPort=127.0.0.1:5000:5000
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
+EOF
+```
+
+Перед установкой отредактируйте секцию `[Container]` под свою схему:
+
+- **SQLite.** Добавьте `Volume=/var/lib/olt-man-podman:/data:Z`. Это отдельный каталог для контейнера. На SELinux `:Z` присвоит ему частную контейнерную метку.
+- **MariaDB слушает только `127.0.0.1` этого Linux-сервера.** Вместо `PublishPort` укажите две строки из блока ниже. Контейнер получит доступ к локальной БД, а Gunicorn будет слушать только loopback хоста. Этот же вариант подходит, если сетевые правила оборудования требуют напрямую использовать маршруты управляющего сервера.
+- **Пользователи сейчас заходят прямо на IP сервера без прокси.** Сначала решите, какой адрес и порт должны быть доступны клиентам. Пример с `127.0.0.1` предназначен для локального прокси. При прямой публикации привяжите порт к нужному адресу управляющей сети и сохраните действующие ограничения доступа.
+
+```ini
+Network=host
+Exec=gunicorn -c gunicorn.conf.py --bind 127.0.0.1:5000 app:create_app()
+```
+
+Для интерфейса браузера нужен HTTP-порт приложения. Для опроса оборудования нужны **исходящие** соединения к OLT/BRAS, в частности TCP/23 и UDP/161 для SNMP. Проверьте маршруты и ACL с учётом выбранной сети. [Параметры контейнера Quadlet](https://docs.podman.io/en/latest/markdown/podman-container.unit.5.html)
+
+## 5. Переключить действующий сервис
+
+1. Назначьте окно обслуживания, закройте пользовательскую запись и дождитесь завершения переносов и регистраций ONU. Сверьте, где лежат рабочая БД и резервная копия. Для MariaDB подготовьте штатный проверяемый бэкап, например `mariadb-dump --single-transaction` для таблиц InnoDB. Для SQLite окончательную копию сделайте после остановки приложения, как показано ниже.
+2. Остановите старую службу и отключите её автозапуск, если он был включён. Сохраните старую установку для отката.
+
+```bash
+sudo systemctl stop olt-man.service
+sudo systemctl disable olt-man.service
+```
+
+3. **Только для SQLite.** Подставьте реальный `db_src`. Пример использует утилиту `sqlite3` (в Debian/Ubuntu пакет `sqlite3`, в Fedora/RHEL — `sqlite`). Исходная БД открывается для чтения. Онлайн-резервирование SQLite учитывает подтверждённые записи из WAL. Проверьте результат `quick_check`: ожидается ровно `ok`.
+
+```bash
+db_src=/opt/olt-man/db/olt_manager.db
+sudo mkdir -p /var/backups
+backup_dir=$(sudo mktemp -d /var/backups/olt-man.XXXXXXXX)
+sudo test -s "$db_src" &&
+  sudo sqlite3 -readonly "$db_src" ".backup '$backup_dir/olt_manager.db'" &&
+  sudo sqlite3 -readonly "$backup_dir/olt_manager.db" 'PRAGMA quick_check;'
+```
+
+Установите проверенную копию в отдельный каталог. Каталог и файл должны быть доступны UID 10001 для создания SQLite WAL и SHM. Если целевой файл уже есть, сначала выясните, содержит ли он изменения предыдущего запуска.
+
+```bash
+sudo install -d -m 700 -o 10001 -g 10001 /var/lib/olt-man-podman
+sudo test ! -e /var/lib/olt-man-podman/olt_manager.db &&
+  sudo install -m 600 -o 10001 -g 10001 "$backup_dir/olt_manager.db" \
+    /var/lib/olt-man-podman/olt_manager.db
+```
+
+4. Из каталога сборки установите подготовленный Quadlet и запустите службу. Секция `[Install]` в файле `.container` задаёт автозапуск при загрузке. [Автозапуск Quadlet](https://docs.podman.io/en/latest/markdown/podman-systemd.unit.5.html#enabling-unit-files)
+
+```bash
+sudo install -d /etc/containers/systemd
+sudo install -m 644 olt-man-podman.container /etc/containers/systemd/
+sudo systemctl daemon-reload
+sudo systemctl start olt-man-podman.service
+sudo systemctl status olt-man-podman.service --no-pager
+sudo journalctl -u olt-man-podman.service -n 60 --no-pager
+curl -fsS http://127.0.0.1:5000/api/version
+```
+
+5. Войдите через обычный адрес интерфейса **существующей учётной записью**. Сверьте список OLT, недавнюю историю переносов и настройки. Откройте `/monitor`, запросите состояние известного порта в режиме чтения и проверьте обновления Socket.IO через прокси. Если видите пустую установку, проверьте выбор БД, путь и монтирование. Возвращайте доступ операторам после сверки.
+
+## 6. Откат
+
+Сначала остановите контейнер и уберите его Quadlet из каталога генератора, чтобы при следующей загрузке стартовал один экземпляр.
+
+```bash
+sudo systemctl stop olt-man-podman.service
+sudo mv /etc/containers/systemd/olt-man-podman.container \
+        /etc/containers/systemd/olt-man-podman.container.disabled
+sudo systemctl daemon-reload
+```
+
+**SQLite.** Если проверка закончилась до возобновления записи и новые данные можно отбросить, старая служба готова работать со своим исходным файлом. Если уже появились операции или события, сохраните согласованную копию *контейнерной* БД тем же способом `.backup`. Укажите её в конфигурации старой службы и восстановите права на файл и каталог для её пользователя до запуска. Старая копия не содержит эти события.
+
+**MariaDB.** При одинаковой версии приложения старая служба может продолжить работу с той же БД и прежними ключами. Если одновременно обновлялась схема, сначала проверьте совместимость со старой версией. Восстановление из бэкапа требует учёта записей, появившихся после его создания.
+
+```bash
+sudo systemctl start olt-man.service
+sudo systemctl status olt-man.service --no-pager
+curl -fsS http://127.0.0.1:5000/api/version
+```
+
+Если до переноса служба имела статус `enabled`, верните автозапуск командой `sudo systemctl enable olt-man.service`. Сверьте вход, историю и диагностику известного порта по тому же списку, что и при переключении.
