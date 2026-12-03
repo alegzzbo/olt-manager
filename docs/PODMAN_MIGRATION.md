@@ -220,3 +220,55 @@ curl -fsS http://127.0.0.1:5000/api/version
 ```
 
 Если до переноса служба имела статус `enabled`, верните автозапуск командой `sudo systemctl enable olt-man.service`. Сверьте вход, историю и диагностику известного порта по тому же списку, что и при переключении.
+
+## 7. Подхватывать правки Python внутри работающего контейнера
+
+Для разработки на Linux-сервере есть готовое [дополнение к Quadlet](../podman/olt-man-podman.container.d/20-watch-python.conf). Оно монтирует каталог хоста `/srv/olt-man-src` в `/app` и включает встроенный наблюдатель Gunicorn. Когда меняется загруженный Python-модуль, Gunicorn запускает новый рабочий процесс. ID контейнера и образ остаются прежними. Во время замены процесса обрываются его фоновые задачи и пересоздаются Telnet-сессии, поэтому выполняйте правки между переносами и регистрациями ONU. [Настройки reload в Gunicorn](https://gunicorn.org/reference/settings/#reload)
+
+**Включить один раз.** Команды рассчитаны на запущенный контейнер `olt-man` из раздела 5, системный Podman и исходный каталог, который ещё не создан. Выполняйте их из корня репозитория либо скопируйте на сервер один файл `20-watch-python.conf` и укажите его путь в команде `install`. Сначала убедитесь, что рабочие данные уже вынесены в MariaDB или в SQLite на отдельном томе `/data`. Каталог с кодом будет доступен контейнеру только для чтения.
+
+```bash
+sudo test ! -e /srv/olt-man-src &&
+  sudo install -d -m 750 -o root -g 10001 /srv/olt-man-src &&
+  sudo podman cp olt-man:/app/. /srv/olt-man-src/
+sudo test -f /srv/olt-man-src/config.py && sudo test -f /srv/olt-man-src/routes/copy_onu.py
+```
+
+Копирование сохраняет фактический `config.py` из контейнера. Если каталог уже есть, сверьте его версию и конфигурацию перед подключением. Пользователю контейнера (UID 10001) нужны права чтения файлов и прохода по каталогам. Если вы уже задаёте `GUNICORN_CMD_ARGS`, объедините существующие параметры с двумя опциями из дополнения. Для этого режима требуется запуск без `--preload`, как в штатной конфигурации проекта.
+
+```bash
+sudo install -D -m 644 podman/olt-man-podman.container.d/20-watch-python.conf \
+  /etc/containers/systemd/olt-man-podman.container.d/20-watch-python.conf
+sudo systemctl daemon-reload
+sudo systemctl restart olt-man-podman.service
+sudo podman exec olt-man sh -c 'test -r /app/config.py && printenv GUNICORN_CMD_ARGS'
+```
+
+Ожидаемый вывод — `--reload --reload-engine poll`. Этот первый перезапуск нужен для подключения каталога. Далее редактируйте файлы **на хосте в `/srv/olt-man-src`**, например `routes/copy_onu.py`. При сохранении больше не нужно запускать команды Podman. Если версия Quadlet на сервере не подхватила дополнение, перенесите его две строки в секцию `[Container]` основного `.container` и повторите разовую перезагрузку службы.
+
+**Проверить без изменения логики приложения.** В первом терминале откройте журнал. Во втором запомните ID контейнера и обновите время изменения загруженного модуля:
+
+```bash
+sudo journalctl -fu olt-man-podman.service
+```
+
+```bash
+container_id=$(sudo podman inspect -f '{{.Id}}' olt-man)
+sudo touch /srv/olt-man-src/routes/copy_onu.py
+```
+
+Дождитесь в журнале сообщений Gunicorn о перезагрузке рабочего процесса и запуске worker с новым PID. Затем проверьте HTTP-ответ и ID контейнера.
+
+```bash
+curl -fsS http://127.0.0.1:5000/api/version
+test "$container_id" = "$(sudo podman inspect -f '{{.Id}}' olt-man)" && echo 'ID контейнера сохранён'
+```
+
+**Отключить.** Сохраните нужные правки из `/srv/olt-man-src` в Git. После отключения дополнения служба снова загрузит код из образа. Если параметры добавлялись прямо в основной Quadlet, уберите их оттуда.
+
+```bash
+sudo mv /etc/containers/systemd/olt-man-podman.container.d/20-watch-python.conf \
+        /etc/containers/systemd/olt-man-podman.container.d/20-watch-python.conf.disabled
+sudo systemctl daemon-reload
+sudo systemctl restart olt-man-podman.service
+```
