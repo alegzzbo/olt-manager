@@ -11,7 +11,6 @@
 | Установить, настроить, обновить, обезопасить | [docs/ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md) |
 | Подключиться из своего скрипта (REST API) | [API.md](API.md) |
 | Настроить аварии из Alertmanager | [docs/incidents.md](docs/incidents.md) |
-| Узнать, что осталось доделать по ZTE C620 | [docs/tz_c620.md](docs/tz_c620.md) |
 
 ## Что умеет
 
@@ -28,9 +27,10 @@
 ## Быстрый старт (для администратора)
 
 ```bash
-pip install -r requirements.txt
+python3 -m venv venv
+venv/bin/pip install -r requirements.txt gunicorn
 cp config.py.example config.py        # пароли и ключи задайте через переменные окружения
-gunicorn -c gunicorn.conf.py 'app:create_app()'
+venv/bin/gunicorn -c gunicorn.conf.py 'app:create_app()'
 ```
 
 Откройте `http://<сервер>:5000`, войдите, затем **Настройки → OLT / Алиасы** и добавьте оборудование.

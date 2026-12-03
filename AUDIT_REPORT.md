@@ -27,6 +27,7 @@
 # При первичной настройке создать одноразовый секрет и потребовать его смены.
 if user_count == 0:
     raise RuntimeError("Создайте администратора через безопасную процедуру установки")
+```
 
 
 ### [Высокий] SEC-02 — произвольные строки команд передаются в конфигурацию OLT
@@ -43,6 +44,7 @@ for line in custom_commands.splitlines():
     cmd = line.strip()
     if not cmd or not cmd.startswith(ALLOWED_CUSTOM_PREFIXES):
         raise ValidationError({"commands": "Команда не разрешена"})
+```
 
 
 ### [Средний] SEC-03 — `X-Forwarded-For` без доверенного proxy используется для ограничений частоты
@@ -57,9 +59,10 @@ for line in custom_commands.splitlines():
 from werkzeug.middleware.proxy_fix import ProxyFix
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)  # только за одним доверенным proxy
 ip = request.remote_addr or "unknown"
+```
 
 
-### [Средний] SEC-04 — cookie сессии по умолчанию не помечена `Secure
+### [Средний] SEC-04 — cookie сессии по умолчанию не помечена `Secure`
 
 **Файл:** [app.py](app.py):134–138.
 
@@ -71,6 +74,7 @@ ip = request.remote_addr or "unknown"
 if os.environ.get("APP_ENV") == "production" and os.environ.get("OLT_HTTPS") != "1":
     raise RuntimeError("Production deployment requires HTTPS")
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("OLT_HTTPS") == "1"
+```
 
 
 ## 2. Ошибки и логика
@@ -89,10 +93,11 @@ try:
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tmp:
         tmp_path = tmp.name
         f.save(tmp_path)
-    # parse and persis
+    # parse and persist
 finally:
     if tmp_path and os.path.exists(tmp_path):
         os.unlink(tmp_path)
+```
 
 
 ### [Высокий] BUG-02 — лимит размера запроса 256 МБ действует на все endpoint'ы
@@ -106,6 +111,7 @@ finally:
 ```python
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 # Для upload endpoint — отдельный лимит на уровне reverse proxy/WSGI и semaphore.
+```
 
 
 ### [Средний] BUG-03 — регулярное выражение для удаления суффикса дня использует двойные фигурные скобки
@@ -118,6 +124,9 @@ app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024
 
 ```python
 text = re.sub(r'[\s,.\-]+\d{1,2}(?:\s*-\s*\d{1,2})?$', '', text)
+```
+
+**Примечание после исправления.** Реализация удаляет только явно обозначенную дату. Число без обозначения даты может быть номером дома или квартиры.
 
 
 ### [Средний] BUG-04 — последовательная замена VLAN может применить правило повторно и затронуть чужие числа
@@ -134,6 +143,7 @@ pattern = re.compile(r"(?<=vlan )(" + "|".join(map(re.escape, mapping)) + r")\b"
 def replace_vlan(match):
     return mapping[match.group(1)]
 line = pattern.sub(replace_vlan, original_line)
+```
 
 
 ### [Средний] BUG-05 — общий изменяемый объект кэша настроек возвращается вызывающим сторонам
@@ -153,6 +163,7 @@ def load_settings() -> dict:
         if _settings_cache is None:
             _settings_cache = _load_settings_from_db()
         return copy.deepcopy(_settings_cache)
+```
 
 
 ## 3. Производительность и оптимизация
@@ -168,6 +179,7 @@ def load_settings() -> dict:
 ```python
 async with _session(host, community, timeout) as session:
     values = await session.get_many(batch_of_up_to_24_oids)
+```
 
 
 ### [Низкий] PERF-02 — полный импорт Telegram хранит исходный JSON и несколько производных карт в памяти
@@ -182,6 +194,7 @@ async with _session(host, community, timeout) as session:
 # Псевдокод: обработка ограниченными пакетами, без хранения полного набора сообщений.
 for batch in iter_message_batches(path, batch_size=1000):
     save_address_book_batch(batch)
+```
 
 
 ## 4. Качество кода и рефакторинг
@@ -194,11 +207,12 @@ for batch in iter_message_batches(path, batch_size=1000):
 
 **Исправление.** Разделять по устойчивым предметным областям: frontend `api`, `diagnostics`, `registration`, `settings`; backend — отдельные сервисы для API auth/registration/diagnostics; оставить маршруты тонким слоем валидации и сериализации.
 
-```javascrip
+```javascript
 // main.js — только композиция модулей
 import { initDiagnostics } from './diagnostics.js';
 import { initRegistration } from './registration.js';
 import { initSettings } from './settings.js';
+```
 
 
 ### [Низкий] QUAL-02 — дублирование реализации миграционных маршрутов
@@ -211,6 +225,7 @@ import { initSettings } from './settings.js';
 
 ```python
 from routes.migrations import mig_bp, list_migrations, delete_migration
+```
 
 
 ### [Низкий] QUAL-03 — версии зависимостей не зафиксированы и нет lock-файла
@@ -221,9 +236,10 @@ from routes.migrations import mig_bp, list_migrations, delete_migration
 
 **Исправление.** Зафиксировать проверенные версии в lock-файле/constraints, обновлять их регулярным процессом и включить автоматическую проверку зависимостей в CI.
 
-```tex
+```text
 # requirements.in содержит диапазоны; развёртывание использует сгенерированный
 # requirements.lock с точными версиями и hashes.
+```
 
 
 ## Проверки и ограничения
