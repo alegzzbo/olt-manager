@@ -31,7 +31,6 @@ config.py
 olt-man.service
 settings.json
 users.json
-docs/tz*
 deploy.sh
 commit.cmd
 patch/
