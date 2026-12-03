@@ -585,7 +585,7 @@ async function cfgSave() {
   }
   s.bras_pool_size = parseInt(gv('c-bras-pool'))||1;
   s.olt_pool_size  = parseInt(gv('c-olt-pool'))||2;
-  s.olt_keepalive_reconnect = document.getElementById('c-ka-reconnect')?.checked||false;
+  { const _ka = document.getElementById('c-ka-reconnect'); if (_ka) s.olt_keepalive_reconnect = _ka.checked; }
   // Save Zabbix config
   s.zabbix = {
     url:    gv('c-zbx-url'),
@@ -997,6 +997,11 @@ function _portAddr() {               // port is taken straight from the search-b
   return p ? `gpon-onu_${p}:1` : (S.diagOnu || '');             // port typed → port
 }
 function _portOlt() { return gv('d-olt') || S.diagOlt || ''; }
+// "olt|1/2/3" of the port shown in the PORT tab cards (for ONU ↔ PORT navigation)
+function _portKeyNow() {
+  const m = (_portAddr() || '').match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
+  return m ? `${_portOlt()}|${m[1]}` : '';
+}
 function _portSync() {                           // keep PORT tab input/label in sync
   const m = _portAddr().match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
   const lbl = document.getElementById('d-port-label');
@@ -1048,18 +1053,20 @@ async function diagRun() {
   gv2('d-onu', onu);
   S.diagOlt=olt; S.diagOnu=onu; S.diagMacs=[]; S.diagInfoData={}; S.diagSigData={};
   hide('d-smart-card');
-  // Reset filters
-  const _pf = document.getElementById('d-port-filter');
-  if(_pf) _pf.value = 'all';
-  const _sf = document.getElementById('d-port-sigs-filter');
-  if(_sf) _sf.checked = false;
-  ['d-port-sigs-card','d-port-state-card','d-port-stats-card',
-   'd-olt-sigs-card','d-olt-state-card'].forEach(id=>{
-    document.getElementById(id)?.classList.add('h');
-  });
-  // Clear port tab cards for new ONU
-  ['d-port-sigs-card','d-port-state-card','d-port-stats-card',
-   'd-olt-sigs-card','d-olt-state-card'].forEach(id => {
+  // Same port as the one already loaded in the PORT tab (ONU opened from the port list):
+  // keep its cards and filters, otherwise they would be empty when switching back
+  const _samePort = !!S.portKey && S.portKey === _portKeyNow();
+  if(!_samePort) {
+    const _pf = document.getElementById('d-port-filter');
+    if(_pf) _pf.value = 'all';
+    const _sf = document.getElementById('d-port-sigs-filter');
+    if(_sf) _sf.checked = false;
+    ['d-port-sigs-card','d-port-state-card','d-port-stats-card'].forEach(id => {
+      document.getElementById(id)?.classList.add('h');
+    });
+    S.portKey = '';
+  }
+  ['d-olt-sigs-card','d-olt-state-card'].forEach(id => {
     document.getElementById(id)?.classList.add('h');
   });
   setBtnLoad('btn-diag',true,'🔍 Диагностика');
@@ -1631,7 +1638,7 @@ async function diagPortState() {
     PORT.states  = d.states || [];
     PORT.summary = _stateSummary(PORT.states);
     diagPortStateFilter();
-    show('d-port-state-card');
+    show('d-port-state-card'); S.portKey = _portKeyNow();
     termClear('d-term-port');
     termPrint('d-term-port', _summaryText(PORT.summary));
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
@@ -2038,7 +2045,7 @@ async function diagPortSignals() {
     const d = await POST('/diag/port_signals',{olt:_portOlt(), onu_addr:_portAddr()});
     S.portSigsData = d.entries || [];
     renderPortSigsTable();
-    show('d-port-sigs-card');
+    show('d-port-sigs-card'); S.portKey = _portKeyNow();
     termClear('d-term-port');
     termPrint('d-term-port', `Сигналов: ${d.entries.length}`);
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
@@ -2088,7 +2095,7 @@ async function diagPortInterface() {
         Не распознан формат. Сырой ответ:
         <pre style="font-size:9px;margin:4px 0;overflow-x:auto">${E(d.raw)}</pre></div>`;
     }
-    show('d-port-stats-card');
+    show('d-port-stats-card'); S.portKey = _portKeyNow();
     termClear('d-term-port'); termPrint('d-term-port', d.raw || JSON.stringify(st, null, 2));
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
 }
@@ -2576,7 +2583,7 @@ async function regSelect(port, sn, lead_hint, suggested_type) {
 
   gv2('r-port', olt_port);
   gv2('r-sn',   sn);
-  gv2('r-desc', '');   // clear old description for new ONU
+  gv2('r-description', '');   // clear old description for new ONU
 
   // Pre-fill type from model map if provided
   if(suggested_type) {
@@ -4945,7 +4952,7 @@ function oxdGoToCopy(olt, sn) {
   nav('copy', document.querySelector('.ni[onclick*="copy"]'));
   setTimeout(() => {
     cpOltSelect('s', olt);
-    const snEl = document.getElementById('cp-s-sn');
+    const snEl = document.getElementById('cp-s-sns-area');
     if(snEl) { snEl.value = sn; }
     toast(`Перенос: ${olt} / ${sn}`, 'ok');
   }, 150);

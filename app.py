@@ -172,6 +172,32 @@ def create_app() -> Flask:
             except Exception:
                 pass
 
+    # Restrict users with role == 'installer' strictly to /installer and allowed APIs
+    @app.before_request
+    def _installer_role_guard():
+        from flask import request, session, redirect, url_for, jsonify
+        if session.get('role') != 'installer':
+            return
+        path = request.path
+        allowed_exact = {'/installer', '/login', '/api/auth/login', '/api/auth/logout', '/api/auth/me', '/api/v1/olt/unconfigured'}
+        if path in allowed_exact or path.startswith('/static/'):
+            return
+        if path.startswith('/api/v1/onu/') and (path.endswith('/register-auto') or path.endswith('/signal')):
+            return
+        if path.startswith('/api/'):
+            return jsonify({'ok': False, 'error': 'Forbidden — доступ запрещён для роли installer'}), 403
+        return redirect(url_for('pages.installer'))
+
+    def _valid_api_key(key) -> bool:
+        key = (key or '').strip()
+        if not key:
+            return False
+        try:
+            from routes.api_v1 import _resolve_api_key
+            return bool(_resolve_api_key(key))
+        except Exception:
+            return False
+
     # API rate limiting
     @app.before_request
     def _rate_limit():
@@ -180,7 +206,7 @@ def create_app() -> Flask:
         exempt = ('/api/auth/login',)
         if request.path.startswith('/api/') and request.path not in exempt:
             # API key requests are exempt from rate limit and CSRF
-            if request.headers.get('X-API-Key'):
+            if _valid_api_key(request.headers.get('X-API-Key')):
                 return
             ip = request.headers.get('X-Forwarded-For', request.remote_addr or '').split(',')[0].strip()
             if not check_api_rate_limit(ip):
@@ -198,9 +224,11 @@ def create_app() -> Flask:
         # Exempt login endpoint
         if request.path in ('/api/auth/login',):
             return
-        # API key requests exempt
+        # API key requests exempt — только с валидным ключом
         if request.headers.get('X-API-Key'):
-            return
+            if _valid_api_key(request.headers.get('X-API-Key')):
+                return
+            return jsonify({'error': 'Invalid or disabled API key'}), 401
         # Browser requests must include X-Requested-With
         if request.headers.get('X-Requested-With') != 'XMLHttpRequest':
             return jsonify({'error': 'CSRF check failed'}), 403
@@ -217,8 +245,9 @@ def create_app() -> Flask:
             "connect-src 'self' ws: wss:;")
         # Long-lived cache for versioned static assets (main.js?v=..., style.css?v=...)
         # The ?v=hash cache-buster ensures clients always get fresh content after deploys.
-        path = response.request.path if hasattr(response, 'request') else ''
-        if path.startswith('/static/') and response.status_code == 200:
+        from flask import request as _rq
+        path = _rq.path
+        if path.startswith('/static/') and _rq.args.get('v') and response.status_code == 200:
             response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
         return response
     app.config['PERMANENT_SESSION_LIFETIME'] = __import__('datetime').timedelta(hours=24)
@@ -269,11 +298,12 @@ def create_app() -> Flask:
     from routes.zabbix     import zabbix_bp
     from routes.oxidized   import oxidized_bp
     from routes.incidents  import incidents_bp
+    from routes.monitor    import monitor_bp
     from auth import auth_bp
 
     for bp in (auth_bp, address_bp, esb_bp, bras_bp, diag_bp, reg_bp, copy_bp,
                rogue_bp, mig_bp, settings_bp, pages_bp, api_v1, zabbix_bp,
-               oxidized_bp, incidents_bp):
+               oxidized_bp, incidents_bp, monitor_bp):
         app.register_blueprint(bp)
 
     # ── One-time background init (safe under gunicorn --preload or not) ──────
@@ -330,6 +360,20 @@ def create_app() -> Flask:
                 __import__("logging").getLogger(__name__).warning(f'OLT warmup skipped: {e!r}')
 
         threading.Thread(target=_warmup, name='olt-warmup', daemon=True).start()
+
+    # Heartbeat: TCP/23 каждые 10с; dead после 2 неудач -> мгновенные отказы вместо зависаний.
+    # Отключить: OLT_HEALTH=0.
+    if os.environ.get('OLT_HEALTH', '1') != '0':
+        def _health_targets():
+            from db import load_settings
+            s = load_settings()
+            t = [{'kind': 'olt', 'name': o.get('name'), 'host': (o.get('host') or '').strip()}
+                 for o in s.get('olts', []) if o.get('host')]
+            t += [{'kind': 'bras', 'name': b.get('name'), 'host': (b.get('host') or '').strip()}
+                  for b in s.get('bras', []) if b.get('host')]
+            return t
+        from connection_manager import cm as _cm
+        _cm.start_health(_health_targets)
 
     return app
 

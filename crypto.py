@@ -36,7 +36,24 @@ SENSITIVE_FIELDS = {
 _PREFIX = 'enc:'  # prefix to identify encrypted values
 
 
+_fernet_cache = None
+_fernet_lock = __import__('threading').Lock()
+
+
 def _get_fernet():
+    global _fernet_cache
+    if _fernet_cache is not None:
+        return _fernet_cache
+    with _fernet_lock:
+        if _fernet_cache is None:
+            _f = _get_fernet_uncached()
+            if _f is not None:      # None не кэшируем: повторим попытку при следующем вызове
+                _fernet_cache = _f
+            return _f
+        return _fernet_cache
+
+
+def _get_fernet_uncached():
     """Get Fernet instance. Lazy-initialized."""
     try:
         from cryptography.fernet import Fernet

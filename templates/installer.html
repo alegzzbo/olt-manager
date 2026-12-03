@@ -1,0 +1,1081 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>OLT-Man — Монтажник (Uncfg)</title>
+  <style>
+    :root {
+      --bg: #f4f6f9;
+      --surface: #ffffff;
+      --surface-hover: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --text-muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --primary-text: #ffffff;
+      --success: #16a34a;
+      --success-bg: #dcfce7;
+      --danger: #dc2626;
+      --danger-bg: #fee2e2;
+      --warn: #d97706;
+      --warn-bg: #fef3c7;
+      --badge-bg: #e2e8f0;
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+      --modal-backdrop: rgba(15, 23, 42, 0.55);
+      --radius: 12px;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b1120;
+        --surface: #1e293b;
+        --surface-hover: #273549;
+        --border: #334155;
+        --text: #f1f5f9;
+        --text-muted: #94a3b8;
+        --primary: #3b82f6;
+        --primary-hover: #60a5fa;
+        --primary-text: #ffffff;
+        --success: #4ade80;
+        --success-bg: rgba(22, 163, 74, 0.2);
+        --danger: #f87171;
+        --danger-bg: rgba(220, 38, 38, 0.2);
+        --warn: #fbbf24;
+        --warn-bg: rgba(217, 119, 6, 0.2);
+        --badge-bg: #334155;
+        --shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+        --modal-backdrop: rgba(0, 0, 0, 0.72);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding-bottom: 32px;
+    }
+
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      box-shadow: var(--shadow);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 1.05rem;
+    }
+
+    .brand-badge {
+      background: var(--primary);
+      color: var(--primary-text);
+      font-size: 0.75rem;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-weight: 600;
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    button {
+      font-family: inherit;
+      cursor: pointer;
+      border: none;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.92rem;
+      min-height: 42px;
+      padding: 0 14px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.15s, opacity 0.15s, transform 0.05s;
+    }
+
+    button:active {
+      transform: scale(0.98);
+    }
+
+    button:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      color: var(--primary-text);
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+    }
+
+    .btn-secondary {
+      background: var(--badge-bg);
+      color: var(--text);
+    }
+
+    .btn-sm {
+      min-height: 36px;
+      padding: 0 12px;
+      font-size: 0.85rem;
+    }
+
+    .container {
+      max-width: 960px;
+      margin: 0 auto;
+      padding: 14px 16px;
+    }
+
+    .toolbar {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .search-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+    }
+
+    .search-input, .text-input {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      min-height: 44px;
+      padding: 0 12px;
+      font-size: 0.95rem;
+      width: 100%;
+    }
+
+    .search-input {
+      padding-right: 38px;
+    }
+
+    .search-input:focus, .text-input:focus {
+      outline: 2px solid var(--primary);
+      border-color: transparent;
+    }
+
+    .clear-search-btn {
+      position: absolute;
+      right: 6px;
+      width: 32px;
+      height: 32px;
+      min-height: 32px;
+      padding: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 1rem;
+    }
+
+    .clear-search-btn:hover {
+      background: var(--badge-bg);
+      color: var(--text);
+    }
+
+    .live-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 0 12px;
+      min-height: 44px;
+      font-size: 0.88rem;
+      font-weight: 500;
+      white-space: nowrap;
+      user-select: none;
+      cursor: pointer;
+    }
+
+    .live-toggle input {
+      width: 18px;
+      height: 18px;
+      accent-color: var(--primary);
+    }
+
+    .status-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.82rem;
+      color: var(--text-muted);
+      margin-bottom: 10px;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .alert {
+      padding: 12px 14px;
+      border-radius: var(--radius);
+      margin-bottom: 14px;
+      font-size: 0.9rem;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .alert-danger {
+      background: var(--danger-bg);
+      color: var(--danger);
+      border: 1px solid var(--danger);
+    }
+
+    .alert-warn {
+      background: var(--warn-bg);
+      color: var(--warn);
+      border: 1px solid var(--warn);
+    }
+
+    .alert-success {
+      background: var(--success-bg);
+      color: var(--success);
+      border: 1px solid var(--success);
+    }
+
+    .table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      box-shadow: var(--shadow);
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    th {
+      text-align: left;
+      padding: 12px 14px;
+      font-size: 0.8rem;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-hover);
+    }
+
+    td {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    tbody tr {
+      cursor: pointer;
+      transition: background 0.12s;
+    }
+
+    tbody tr:hover {
+      background: var(--surface-hover);
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-weight: 600;
+      font-size: 0.95rem;
+    }
+
+    .pill {
+      display: inline-block;
+      background: var(--badge-bg);
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      font-weight: 600;
+    }
+
+    @media (max-width: 680px) {
+      .table-wrap {
+        background: transparent;
+        border: none;
+        box-shadow: none;
+      }
+
+      thead {
+        display: none;
+      }
+
+      tbody {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      tbody tr {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 6px 10px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: var(--radius);
+        padding: 14px;
+        box-shadow: var(--shadow);
+      }
+
+      tbody td {
+        padding: 0;
+        border: none;
+      }
+
+      td[data-label="OLT"] {
+        grid-column: 1 / 2;
+        font-weight: 700;
+        font-size: 0.98rem;
+      }
+
+      td[data-label="Порт"] {
+        grid-column: 2 / 3;
+        text-align: right;
+      }
+
+      td[data-label="Серийник"] {
+        grid-column: 1 / -1;
+        font-size: 1.05rem;
+        padding-top: 4px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      td[data-label="Модель"] {
+        grid-column: 1 / 2;
+        font-size: 0.85rem;
+        color: var(--text-muted);
+      }
+
+      td[data-label="Действие"] {
+        grid-column: 2 / 3;
+        justify-self: end;
+      }
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 40px 20px;
+      color: var(--text-muted);
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+
+    .spinner {
+      width: 18px;
+      height: 18px;
+      border: 2.5px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 50%;
+      display: inline-block;
+      animation: spin 0.7s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: var(--modal-backdrop);
+      z-index: 50;
+      display: none;
+      align-items: flex-end;
+      justify-content: center;
+    }
+
+    .modal-backdrop.open {
+      display: flex;
+    }
+
+    @media (min-width: 681px) {
+      .modal-backdrop {
+        align-items: center;
+        padding: 16px;
+      }
+    }
+
+    .modal {
+      background: var(--surface);
+      width: 100%;
+      max-width: 500px;
+      border-radius: 18px 18px 0 0;
+      padding: 20px 18px 26px;
+      max-height: 92vh;
+      overflow-y: auto;
+      box-shadow: 0 -4px 24px rgba(0, 0, 0, 0.25);
+      animation: slideUp 0.18s ease-out;
+    }
+
+    @media (min-width: 681px) {
+      .modal {
+        border-radius: 16px;
+        padding: 24px;
+      }
+    }
+
+    @keyframes slideUp {
+      from { transform: translateY(24px); opacity: 0; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+
+    .modal-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+    }
+
+    .modal-title {
+      font-size: 1.15rem;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .close-btn {
+      background: var(--badge-bg);
+      color: var(--text);
+      width: 36px;
+      height: 36px;
+      min-height: 36px;
+      padding: 0;
+      border-radius: 50%;
+      font-size: 1.2rem;
+    }
+
+    .info-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      background: var(--bg);
+      padding: 12px;
+      border-radius: 10px;
+      margin-bottom: 14px;
+      font-size: 0.88rem;
+    }
+
+    .info-item span {
+      display: block;
+      font-size: 0.75rem;
+      color: var(--text-muted);
+    }
+
+    .form-group {
+      margin-bottom: 12px;
+    }
+
+    .form-group label {
+      display: block;
+      font-size: 0.83rem;
+      font-weight: 600;
+      margin-bottom: 4px;
+      color: var(--text-muted);
+    }
+
+    .form-row-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    .modal-footer {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 16px;
+    }
+
+    .signal-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      margin-top: 12px;
+    }
+
+    .signal-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-top: 8px;
+    }
+
+    .sig-card {
+      background: var(--surface);
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+
+    .sig-val {
+      font-family: var(--font-mono);
+      font-size: 1.05rem;
+      font-weight: 700;
+    }
+
+    .sig-ok { color: var(--success); }
+    .sig-warn { color: var(--warn); }
+    .sig-bad { color: var(--danger); }
+
+    details.advanced {
+      margin-top: 10px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+    }
+
+    details.advanced summary {
+      cursor: pointer;
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      padding: 4px 0;
+    }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span>OLT-Man</span>
+    <span class="brand-badge" id="totalBadge">0</span>
+  </div>
+  <div class="header-actions">
+    <button type="button" class="btn-primary btn-sm" id="btnRefresh">
+      <span id="refreshIcon">↻</span> Обновить
+    </button>
+  </div>
+</header>
+
+<div class="container">
+  <div id="globalAlert" class="alert alert-danger hidden"></div>
+  <div id="oltErrorsAlert" class="alert alert-warn hidden"></div>
+
+  <!-- Search & Live toggle -->
+  <div class="toolbar">
+    <div class="search-wrap">
+      <input
+        type="text"
+        id="uncfgFilterBox"
+        name="uncfg_filter_query"
+        class="search-input"
+        placeholder="Поиск по SN, OLT или порту..."
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+        readonly
+        onfocus="this.removeAttribute('readonly')"
+      />
+      <button type="button" id="btnClearSearch" class="clear-search-btn hidden" aria-label="Очистить поиск">✕</button>
+    </div>
+    <label class="live-toggle" title="Опросить все OLT в реальном времени вместо кэша">
+      <input type="checkbox" id="liveCheckbox" />
+      <span>Live</span>
+    </label>
+  </div>
+
+  <div class="status-bar">
+    <span id="statusText">Загрузка списка...</span>
+    <span id="modeText"></span>
+  </div>
+
+  <div id="listContainer"></div>
+</div>
+
+<!-- Registration Modal -->
+<div class="modal-backdrop" id="regModal">
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-header">
+      <h2 class="modal-title">Регистрация ONU</h2>
+      <button type="button" class="close-btn" id="closeRegModal" aria-label="Закрыть">✕</button>
+    </div>
+
+    <div class="info-grid">
+      <div class="info-item">
+        <span>OLT</span>
+        <strong id="mOlt">—</strong>
+      </div>
+      <div class="info-item">
+        <span>Порт</span>
+        <strong class="mono" id="mPort">—</strong>
+      </div>
+      <div class="info-item">
+        <span>Серийный номер</span>
+        <strong class="mono" id="mSn">—</strong>
+      </div>
+      <div class="info-item">
+        <span>Модель / Тип</span>
+        <strong id="mModel">—</strong>
+      </div>
+    </div>
+
+    <div id="modalAlert" class="alert hidden"></div>
+
+    <form id="regForm" autocomplete="off">
+      <div class="form-group">
+        <label for="fDesc">Описание / Адрес / Договор (опционально)</label>
+        <input type="text" id="fDesc" name="onu_description" class="text-input" autocomplete="off" placeholder="Например: ул. Ленина 10, кв 5 (15510134)" />
+      </div>
+
+      <details class="advanced">
+        <summary>Параметры профилей (если нужно переопределить)</summary>
+        <div style="margin-top: 10px;">
+          <div class="form-row-2">
+            <div class="form-group">
+              <label for="fVlan">VLAN (авто если пусто)</label>
+              <input type="number" id="fVlan" name="onu_vlan" class="text-input" autocomplete="off" placeholder="Авто" />
+            </div>
+            <div class="form-group">
+              <label for="fLead">ONU ID (lead)</label>
+              <input type="number" id="fLead" name="onu_lead" class="text-input" autocomplete="off" placeholder="Авто" min="1" max="128" />
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="fType">Тип ONU</label>
+            <input type="text" id="fType" name="onu_type" class="text-input" autocomplete="off" placeholder="Авто по маппингу" />
+          </div>
+          <label class="live-toggle" style="width: 100%; margin-top: 4px;">
+            <input type="checkbox" id="fForce" />
+            <span>Обойти паузу 5 мин (force)</span>
+          </label>
+        </div>
+      </details>
+
+      <div id="regResultBox" class="signal-box hidden">
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+          <div>
+            <div style="font-size: 0.78rem; color: var(--text-muted);">Зарегистрирован как</div>
+            <div class="mono" id="resOnuIface" style="font-size: 1rem;">—</div>
+          </div>
+          <button type="button" class="btn-secondary btn-sm" id="btnCheckSignal">📶 Сигнал</button>
+        </div>
+        <div id="signalResult" class="signal-grid hidden"></div>
+      </div>
+
+      <div class="modal-footer" id="regFooter">
+        <button type="button" class="btn-secondary" id="btnDryRun">План (Dry-Run)</button>
+        <button type="submit" class="btn-primary" id="btnSubmitReg">Зарегистрировать</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script>
+  let allItems = [];
+  let selectedItem = null;
+  let lastRegisteredOnu = null;
+
+  const listContainer   = document.getElementById('listContainer');
+  const searchInput     = document.getElementById('uncfgFilterBox');
+  const btnClearSearch  = document.getElementById('btnClearSearch');
+  const liveCheckbox    = document.getElementById('liveCheckbox');
+  const totalBadge      = document.getElementById('totalBadge');
+  const statusText      = document.getElementById('statusText');
+  const modeText        = document.getElementById('modeText');
+  const globalAlert     = document.getElementById('globalAlert');
+  const oltErrorsAlert  = document.getElementById('oltErrorsAlert');
+  const btnRefresh      = document.getElementById('btnRefresh');
+
+  async function apiFetch(path, options = {}) {
+    const url = `/api/v1${path}`;
+    const headers = {
+      'Accept': 'application/json',
+      ...(options.headers || {})
+    };
+    if (options.body && !headers['Content-Type']) {
+      headers['Content-Type'] = 'application/json';
+    }
+    if (options.method && options.method !== 'GET') {
+      headers['X-Requested-With'] = 'XMLHttpRequest';
+    }
+
+    const res = await fetch(url, {
+      ...options,
+      headers,
+      credentials: 'same-origin'
+    });
+
+    if (res.status === 401) {
+      window.location.href = `/login?next=${encodeURIComponent(window.location.pathname)}`;
+      throw new Error('Требуется авторизация');
+    }
+
+    let json = null;
+    try {
+      json = await res.json();
+    } catch (_) {
+      throw new Error(`HTTP ${res.status}: неверный ответ сервера`);
+    }
+
+    if (!res.ok || !json.ok) {
+      const msg = json.error || `Ошибка HTTP ${res.status}`;
+      const err = new Error(msg);
+      err.status = res.status;
+      err.payload = json;
+      throw err;
+    }
+    return json;
+  }
+
+  function showGlobalError(msg) {
+    if (!msg) {
+      globalAlert.classList.add('hidden');
+      return;
+    }
+    globalAlert.textContent = msg;
+    globalAlert.classList.remove('hidden');
+  }
+
+  async function loadUncfg() {
+    const isLive = liveCheckbox.checked;
+    btnRefresh.disabled = true;
+    showGlobalError(null);
+    oltErrorsAlert.classList.add('hidden');
+    statusText.innerHTML = `<span class="spinner" style="width:13px;height:13px;vertical-align:-2px;margin-right:6px;"></span>${isLive ? 'Опрос всех OLT (live)...' : 'Загрузка из кэша...'}`;
+
+    try {
+      const resp = await apiFetch(`/olt/unconfigured${isLive ? '?live=1' : ''}`);
+      const oltsObj = resp.data?.olts || {};
+      const items = [];
+      const errors = [];
+      const oltNames = Object.keys(oltsObj).sort();
+
+      for (const oltName of oltNames) {
+        const entry = oltsObj[oltName];
+        if (entry.error) {
+          errors.push(`${oltName}: ${entry.error}`);
+        }
+        for (const onu of (entry.onus || [])) {
+          items.push({
+            olt: oltName,
+            port: onu.port || '',
+            sn: onu.sn || '',
+            model: onu.model || '',
+            version: onu.version || '',
+            suggested_type: onu.suggested_type || '',
+            checked_at: entry.checked_at || ''
+          });
+        }
+      }
+
+      allItems = items;
+      renderList();
+
+      totalBadge.textContent = items.length;
+      const nowStr = new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      statusText.textContent = `Обновлено в ${nowStr}`;
+      modeText.textContent = resp.live ? 'Режим: Live' : 'Режим: Кэш';
+
+      if (errors.length) {
+        oltErrorsAlert.innerHTML = `<div><strong>Недоступные OLT (${errors.length}):</strong> ${escapeHtml(errors.join('; '))}</div>`;
+        oltErrorsAlert.classList.remove('hidden');
+      }
+    } catch (err) {
+      showGlobalError(`Не удалось получить список: ${err.message}`);
+      statusText.textContent = 'Ошибка загрузки';
+    } finally {
+      btnRefresh.disabled = false;
+    }
+  }
+
+  function renderList() {
+    const q = searchInput.value.trim().toLowerCase();
+    btnClearSearch.classList.toggle('hidden', !q);
+
+    const filtered = allItems.filter(item => {
+      if (!q) return true;
+      return (
+        item.sn.toLowerCase().includes(q) ||
+        item.olt.toLowerCase().includes(q) ||
+        item.port.toLowerCase().includes(q) ||
+        item.model.toLowerCase().includes(q)
+      );
+    });
+
+    if (!filtered.length) {
+      listContainer.innerHTML = `
+        <div class="empty-state">
+          <div style="font-size: 1.8rem; margin-bottom: 6px;">📡</div>
+          <div style="font-weight: 600; color: var(--text);">Незарегистрированных ONU не найдено</div>
+          <div style="font-size: 0.85rem; margin-top: 4px;">Подключите терминал к оптической линии и нажмите «Обновить»</div>
+        </div>
+      `;
+      return;
+    }
+
+    const rowsHtml = filtered.map((item, idx) => {
+      const modelLabel = [item.model, item.suggested_type].filter(Boolean).join(' · ') || '—';
+      return `
+        <tr data-idx="${idx}">
+          <td data-label="OLT">
+            <div>${escapeHtml(item.olt)}</div>
+          </td>
+          <td data-label="Порт">
+            <span class="pill mono">${escapeHtml(item.port)}</span>
+          </td>
+          <td data-label="Серийник">
+            <span class="mono">${escapeHtml(item.sn)}</span>
+          </td>
+          <td data-label="Модель">
+            <span>${escapeHtml(modelLabel)}</span>
+          </td>
+          <td data-label="Действие" style="text-align: right;">
+            <button type="button" class="btn-primary btn-sm">Регистрация</button>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    listContainer.innerHTML = `
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>OLT</th>
+              <th>Порт</th>
+              <th>Серийный номер</th>
+              <th>Модель / Тип</th>
+              <th style="text-align: right;">Действие</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+
+    listContainer.querySelectorAll('tbody tr').forEach(tr => {
+      tr.addEventListener('click', () => {
+        const idx = Number(tr.dataset.idx);
+        openRegModal(filtered[idx]);
+      });
+    });
+  }
+
+  const regModal = document.getElementById('regModal');
+  const modalAlert = document.getElementById('modalAlert');
+  const regResultBox = document.getElementById('regResultBox');
+  const signalResult = document.getElementById('signalResult');
+
+  function showModalAlert(msg, type = 'danger') {
+    if (!msg) {
+      modalAlert.classList.add('hidden');
+      return;
+    }
+    modalAlert.className = `alert alert-${type}`;
+    modalAlert.textContent = msg;
+    modalAlert.classList.remove('hidden');
+  }
+
+  function openRegModal(item) {
+    selectedItem = item;
+    lastRegisteredOnu = null;
+
+    document.getElementById('mOlt').textContent = item.olt;
+    document.getElementById('mPort').textContent = item.port;
+    document.getElementById('mSn').textContent = item.sn;
+    document.getElementById('mModel').textContent = [item.model, item.suggested_type].filter(Boolean).join(' / ') || 'Авто';
+
+    document.getElementById('fDesc').value = '';
+    document.getElementById('fVlan').value = '';
+    document.getElementById('fLead').value = '';
+    document.getElementById('fType').value = item.suggested_type || '';
+    document.getElementById('fForce').checked = false;
+
+    showModalAlert(null);
+    regResultBox.classList.add('hidden');
+    signalResult.classList.add('hidden');
+    document.getElementById('btnSubmitReg').disabled = false;
+    document.getElementById('btnDryRun').disabled = false;
+
+    regModal.classList.add('open');
+  }
+
+  function closeRegModal() {
+    regModal.classList.remove('open');
+  }
+
+  function buildRegPayload(dryRun = false) {
+    const payload = {
+      sn: selectedItem.sn,
+      olt_port: selectedItem.port
+    };
+    const desc = document.getElementById('fDesc').value.trim();
+    const vlan = document.getElementById('fVlan').value.trim();
+    const lead = document.getElementById('fLead').value.trim();
+    const type = document.getElementById('fType').value.trim();
+    const force = document.getElementById('fForce').checked;
+
+    if (desc) payload.description = desc;
+    if (vlan) payload.vlan = vlan;
+    if (lead) payload.lead = Number(lead);
+    if (type) payload.type = type;
+    if (force) payload.force = true;
+    if (dryRun) payload.dry_run = true;
+
+    return payload;
+  }
+
+  async function submitRegistration(dryRun = false) {
+    if (!selectedItem) return;
+    const btnSubmit = document.getElementById('btnSubmitReg');
+    const btnDry = document.getElementById('btnDryRun');
+    btnSubmit.disabled = true;
+    btnDry.disabled = true;
+    showModalAlert(null);
+
+    const oltEncoded = encodeURIComponent(selectedItem.olt);
+    try {
+      const resp = await apiFetch(`/onu/${oltEncoded}/register-auto`, {
+        method: 'POST',
+        body: JSON.stringify(buildRegPayload(dryRun))
+      });
+
+      if (dryRun) {
+        const p = resp.data?.plan || {};
+        showModalAlert(
+          `План: порт ${p.olt_port}, ID ${p.lead}, тип ${p.type || 'авто'}, VLAN ${p.vlan}, профиль ${p.line_profile || '—'}`,
+          'warn'
+        );
+        btnSubmit.disabled = false;
+        btnDry.disabled = false;
+        return;
+      }
+
+      const data = resp.data || {};
+      const onuIface = data.onu_iface || `${selectedItem.port.replace('gpon-olt_', 'gpon-onu_')}:${data.lead || '?'}`;
+      lastRegisteredOnu = { olt: selectedItem.olt, onu: onuIface };
+
+      showModalAlert(`ONU успешно зарегистрирована! VLAN: ${data.vlan || '—'}, ID: ${data.lead || '—'}`, 'success');
+      document.getElementById('resOnuIface').textContent = onuIface;
+      regResultBox.classList.remove('hidden');
+
+      allItems = allItems.filter(x => !(x.olt === selectedItem.olt && x.sn === selectedItem.sn));
+      totalBadge.textContent = allItems.length;
+      renderList();
+
+      btnDry.disabled = false;
+    } catch (err) {
+      showModalAlert(err.message, 'danger');
+      btnSubmit.disabled = false;
+      btnDry.disabled = false;
+    }
+  }
+
+  async function checkSignal() {
+    if (!lastRegisteredOnu) return;
+    const btn = document.getElementById('btnCheckSignal');
+    btn.disabled = true;
+    btn.textContent = 'Замер...';
+
+    try {
+      const { olt, onu } = lastRegisteredOnu;
+      const onuEnc = onu.replace(/\//g, '%2F');
+      const resp = await apiFetch(`/onu/${encodeURIComponent(olt)}/${onuEnc}/signal`);
+      const sigs = resp.data?.signals || {};
+
+      const formatSig = (val) => {
+        if (val === undefined || val === null || val === '') return '<span class="sig-val">—</span>';
+        const num = Number(val);
+        let cls = 'sig-ok';
+        if (!Number.isNaN(num)) {
+          if (num < -27 || num > -8) cls = 'sig-bad';
+          else if (num < -24) cls = 'sig-warn';
+        }
+        return `<span class="sig-val ${cls}">${val} dBm</span>`;
+      };
+
+      signalResult.innerHTML = `
+        <div class="sig-card">
+          <div style="font-size:0.75rem;color:var(--text-muted);">ONU RX</div>
+          ${formatSig(sigs.onu_rx)}
+        </div>
+        <div class="sig-card">
+          <div style="font-size:0.75rem;color:var(--text-muted);">OLT RX</div>
+          ${formatSig(sigs.olt_rx)}
+        </div>
+      `;
+      signalResult.classList.remove('hidden');
+    } catch (err) {
+      showModalAlert(`Не удалось снять сигнал: ${err.message}`, 'warn');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '📶 Сигнал';
+    }
+  }
+
+  btnRefresh.addEventListener('click', loadUncfg);
+  liveCheckbox.addEventListener('change', loadUncfg);
+  searchInput.addEventListener('input', renderList);
+  btnClearSearch.addEventListener('click', () => {
+    searchInput.value = '';
+    renderList();
+    searchInput.focus();
+  });
+
+  document.getElementById('closeRegModal').addEventListener('click', closeRegModal);
+  regModal.addEventListener('click', (e) => {
+    if (e.target === regModal) closeRegModal();
+  });
+
+  document.getElementById('regForm').addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitRegistration(false);
+  });
+  document.getElementById('btnDryRun').addEventListener('click', () => submitRegistration(true));
+  document.getElementById('btnCheckSignal').addEventListener('click', checkSignal);
+
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  loadUncfg();
+</script>
+</body>
+</html>

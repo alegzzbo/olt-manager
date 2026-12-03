@@ -1486,9 +1486,9 @@
       <div class="mt">✏️ Редактировать запись</div>
       <div class="fg"><label class="fl">SN</label><input class="fc" id="addr-edit-sn"></div>
       <div class="fg"><label class="fl">Логин</label><input class="fc" id="addr-edit-login"></div>
-      <div class="fg"><label class="fl">Адрес</label><input class="fc" id="addr-edit-address"></div>
+      <div class="fg"><label class="fl">Адрес</label><input class="fc" id="addr-edit-addr"><input type="hidden" id="addr-edit-sn-old"></div>
       <div class="mf">
-        <button class="btn be bsm" onclick="addrEditDelete()" style="margin-right:auto">🗑 Удалить</button>
+        <button class="btn be bsm" id="addr-edit-del" onclick="addrEditDelete()" style="margin-right:auto">🗑 Удалить</button>
         <button class="btn bg bsm" onclick="closeModal('addr-edit-modal')">Отмена</button>
         <button class="btn bok" onclick="addrEditSave()">💾 Сохранить</button>
       </div>
@@ -1505,7 +1505,7 @@
       <div class="fg"><label class="fl">Логин</label><input class="fc" id="u-name" placeholder="ivanov"></div>
       <div class="fg"><label class="fl">Пароль</label><input class="fc" type="password" id="u-pass" placeholder=""></div>
       <div class="fg"><label class="fl">Роль</label>
-        <select class="fc" id="u-role"><option value="user">user</option><option value="admin">admin</option></select>
+        <select class="fc" id="u-role"><option value="user">user</option><option value="installer">installer (монтажник)</option><option value="admin">admin</option></select>
       </div>
       <button class="btn bok bsm" onclick="userAdd()" style="margin-top:14px">+ Добавить</button>
     </div>

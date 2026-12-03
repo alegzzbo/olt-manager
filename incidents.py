@@ -421,7 +421,9 @@ def host_alive(host: str, ports=(23, 22, 80, 443), timeout: float = 2.0) -> bool
     except Exception as e:
         log.debug(f'host_alive tcp {host}: {e}')
     try:
-        return subprocess.run(['ping', '-c', '1', '-W', '2', host],
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.:-]{0,252}', str(host)):
+            return False
+        return subprocess.run(['ping', '-c', '1', '-W', '2', '--', host],
                               capture_output=True, timeout=5).returncode == 0
     except Exception:
         return False

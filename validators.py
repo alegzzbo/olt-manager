@@ -75,6 +75,14 @@ def _opt_str(val: Any, max_len: int = 256, pattern: re.Pattern | None = None,
     return s
 
 
+def _opt_line(val: Any, max_len: int = 256, name: str = '') -> str:
+    """Однострочное значение для CLI: без CR/LF/NUL (защита от инъекции команд)."""
+    s = _opt_str(val, max_len, name=name)
+    if any(c in s for c in ('\r', '\n', '\x00')):
+        raise ValidationError({name: 'недопустимые символы'})
+    return s
+
+
 def _list_of_str(val: Any, max_items: int = 256, name: str = '',
                  pattern: re.Pattern | None = None) -> list[str]:
     if not isinstance(val, list):
@@ -125,17 +133,17 @@ def parse_reg_register(d: dict) -> dict:
     except ValueError as e:
         errors['lead'] = str(e)
 
-    out['line_profile']      = _opt_str(d.get('line_profile'),    128, name='line_profile')
-    out['service_profile']   = _opt_str(d.get('service_profile'), 128, name='service_profile')
+    out['line_profile']      = _opt_line(d.get('line_profile'),    128, name='line_profile')
+    out['service_profile']   = _opt_line(d.get('service_profile'), 128, name='service_profile')
     out['replace']           = bool(d.get('replace', False))
     out['eth_vlans']         = d.get('eth_vlans', {}) if isinstance(d.get('eth_vlans'), dict) else {}
     out['gem_services']      = d.get('gem_services', []) if isinstance(d.get('gem_services'), list) else []
 
     # Pass-through fields read by routes/reg.py:register()
-    out['type']              = _opt_str(d.get('type'),            32,   name='type')
-    out['onu_type']          = _opt_str(d.get('onu_type'),        32,   name='onu_type')
-    out['description']       = _opt_str(d.get('description'),     256,  name='description')
-    out['replace_sn']        = _opt_str(d.get('replace_sn'),      64,   name='replace_sn')
+    out['type']              = _opt_line(d.get('type'),            32,   name='type')
+    out['onu_type']          = _opt_line(d.get('onu_type'),        32,   name='onu_type')
+    out['description']       = _opt_line(d.get('description'),     256,  name='description')
+    out['replace_sn']        = _opt_line(d.get('replace_sn'),      64,   name='replace_sn')
     out['pon_mng_extra']     = _opt_str(d.get('pon_mng_extra'),   2048, name='pon_mng_extra')
     out['interface_extra']   = _opt_str(d.get('interface_extra'), 2048, name='interface_extra')
     out['interface_cmds']    = _opt_str(d.get('interface_cmds'),  4096, name='interface_cmds')

@@ -121,8 +121,10 @@ def _uncfg_list(olt_name: str):
         try:
             from snmp import snmp_uncfg_onus_sync
             rows = snmp_uncfg_onus_sync(cfg['host'], community, timeout=15.0)
-            # C620: empty SNMP result goes to the telnet fallback
-            if rows is not None and not (vendor == 'zte_c620' and not rows):
+            # C620: SNMP answered without errors and the list is empty → nothing to register,
+            # no Telnet session needed. (An SNMP error raises and goes to the fallback below.)
+            # Other ZTE: an empty answer is verified over Telnet (their SNMP table is unreliable).
+            if rows or vendor == 'zte_c620':
                 onus = []
                 for r in rows:
                     if not r.get('sn'):
@@ -316,6 +318,17 @@ def detect_onu():
     return jsonify(_detect_core(d.get('olt', ''), d.get('sn', '').strip()))
 
 
+def _poll_onu_signals(olt_name: str, cfg: dict, onu_iface: str, timeout: int = 15) -> dict:
+    """ONU signals: SNMP first, Telnet 'sh pon power attenuation' as fallback."""
+    from parsers import parse_signals
+    import snmp_first
+    sigs = snmp_first.onu_signals(cfg, onu_iface)
+    if sigs is not None:
+        return sigs
+    outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_iface), cfg['prompt'])], timeout)
+    return parse_signals(outs[0] if outs else '')
+
+
 def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = '') -> None:
     """
     Start a background coroutine that polls for ONU signal every 10s.
@@ -334,12 +347,9 @@ def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = ''
         for attempt in range(1, 25):  # 24 × 10s = 4 minutes
             try:
                 await asyncio.sleep(10)
-                outs = await asyncio.get_event_loop().run_in_executor(
-                    None,
-                    lambda: olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_iface), cfg['prompt'])], 15)
+                sigs = await asyncio.get_event_loop().run_in_executor(
+                    None, lambda: _poll_onu_signals(olt_name, cfg, onu_iface)
                 )
-                raw  = outs[0] if outs else ''
-                sigs = parse_signals(raw)
                 rx   = sigs.get('onu_rx') or sigs.get('olt_rx')
                 tx   = sigs.get('onu_tx') or sigs.get('olt_tx')
                 if rx is not None:
@@ -348,9 +358,9 @@ def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = ''
                         with db_conn() as conn:
                             db_exec(conn,
                                 'UPDATE registrations SET signal_rx=?, signal_tx=? '
-                                'WHERE id=(SELECT id FROM registrations '
+                                'WHERE id=(SELECT id FROM (SELECT id FROM registrations '
                                 '          WHERE onu_iface=? AND olt=? '
-                                '          ORDER BY timestamp DESC LIMIT 1)',
+                                '          ORDER BY timestamp DESC LIMIT 1) AS _r)',
                                 (rx, tx, onu_iface, olt_name))
                     except Exception as e:
                         import logging
@@ -941,11 +951,7 @@ def save_signal():
 
     try:
         cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_iface), cfg['prompt'])], 15)
-        raw  = outs[0] if outs else ''
-
-        from parsers import parse_signals
-        sigs = parse_signals(raw)
+        sigs = _poll_onu_signals(olt_name, cfg, onu_iface)
 
         rx = sigs.get('onu_rx') or sigs.get('olt_rx')
         tx = sigs.get('onu_tx') or sigs.get('olt_tx')
@@ -956,9 +962,9 @@ def save_signal():
                 # Update most recent registration row for this ONU
                 db_exec(conn,
                     'UPDATE registrations SET signal_rx=?, signal_tx=? '
-                    'WHERE id=(SELECT id FROM registrations '
+                    'WHERE id=(SELECT id FROM (SELECT id FROM registrations '
                     '          WHERE onu_iface=? AND olt=? '
-                    '          ORDER BY timestamp DESC LIMIT 1)',
+                    '          ORDER BY timestamp DESC LIMIT 1) AS _r)',
                     (rx, tx, onu_iface, olt_name))
 
         return jsonify({'ok': True, 'signals': sigs, 'rx': rx, 'tx': tx})

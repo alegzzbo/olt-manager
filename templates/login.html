@@ -48,6 +48,7 @@ async function login() {
     });
     const d = await r.json();
     if (r.ok) {
+      if (d.role === 'installer') { window.location.href = '/installer'; return; }
       const n = new URLSearchParams(location.search).get('next') || '/';
       window.location.href = (n.startsWith('/') && !n.startsWith('//') && !n.includes('\\')) ? n : '/';
     }

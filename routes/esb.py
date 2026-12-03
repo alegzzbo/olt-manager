@@ -9,7 +9,7 @@ import urllib.parse
 import json
 
 from flask import Blueprint, jsonify, request
-from auth import login_required
+from auth import login_required, admin_required
 
 log = logging.getLogger(__name__)
 
@@ -63,7 +63,7 @@ def _cache_get(q: str) -> dict | None:
                            (key, key))
         if not row:
             return None
-        cached_at = datetime.datetime.fromisoformat(row['cached_at'])
+        cached_at = (row['cached_at'] if isinstance(row['cached_at'], datetime.datetime) else datetime.datetime.fromisoformat(row['cached_at']))
         if (datetime.datetime.utcnow() - cached_at).total_seconds() > CACHE_TTL:
             return None
         res = json.loads(row['result_json'])
@@ -144,7 +144,7 @@ def _cache_list_get(q: str) -> list | None:
             row = fetchone(conn, 'SELECT list_json, cached_at FROM esb_cache_list WHERE q=?', (key,))
         if not row:
             return None
-        cached_at = datetime.datetime.fromisoformat(row['cached_at'])
+        cached_at = (row['cached_at'] if isinstance(row['cached_at'], datetime.datetime) else datetime.datetime.fromisoformat(row['cached_at']))
         if (datetime.datetime.utcnow() - cached_at).total_seconds() > CACHE_TTL:
             return None
         res = json.loads(row['list_json'])
@@ -503,7 +503,7 @@ def esb_batch():
 
 
 @esb_bp.delete('/cache')
-@login_required
+@admin_required
 def cache_clear():
     """Clear entire ESB cache (admin action)."""
     try:
@@ -519,7 +519,7 @@ def cache_clear():
 
 
 @esb_bp.delete('/cache/<path:q>')
-@login_required
+@admin_required
 def cache_invalidate(q: str):
     """Invalidate cache for specific query."""
     _cache_invalidate(q)

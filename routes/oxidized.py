@@ -1171,7 +1171,7 @@ def status():
         dups  = fetchall(db,
             'SELECT COUNT(*) AS n FROM ('
             '  SELECT sn FROM oxidized_cache GROUP BY sn HAVING COUNT(DISTINCT olt_name)>1'
-            ')')[0]['n']
+            ') AS dup_sns')[0]['n']
         syncs = fetchall(db,
             'SELECT olt_name, synced_at FROM oxidized_sync ORDER BY synced_at DESC LIMIT 50')
         olt_counts = fetchall(db,

@@ -216,8 +216,9 @@ def _fetch_oxd_config(olt_name: str) -> str:
     from olt_driver import get_olt_config
     import urllib.request as _ur
     s = load_settings()
-    oxd_url   = s.get('oxidized_url', '').rstrip('/')
-    oxd_token = s.get('oxidized_token', '')
+    _ox = s.get('oxidized') or {}
+    oxd_url   = (_ox.get('url') or s.get('oxidized_url', '')).rstrip('/')
+    oxd_token = _ox.get('token') or s.get('oxidized_token', '')
     if not oxd_url:
         return ''
     cfg  = get_olt_config(olt_name)
@@ -244,6 +245,25 @@ def get_cached_sn_map(olt_name: str) -> dict:
                     m = _RE_ONU_IFACE.match(r['onu_iface'] or '')
                     if m:
                         res[(int(m.group(1)), int(m.group(2)), int(m.group(3)))] = r['sn']
+                return res
+        return {}
+    finally:
+        db.close()
+
+
+def get_cached_type_map(olt_name: str) -> dict:
+    """Oxidized cache -> {(slot, port, lead): onu_type}. Empty dict if OLT not cached."""
+    from db import get_db, fetchall
+    db = get_db()
+    try:
+        for n in _get_name_variants(olt_name):
+            rows = fetchall(db, 'SELECT onu_iface, onu_type FROM oxidized_cache WHERE olt_name=?', (n,))
+            if rows:
+                res = {}
+                for r in rows:
+                    m = _RE_ONU_IFACE.match(r['onu_iface'] or '')
+                    if m and r['onu_type']:
+                        res[(int(m.group(1)), int(m.group(2)), int(m.group(3)))] = r['onu_type']
                 return res
         return {}
     finally:

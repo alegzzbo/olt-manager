@@ -39,7 +39,7 @@ def audit(username: str, action: str, olt: str,
             execute(conn,
                 'INSERT INTO audit_log (timestamp, username, action, olt, detail, result) '
                 'VALUES (?, ?, ?, ?, ?, ?)',
-                (now, username, action, olt, detail, result),
+                (now, username, action, olt, detail, (result or '')[:16]),
             )
     except Exception as e:
         log.error(f'audit DB write failed: {e}')

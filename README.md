@@ -19,8 +19,10 @@
 - **Регистрация ONU** — выбрал серийник из списка, программа заполнила порт, тип, номер, VLAN; осталось нажать «Зарегистрировать».
 - **Unconfigured ONU** — список ONU, которые подключили к сети, но ещё не зарегистрировали (по всем OLT).
 - **Перенос ONU** с порта на порт, **журнал** всех регистраций и переносов.
+- **Мобильная страница монтажника** (`/installer`) — упрощённая регистрация обнаруженных ONU и замер сигнала с телефона для роли `installer`.
+- **Мониторинг соединений** (`/monitor`) — живой статус Telnet-пулов OLT и сессий BRAS, TCP/23 heartbeat и сброс пулов OLT.
 - **Аварии** из Alertmanager, **Rogue ONU**, **Oxidized**, адресная книга.
-- **REST API** для автоматизации, в том числе регистрация одним полем (`sn`).
+- **REST API** для автоматизации и интеграций (например, с NetBox): поиск OLT по IP управления, список физических GPON-портов, состояния портов и ONU с меткой `X-Observed-At`, диагностика и регистрация одним полем (`sn`). Подробности — в [API.md](API.md).
 
 ## Быстрый старт (для администратора)
 
@@ -39,9 +41,9 @@ gunicorn -c gunicorn.conf.py 'app:create_app()'
 app.py, auth.py, db.py, config.py(.example), gunicorn.conf.py
 connection_manager.py   # постоянные Telnet-соединения с OLT, фоновые проверки
 olt_driver.py           # команды для каждого вендора, перевод имён портов
-snmp.py                 # быстрый опрос OLT по SNMP
+snmp.py, snmp_first.py  # быстрый опрос OLT по SNMP (с Telnet fallback)
 parsers.py, validators.py, olt_profiles.py
-routes/                 # страницы и API (diag, reg, copy_onu, api_v1, bras, rogue, ...)
-templates/, static/     # внешний вид
+routes/                 # страницы и API (diag, reg, copy_onu, api_v1, bras, monitor, ...)
+templates/, static/     # внешний вид (index.html, installer.html, monitor.html)
 docs/                   # документация
 ```

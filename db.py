@@ -931,7 +931,9 @@ def load_users() -> dict:
                         'prefs':    json.loads(r.get('prefs') or '{}')
                     } for r in rows}
     except Exception as e:
-        log.warning(f'load_users DB error: {e}')
+        # fail closed: при ошибке БД НЕ подставляем admin/admin
+        log.error(f'load_users DB error: {e}')
+        return {}
     # Fallback: legacy JSON file
     try:
         from config import USERS_FILE

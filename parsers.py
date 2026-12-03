@@ -304,7 +304,26 @@ _RE_ETH_KV    = re.compile(r'^\s*(?P<key>[^:]+):\s*(?P<value>.+)$', re.M)
 _RE_ONU_STATE = re.compile(
     r'(?P<idx>\d+/\d+/\d+:\d+)\s+(?P<admin>\S+)\s+(?P<omcc>\S+)\s+(?P<phase>\S+)\s+(?P<channel>\S+)'
 )
-_RE_ONU_BASE  = re.compile(r'gpon-onu_(\d+/\d+/\d+:\d+)\s+\S+\s+\S+\s+SN:(\S+)')
+_RE_ONU_BASE  = re.compile(r'gpon[-_]onu[-_](\d+/\d+/\d+:\d+)\s+\S+\s+\S+\s+SN:(\S+)')
+_RE_ONU_STATE_EMPTY  = re.compile(
+    r'no related information|no onu\b|no such onu|not exist|onu number:\s*0(?:/0)?\b',
+    re.I,
+)
+_RE_OLT_HARD_ERROR   = re.compile(
+    r'^\s*%Error\b|Invalid input|Ambiguous command|Incomplete command|Unknown command|\bError:',
+    re.I | re.M,
+)
+_RE_OLT_CODE_LINE    = re.compile(r'^\s*%Code\b.*$', re.I | re.M)
+_RE_ONU_STATE_HEADER = re.compile(
+    r'^\s*(?:OnuIndex|Admin\s+State|OMCC\s+State|Phase\s+State|Channel)\b',
+    re.I,
+)
+_RE_CLI_ECHO         = re.compile(r'^\s*(?:sh|show|display)\s+', re.I)
+_RE_CLI_PROMPT       = re.compile(r'^\s*[A-Za-z0-9._-]+(?:\([^)]+\))?[#>]\s*$')
+
+
+class OltOutputError(RuntimeError):
+    """Raised when OLT CLI returns an error or unexpected unparseable output."""
 
 
 def parse_signals(raw: str) -> dict:
@@ -372,7 +391,52 @@ def parse_eth_interfaces(raw: str) -> list[dict]:
     return ifaces
 
 
-def parse_onu_state(raw_state: str, raw_baseinfo: str = '') -> list[dict]:
+def _validate_empty_onu_state_raw(raw_state: str) -> None:
+    """Validate that an empty parse_onu_state() result comes from an empty port, not an error."""
+    if not raw_state or not raw_state.strip():
+        raise OltOutputError('No response from OLT')
+
+    hard = _RE_OLT_HARD_ERROR.search(raw_state)
+    if hard:
+        for line in raw_state.splitlines():
+            if _RE_OLT_HARD_ERROR.search(line):
+                raise OltOutputError(line.strip())
+
+    empty_ok = bool(_RE_ONU_STATE_EMPTY.search(raw_state))
+    if not empty_ok:
+        code_m = _RE_OLT_CODE_LINE.search(raw_state)
+        if code_m:
+            raise OltOutputError(code_m.group(0).strip())
+
+    if empty_ok:
+        return
+
+    lines = [ln.strip() for ln in raw_state.splitlines() if ln.strip()]
+    if lines and _RE_CLI_ECHO.match(lines[0]):
+        lines = lines[1:]
+    if lines and _RE_CLI_PROMPT.match(lines[-1]):
+        lines = lines[:-1]
+
+    has_header = any(_RE_ONU_STATE_HEADER.match(ln) for ln in lines)
+    leftover = [
+        ln for ln in lines
+        if not _RE_ONU_STATE_HEADER.match(ln) and not re.fullmatch(r'[-=_]+', ln)
+    ]
+    if leftover:
+        raise OltOutputError(f'Unexpected onu_state output: {leftover[0][:160]}')
+    if not has_header:
+        raise OltOutputError('No onu_state data in OLT response')
+
+
+def parse_onu_state(raw_state: str, raw_baseinfo: str = '', *, strict: bool = False) -> list[dict]:
+    """Parse 'sh gpon onu state' output and optionally merge SNs from 'baseinfo'."""
+    if strict and raw_state:
+        hard = _RE_OLT_HARD_ERROR.search(raw_state)
+        if hard:
+            for line in raw_state.splitlines():
+                if _RE_OLT_HARD_ERROR.search(line):
+                    raise OltOutputError(line.strip())
+
     sn_map = {m.group(1): m.group(2) for m in _RE_ONU_BASE.finditer(raw_baseinfo)}
     states = []
     for line in raw_state.splitlines():
@@ -384,6 +448,8 @@ def parse_onu_state(raw_state: str, raw_baseinfo: str = '') -> list[dict]:
                 'phase': g['phase'], 'channel': g['channel'],
                 'sn': sn_map.get(g['idx'], ''),
             })
+    if strict and not states:
+        _validate_empty_onu_state_raw(raw_state)
     return states
 
 

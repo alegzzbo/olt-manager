@@ -12,6 +12,7 @@ Keys stored in settings.json api_keys list (plaintext — treat file as secret).
 Each key has: key, name, role ('admin'|'user'), created_at, enabled.
 """
 import datetime
+from ipaddress import ip_address
 import re
 import secrets
 
@@ -20,7 +21,7 @@ from functools import wraps
 
 from connection_manager import cm
 from db import load_settings, save_settings, get_db
-from parsers import enrich_session, parse_signals
+from parsers import enrich_session, parse_signals, OltOutputError
 from validators import safe_bras_interface, safe_bras_name, canon_iface, safe_sn, ValidationError
 
 api_v1 = Blueprint('api_v1', __name__, url_prefix='/api/v1')
@@ -36,6 +37,47 @@ def ok(data=None, **extra):
         r['data'] = data
     r.update(extra)
     return jsonify(r)
+
+
+def observation_time() -> str:
+    """Return current UTC timestamp in ISO-8601 format with Z suffix."""
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def observed(data, timestamp: str):
+    """Wrap data in ok() and attach X-Observed-At UTC response header."""
+    response = ok(data=data)
+    response.headers['X-Observed-At'] = timestamp
+    return response
+
+
+def last_offline_at(history: list[dict]) -> str | None:
+    """Return latest OfflineTime with explicit UTC offset, or None if absent/naive."""
+    events = []
+    for row in history:
+        raw = row.get('OfflineTime')
+        if not raw or raw == '0000-00-00 00:00:00':
+            continue
+        try:
+            event = datetime.datetime.fromisoformat(raw.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+        if event.utcoffset() is None:
+            return None
+        events.append(event)
+    return max(events).isoformat() if events else None
+
+
+def _format_api_states(states: list[dict]) -> list[dict]:
+    """Ensure API state entries include canonical onu_addr alongside idx."""
+    formatted = []
+    for row in states:
+        item = dict(row)
+        idx = str(item.get('idx', '') or '')
+        if not item.get('onu_addr') and idx:
+            item['onu_addr'] = idx if idx.startswith('gpon-onu_') else f'gpon-onu_{idx}'
+        formatted.append(item)
+    return formatted
 
 
 def err(msg: str, code: int = 400):
@@ -79,6 +121,17 @@ def _resolve_api_key(key: str) -> dict | None:
     return None
 
 
+# Role 'installer' (field technicians): only registration of discovered ONU + signal check
+_INSTALLER_ENDPOINTS = {'api_v1.v1_onu_register_auto', 'api_v1.v1_olt_unconfigured_all',
+                        'api_v1.v1_onu_signal'}
+
+
+def _installer_denied():
+    if getattr(g, 'api_role', '') == 'installer' and request.endpoint not in _INSTALLER_ENDPOINTS:
+        return err('Forbidden — role installer may only register ONU', 403)
+    return None
+
+
 def api_required(f):
     """
     Accept either:
@@ -96,7 +149,8 @@ def api_required(f):
                 return err('Invalid or disabled API key', 401)
             g.api_role = rec.get('role', 'user')
             g.api_user = f"apikey:{rec.get('name', key[:8])}"
-            return f(*args, **kwargs)
+            denied = _installer_denied()
+            return denied if denied else f(*args, **kwargs)
 
         # 2. Session cookie
         if 'user' in session:
@@ -104,7 +158,8 @@ def api_required(f):
             u = load_users().get(session['user'], {})
             g.api_role = u.get('role', 'user')
             g.api_user = session['user']
-            return f(*args, **kwargs)
+            denied = _installer_denied()
+            return denied if denied else f(*args, **kwargs)
 
         return err('Unauthorized — provide X-API-Key header or login first', 401)
     return decorated
@@ -200,7 +255,7 @@ def revoke_key(key_prefix):
             found = True
             if action == 'delete':
                 continue           # drop from list
-            k = {**k, 'enabled': False}
+            k = {**k, 'enabled': (action == 'enable')}
         new_keys.append(k)
     if not found:
         return err('Key not found', 404)
@@ -305,32 +360,55 @@ def v1_bras_traffic():
 
 # ─── ONU ─────────────────────────────────────────────────────────────────────
 
+def _onu_full(olt_name: str, onu_addr: str):
+    """
+    Full ONU diagnostics. Telnet only for detail-info (auth history);
+    signals and MAC table come from SNMP first, Telnet is the fallback.
+    Returns (data, timestamp, None) or (None, None, error_response).
+    """
+    from olt_driver import get_olt_config, cmd as vcmd, olt_run
+    from parsers import parse_onu_detail_info, parse_signals, parse_mac_table, _mac_vendor
+    import snmp_first
+    try:
+        cfg = get_olt_config(olt_name)
+    except ValueError:
+        return None, None, err('Unknown OLT', 404)
+    p   = cfg['prompt']
+    outs = olt_run(olt_name, [(vcmd(cfg, 'detail_info', onu=onu_addr), p)], 30)
+    info, history = parse_onu_detail_info(outs[0] if outs else '')
+    if info.get('_olt_error'):
+        return None, None, err(f'OLT error: {info["_olt_error"]}', 404)
+
+    signals = snmp_first.onu_signals(cfg, onu_addr)
+    macs    = snmp_first.onu_macs(cfg, onu_addr)
+    fallback = []
+    if signals is None:
+        fallback.append((vcmd(cfg, 'signal', onu=onu_addr), p))
+    if macs is None:
+        fallback.append((vcmd(cfg, 'mac_table', onu=onu_addr), p))
+    if fallback:
+        fb = iter(olt_run(olt_name, fallback, 30))
+        if signals is None:
+            signals = parse_signals(next(fb, ''))
+        if macs is None:
+            macs = parse_mac_table(next(fb, ''))
+    timestamp = observation_time()
+    macs = [{**m, 'vendor': _mac_vendor(m['mac'])} for m in macs]
+    return {'olt': olt_name, 'onu': onu_addr, 'info': info, 'history': history,
+            'last_offline_at': last_offline_at(history),
+            'signals': signals, 'macs': macs}, timestamp, None
+
+
 @api_v1.get('/onu/<olt_name>/<path:onu_addr>')
 @api_required
 def v1_onu_get(olt_name, onu_addr):
-    """Full ONU diagnostics."""
+    """Full ONU diagnostics (SNMP-first for signals and MACs)."""
     onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
     try:
-        from olt_driver import get_olt_config, cmd as vcmd, olt_run
-        from parsers import parse_onu_detail_info, parse_signals, parse_mac_table, _mac_vendor
-        cfg = get_olt_config(olt_name)
-        p   = cfg['prompt']
-        outs = olt_run(olt_name, [
-            (vcmd(cfg, 'detail_info', onu=onu_addr), p),
-            (vcmd(cfg, 'signal',      onu=onu_addr), p),
-            (vcmd(cfg, 'mac_table',   onu=onu_addr), p),
-        ], 30)
-        info, history = parse_onu_detail_info(outs[0] if outs else '')
-        if info.get('_olt_error'):
-            return err(f'OLT error: {info["_olt_error"]}', 404)
-        signals       = parse_signals(outs[1] if len(outs) > 1 else '')
-        macs          = [{**m, 'vendor': _mac_vendor(m['mac'])}
-                         for m in parse_mac_table(outs[2] if len(outs) > 2 else '')]
-        return ok(data={'olt': olt_name, 'onu': onu_addr,
-                        'info': info, 'history': history,
-                        'signals': signals, 'macs': macs})
+        data, timestamp, ersp = _onu_full(olt_name, onu_addr)
+        return ersp if ersp else observed(data, timestamp)
     except Exception as e:
         return _safe_err(e)
 
@@ -344,15 +422,37 @@ def v1_onu_signal(olt_name, onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
     try:
         from olt_driver import get_olt_config, cmd as vcmd, olt_run
+        import snmp_first
         cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_addr), cfg['prompt'])], 15)
-        sigs = parse_signals(outs[0] if outs else '')
+        sigs = snmp_first.onu_signals(cfg, onu_addr)          # SNMP first
+        if sigs is None:
+            outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_addr), cfg['prompt'])], 15)
+            sigs = parse_signals(outs[0] if outs else '')
         return ok(data={'signals': sigs, 'online': bool(sigs)})
     except Exception as e:
         return _safe_err(e)
 
 
+def _param(name: str, default: str = '') -> str:
+    """Параметр из query или JSON-тела (для POST)."""
+    v = request.args.get(name)
+    if v is None:
+        v = (request.get_json(silent=True) or {}).get(name, default)
+    if isinstance(v, list):
+        v = ','.join(str(x) for x in v)
+    return str(v if v is not None else default)
+
+
+def _no_session_get():
+    """Изменяющие действия через GET допустимы только по X-API-Key (совместимость API);
+    по cookie-сессии — только POST (защита от CSRF через <img>/ссылку)."""
+    if request.method == 'GET' and not request.headers.get('X-API-Key'):
+        return err('Use POST (or X-API-Key header with GET)', 405)
+    return None
+
+
 @api_v1.get('/onu/<olt_name>/<path:onu_addr>/action')
+@api_v1.post('/onu/<olt_name>/<path:onu_addr>/action')
 @api_required
 def v1_onu_action(olt_name, onu_addr):
     """
@@ -361,12 +461,15 @@ def v1_onu_action(olt_name, onu_addr):
     GET /onu/<olt>/<onu>/action?action=flap&ports=1,2
     Actions: shutdown, enable, reset, reboot, delete, save, flap
     """
-    action = request.args.get('action', '').strip()
-    ports  = [p.strip() for p in request.args.get('ports', '').split(',') if p.strip()]
+    _blk = _no_session_get()
+    if _blk:
+        return _blk
+    action = _param('action').strip()
+    ports  = [p.strip() for p in _param('ports').split(',') if p.strip()]
     if not action:
         return err('action query parameter required')
     from routes.diag import _build_action_cmds, _onu_parts
-    from olt_driver import get_olt_config, olt_run
+    from olt_driver import get_olt_config, olt_run_write
     onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
@@ -376,7 +479,12 @@ def v1_onu_action(olt_name, onu_addr):
         cmds = _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports)
         if cmds is None:
             return err(f'Unknown action: {action}')
-        outs = olt_run(olt_name, cmds, 30)
+        outs = olt_run_write(olt_name, cmds, 30)
+        try:
+            from logger import audit
+            audit(getattr(g, 'api_user', 'api'), 'v1_onu_action', olt_name, f'{onu_addr} {action}')
+        except Exception:
+            pass
         return ok(result='\n'.join(o for o in outs if o))
     except Exception as e:
         return _safe_err(e)
@@ -405,6 +513,7 @@ def _reg_execute(olt_name: str, d: dict):
     body, code = _do_register(data, getattr(g, 'api_user', 'api'))
     if code != 200:
         return err(body.get('error', 'Registration failed'), code)
+    body['olt'] = olt_name
     return ok(data=body)
 
 
@@ -443,6 +552,13 @@ def v1_onu_register_auto(olt_name):
     """
     from routes.reg import _uncfg_list, _free_lead, _detect_core
     d = dict(request.json or {})
+    ignored = []
+    if getattr(g, 'api_role', '') == 'installer':
+        # installers: no replace / custom lead / raw CLI lines / port override.
+        # The port always comes from the discovered (unconfigured) list.
+        allowed = {'sn', 'description', 'vlan', 'type', 'dry_run', 'force'}
+        ignored = sorted(k for k in d if k not in allowed)
+        d = {k: v for k, v in d.items() if k in allowed}
     try:
         sn = safe_sn(d.get('sn')).upper()
     except ValueError as e:
@@ -485,11 +601,12 @@ def v1_onu_register_auto(olt_name):
                   'line_profile': line_profile, 'service_profile': service_profile,
                   'vlan': vlan})
         d.pop('dry_run', None)
-        plan = {k: d[k] for k in ('olt_port', 'sn', 'lead', 'type', 'line_profile',
-                                  'service_profile', 'vlan')}
+        plan = {'olt': olt_name}
+        plan.update({k: d[k] for k in ('olt_port', 'sn', 'lead', 'type', 'line_profile',
+                                       'service_profile', 'vlan')})
         plan['lead_source'] = lead_src
         if (request.json or {}).get('dry_run'):
-            return ok(data={'dry_run': True, 'plan': plan})
+            return ok(data={'dry_run': True, 'plan': plan, **({'ignored_fields': ignored} if ignored else {})})
         # pause against double submits: same SN on same OLT within N minutes
         import time as _t
         key, now, cd = (olt_name, sn), _t.time(), _reg_auto_cooldown()
@@ -513,6 +630,8 @@ def v1_onu_register_auto(olt_name):
             j = resp.get_json()
             onu = j['data'].get('onu_iface', '')
             j['data']['plan'] = plan
+            if ignored:
+                j['data']['ignored_fields'] = ignored
             j['data']['diag_url'] = (f"{request.host_url.rstrip('/')}/?module=diag"
                                      f"&olt={olt_name}&onu={onu.replace('gpon-onu_', '')}")
             return jsonify(j)
@@ -593,11 +712,13 @@ def v1_onu_macs(olt_name, onu_addr):
     try:
         from olt_driver import get_olt_config, cmd as vcmd, olt_run
         from parsers import parse_mac_table, _mac_vendor
+        import snmp_first
         cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(vcmd(cfg, 'mac_table', onu=onu_addr), cfg['prompt'])], 20)
-        macs = [{**m, 'vendor': _mac_vendor(m['mac'])}
-                for m in parse_mac_table(outs[0] if outs else '')]
-        return ok(data=macs)
+        macs = snmp_first.onu_macs(cfg, onu_addr)             # SNMP first
+        if macs is None:
+            outs = olt_run(olt_name, [(vcmd(cfg, 'mac_table', onu=onu_addr), cfg['prompt'])], 20)
+            macs = parse_mac_table(outs[0] if outs else '')
+        return ok(data=[{**m, 'vendor': _mac_vendor(m['mac'])} for m in macs])
     except Exception as e:
         return _safe_err(e)
 
@@ -623,6 +744,33 @@ def _uncfg_view(onus: list) -> list:
     return [{'sn': o.get('sn', ''), 'port': o.get('port', ''), 'model': o.get('model', ''),
              'version': o.get('version', ''), 'suggested_type': o.get('suggested_type', '')}
             for o in onus]
+
+
+@api_v1.get('/olt/lookup')
+@api_required
+def v1_olt_lookup():
+    """Resolve a configured management IP to the OLT name used by API v1."""
+    values = request.args.getlist('ip')
+    if len(values) != 1:
+        return err('Exactly one ip parameter is required')
+    try:
+        address = ip_address(values[0].strip())
+    except ValueError:
+        return err('Invalid IPv4 or IPv6 address')
+
+    matches = []
+    for olt in load_settings().get('olts', []):
+        try:
+            host = ip_address(str(olt.get('host', '')).strip())
+        except ValueError:
+            continue
+        if host == address and olt.get('name'):
+            matches.append(olt['name'])
+    if not matches:
+        return err('OLT not found', 404)
+    if len(matches) > 1:
+        return err('Multiple OLTs configured with this IP', 409)
+    return ok(data={'olt': matches[0], 'ip': str(address)})
 
 
 @api_v1.get('/olt/unconfigured')
@@ -768,24 +916,30 @@ def v1_onu_info_query():
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu: {onu_addr}')
     try:
-        from olt_driver import get_olt_config, cmd as vcmd, olt_run
-        from parsers import parse_onu_detail_info, parse_signals, parse_mac_table, _mac_vendor
-        cfg  = get_olt_config(olt_name)
-        p    = cfg['prompt']
-        outs = olt_run(olt_name, [
-            (vcmd(cfg, 'detail_info', onu=onu_addr), p),
-            (vcmd(cfg, 'signal',      onu=onu_addr), p),
-            (vcmd(cfg, 'mac_table',   onu=onu_addr), p),
-        ], 30)
-        info, history = parse_onu_detail_info(outs[0] if outs else '')
-        if info.get('_olt_error'):
-            return err(f'OLT error: {info["_olt_error"]}', 404)
-        signals       = parse_signals(outs[1] if len(outs) > 1 else '')
-        macs          = [{**m, 'vendor': _mac_vendor(m['mac'])}
-                         for m in parse_mac_table(outs[2] if len(outs) > 2 else '')]
-        return ok(data={'olt': olt_name, 'onu': onu_addr,
-                        'info': info, 'history': history,
-                        'signals': signals, 'macs': macs})
+        data, timestamp, ersp = _onu_full(olt_name, onu_addr)
+        return ersp if ersp else observed(data, timestamp)
+    except Exception as e:
+        return _safe_err(e)
+
+
+@api_v1.get('/olt/<olt_name>/ports')
+@api_required
+def v1_olt_ports(olt_name):
+    """Discover physical GPON ports via IF-MIB::ifDescr, including empty ports."""
+    from olt_driver import get_olt_config
+    from snmp import get_gpon_ports_sync
+
+    try:
+        try:
+            cfg = get_olt_config(olt_name)
+        except ValueError:
+            return err('Unknown OLT', 404)
+        if not cfg.get('community'):
+            return err('SNMP community not configured for this OLT', 400)
+        ports = get_gpon_ports_sync(cfg['host'], cfg['community'])
+        return observed({'olt': olt_name, 'ports': ports, 'count': len(ports)}, observation_time())
+    except TimeoutError:
+        return err('OLT poll timed out', 504)
     except Exception as e:
         return _safe_err(e)
 
@@ -832,39 +986,48 @@ def v1_port_signals(olt_name):
 @api_required
 def v1_port_state(olt_name):
     """
-    ONU states on a GPON port (phase, admin, SN, model).
+    ONU states on a GPON port (phase, admin, SN, onu_addr).
     Query: port=gpon-olt_1/1/1  [&phase=working]
     """
     olt_port, ersp = _validate_olt_port(request.args.get('port', ''))
     if ersp:
         return ersp
-    phase_filter = request.args.get('phase', 'all').strip().lower()
+    phase_filter = (request.args.get('phase') or 'all').strip().lower()
     try:
-        from olt_driver import get_olt_config, olt_run, cmd as vcmd
-        from parsers import parse_onu_states
-        cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(vcmd(cfg, 'onu_state', olt_port=olt_port), cfg['prompt'])], 30)
-        raw  = outs[0] if outs else ''
-        states = parse_onu_states(raw)
+        from olt_driver import get_olt_config
+        from routes.diag import _port_states_any
+        try:
+            cfg = get_olt_config(olt_name)
+        except ValueError:
+            return err('Unknown OLT', 404)
+        states = _port_states_any(olt_name, cfg, olt_port)    # SNMP first, Telnet fallback
+        timestamp = observation_time()
+        states = _format_api_states(states)
         if phase_filter != 'all':
             states = [s for s in states if s.get('phase', '').lower() == phase_filter]
-        return ok(data={'olt': olt_name, 'port': olt_port,
-                        'count': len(states), 'states': states})
+        return observed({'olt': olt_name, 'port': olt_port,
+                         'count': len(states), 'states': states}, timestamp)
+    except OltOutputError as e:
+        return err(f'OLT error: {e}', 502)
     except Exception as e:
         return _safe_err(e)
 
 
 @api_v1.get('/port/<olt_name>/action')
+@api_v1.post('/port/<olt_name>/action')
 @api_required
 def v1_port_action(olt_name):
     """
     Port-level action.
     Query: port=gpon-olt_1/1/1&action=shutdown|enable|reset
     """
-    olt_port, ersp = _validate_olt_port(request.args.get('port', ''))
+    _blk = _no_session_get()
+    if _blk:
+        return _blk
+    olt_port, ersp = _validate_olt_port(_param('port'))
     if ersp:
         return ersp
-    action = request.args.get('action', '').strip()
+    action = _param('action').strip()
     if not action:
         return err('action parameter required')
     ALLOWED = ('shutdown', 'enable', 'reset', 'save')
@@ -879,6 +1042,11 @@ def v1_port_action(olt_name):
         if cmds is None:
             return err(f'Action {action!r} not supported for port')
         outs = olt_run_write(olt_name, cmds, 30)
+        try:
+            from logger import audit
+            audit(getattr(g, 'api_user', 'api'), 'v1_port_action', olt_name, f'{olt_port} {action}')
+        except Exception:
+            pass
         return ok(result='\n'.join(o for o in outs if o))
     except Exception as e:
         return _safe_err(e)
@@ -890,27 +1058,30 @@ def v1_olt_state_all(olt_name):
     """
     States of all ONU on OLT (all ports).
     Query: phase=working|LOS|OffLine|...  (optional filter)
-    Returns list of {onu_addr, sn, phase, admin, type, port}.
+    Returns list of {onu_addr, idx, sn, phase, admin, omcc, channel, type?}.
     """
     phase_filter = request.args.get('phase', '').strip().lower()
     try:
-        from olt_driver import get_olt_config, olt_run, cmd as vcmd
-        from parsers import parse_onu_state
-        cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(vcmd(cfg, 'onu_state_all'), cfg['prompt'])], 60)
-        raw  = outs[0] if outs else ''
-        states = parse_onu_state(raw, '')
+        from olt_driver import get_olt_config
+        from routes.diag import _olt_states_any
+        try:
+            cfg = get_olt_config(olt_name)
+        except ValueError:
+            return err('Unknown OLT', 404)
+        states = _olt_states_any(olt_name, cfg)               # SNMP first, Telnet fallback
+        timestamp = observation_time()
+        states = _format_api_states(states)
         if phase_filter:
             states = [s for s in states if s.get('phase', '').lower() == phase_filter]
         # Add summary
         from collections import Counter
         phases = Counter(s.get('phase', '') for s in states)
-        return ok(data={
+        return observed({
             'olt':     olt_name,
             'count':   len(states),
             'summary': dict(phases),
             'states':  states,
-        })
+        }, timestamp)
     except Exception as e:
         return _safe_err(e)
 

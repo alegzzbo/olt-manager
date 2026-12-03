@@ -2,50 +2,455 @@
 
 Base URL: `http://host:5000/api/v1`
 
-## Аутентификация
+---
 
-Все endpoints (кроме `/health`) требуют заголовок:
-```
-X-API-Key: <ключ>
-```
+## Содержание
 
-Ключи создаются в Настройках → API ключи (только admin через браузер).
+- [Аутентификация, роли и безопасность](#аутентификация-роли-и-безопасность)
+- [Имена OLT и интерфейсов](#имена-olt-и-интерфейсов)
+- [Источник данных (SNMP-first) и заголовок `X-Observed-At`](#источник-данных-snmp-first-и-заголовок-x-observed-at)
+- [Формат ответа](#формат-ответа)
+- [Health](#health)
+- [Управление API-ключами](#управление-api-ключами)
+- [OLT — поиск по IP, порты, профили, состояния](#olt--поиск-по-ip-порты-профили-состояния)
+- [Порт — сигналы, состояния ONU, действия](#порт--сигналы-состояния-onu-действия)
+- [ONU — поиск](#onu--поиск)
+- [ONU — диагностика](#onu--диагностика)
+- [ONU — действия](#onu--действия)
+- [ONU — регистрация](#onu--регистрация)
+- [BRAS](#bras)
+- [История миграций](#история-миграций)
+- [Адресная книга](#адресная-книга)
+- [Пример интеграции на Python](#пример-интеграции-на-python)
+- [Коды ошибок HTTP](#коды-ошибок-http)
 
-## Имена интерфейсов
+---
 
-Везде принимаются оба формата, можно смешивать:
+## Аутентификация, роли и безопасность
+
+Все эндпоинты, кроме `GET /health`, требуют авторизации одним из двух способов:
+
+1. **API-ключ (рекомендуется для интеграций и скриптов):**
+   ```http
+   X-API-Key: <40-символьный hex-ключ>
+   ```
+   Ключи создаются в веб-интерфейсе (**Настройки → API ключи**) или через `/api/v1/keys` под сессией администратора. Запросы с валидным `X-API-Key` освобождены от rate limiting и CSRF-проверки.
+2. **Сессионная cookie браузера:**
+   * Для `POST`/`PUT`/`DELETE`/`PATCH` требуется заголовок `X-Requested-With: XMLHttpRequest` (защита от CSRF).
+   * На изменяющих маршрутах `/onu/.../action` и `/port/.../action` вызов через `GET` по cookie-сессии запрещён (`405`) — используйте `POST` или `X-API-Key`.
+
+### Роли
+
+| Роль | Доступные операции в `/api/v1` |
+|------|-------------------------------|
+| `admin` | Все эндпоинты; при наличии админ-сессии также `/keys` |
+| `user` | Все эндпоинты чтения, диагностики, регистрации, BRAS и действий |
+| `installer` | **Только** `GET /olt/unconfigured`, `POST /onu/<olt>/register-auto` (ограниченный набор полей) и `GET /onu/<olt>/<onu>/signal`. На остальные запросы возвращается `403` |
+
+---
+
+## Имена OLT и интерфейсов
+
+* **Имя OLT (`<olt>`):** поддерживаются основное имя из настроек, алиасы и варианты написания без учёта регистра, `_`/`-`/пробелов (например, `OLT_Gubernsky_MKD` и `olt-gubernsky-mkd`). На обновлённых эндпоинтах при неизвестной OLT возвращается `404`.
+* **Имена интерфейсов:** принимаются оба формата (C300/C320 и C620/C600), можно смешивать в URL, query-параметрах и JSON-теле — сервер нормализует их автоматически:
 
 | Платформа | Порт OLT | ONU |
 |-----------|----------|-----|
 | ZTE C300/C320 | `gpon-olt_1/1/3` | `gpon-onu_1/1/3:5` |
 | ZTE C620/C600 | `gpon_olt-1/1/3` | `gpon_onu-1/1/3:5` |
 
-В ответах используется формат `gpon-olt_` / `gpon-onu_`. В URL двоеточие и слэши можно не кодировать
-(`/onu/OLT1/gpon-onu_1/1/3:5`).
+В ответах всегда возвращается канонический вид `gpon-olt_` / `gpon-onu_`. В URL слэши и двоеточие в пути при желании можно не кодировать (`/onu/OLT1/gpon-onu_1/1/3:5`), либо передавать параметры через query (`/onu/info?olt=...&onu=...`).
+
+---
+
+## Источник данных (SNMP-first) и заголовок `X-Observed-At`
+
+Для ZTE с настроенным SNMP `community` эндпоинты чтения (`/olt/<olt>/ports`, `/port/<olt>/signals`, `/port/<olt>/state`, `/olt/<olt>/state`, `/onu/.../signal`, `/onu/.../macs`, полная диагностика ONU) сначала опрашивают устройство по **SNMP**. Если `community` не задан, вендор не ZTE или SNMP недоступен/вернул пустой результат (кроме `/olt/<olt>/ports` и `/port/<olt>/signals`, работающих только по SNMP), используется **Telnet** как запасной вариант.
+
+Отличия SNMP-ответа от Telnet:
+* в состояниях ONU (`/port/<olt>/state`, `/olt/<olt>/state`) поля `omcc` и `channel` при чтении по SNMP пустые (`""`);
+* на `/olt/<olt>/state` поле `type` дополнительно подтягивается из кэша Oxidized (если он заполнен).
+
+### Заголовок `X-Observed-At`
+
+Успешные ответы (`HTTP 200`) эндпоинтов наблюдения содержат заголовок:
+
+```http
+X-Observed-At: 2026-12-03T07:10:34Z
+```
+
+Это время завершения опроса по часам сервера в UTC (формат ISO-8601 с точностью до секунд и суффиксом `Z`). В ответах с ошибками (`4xx`/`5xx`) заголовок `X-Observed-At` не передаётся.
+
+Заголовок возвращается для:
+* `GET /olt/<olt>/ports`
+* `GET /port/<olt>/state`
+* `GET /olt/<olt>/state`
+* `GET /onu/info`
+* `GET /onu/<olt>/<onu>`
+
+---
 
 ## Формат ответа
 
+Успех:
 ```json
 {"ok": true, "data": {...}}
+```
+*(Некоторые эндпоинты также добавляют служебные поля верхнего уровня, например `count`, `live`, `source`, `result`, `total`, `page`, `per_page`.)*
+
+Ошибка:
+```json
 {"ok": false, "error": "сообщение"}
 ```
+При ошибках валидации регистрации (`400`) дополнительно передаётся объект `errors` с полями.
 
 ---
 
 ## Health
 
 ### `GET /health`
-Проверка доступности. Авторизация не нужна.
+Проверка доступности сервиса и состояния подключений к BRAS. Авторизация не требуется.
 
-**Ответ:**
+**Ответ (`200`):**
 ```json
 {
+  "ok": true,
   "data": {
     "version": "1",
     "bras_connected": {"BRAS1": true},
-    "time": "2026-05-22T12:00:00"
+    "time": "2026-12-03T10:30:00.123456"
   }
 }
+```
+
+---
+
+## Управление API-ключами
+
+Доступно **только по сессионной cookie администратора** (использование `X-API-Key` здесь не допускается).
+
+### `GET /keys`
+Список всех ключей (значение `key` замаскировано до первых 8 символов + `…`).
+
+### `POST /keys`
+Создать новый API-ключ. Возвращает полный ключ **один раз при создании**.
+
+**Тело запроса (JSON):**
+```json
+{"name": "netbox-sync", "role": "user"}
+```
+* `name` (обязательно) — понятное имя интеграции.
+* `role` (по умолчанию `"user"`) — `"user"` или `"admin"`.
+
+### `DELETE /keys/<key_prefix>`
+Отключить, включить или удалить ключ по его имени (`name`) или префиксу ключа (например, первые 8 символов).
+
+**Тело запроса (JSON, опционально):**
+```json
+{"action": "disable"}
+```
+* `action`: `"disable"` (по умолчанию), `"enable"` или `"delete"`.
+* **404**, если ключ не найден.
+
+---
+
+## OLT — поиск по IP, порты, профили, состояния
+
+### `GET /olt/lookup?ip=<ip>`
+Найти настроенную OLT по её IP-адресу управления (поле `host` в настройках). Работает по конфигурации без обращения к оборудованию.
+
+| Параметр | Обязательный | Описание |
+|----------|--------------|----------|
+| `ip` | Да (ровно 1 раз) | IPv4 или IPv6 адрес без маски (CIDR и DNS-имена отклоняются). Эквивалентные записи IPv6 нормализуются |
+
+**Пример:**
+```bash
+curl "http://host:5000/api/v1/olt/lookup?ip=192.0.2.10" -H "X-API-Key: $KEY"
+```
+
+**Ответ (`200`):**
+```json
+{
+  "ok": true,
+  "data": {
+    "olt": "OLT_Manushino",
+    "ip": "192.0.2.10"
+  }
+}
+```
+Используйте `data.olt` как `<olt>` в последующих запросах API.
+
+**Ошибки:**
+* **400** — параметр `ip` отсутствует, передан несколько раз, пустой, содержит маску/DNS-имя или некорректный адрес.
+* **404** — OLT с таким `host` не найдена (записи с DNS-именем в `host` пропускаются).
+* **409** — найдено несколько OLT с одинаковым IP управления.
+
+---
+
+### `GET /olt/<olt>/ports`
+Получить список физических GPON-портов ZTE через `IF-MIB::ifDescr` по SNMP (включая пустые порты без зарегистрированных ONU). Требует настроенного SNMP `community` на OLT.
+
+Порты возвращаются с каноническими именами (`gpon-olt_X/X/X`), отсортированными по координатам `полка / слот / порт`. Ответ содержит заголовок `X-Observed-At`.
+
+**Пример:**
+```bash
+curl -i "http://host:5000/api/v1/olt/OLT_Name/ports" -H "X-API-Key: $KEY"
+```
+
+**Ответ (`200`, с заголовком `X-Observed-At`):**
+```json
+{
+  "ok": true,
+  "data": {
+    "olt": "OLT_Name",
+    "count": 2,
+    "ports": [
+      {"id": "gpon-olt_1/2/9", "name": "gpon-olt_1/2/9", "ifindex": 268503040},
+      {"id": "gpon-olt_1/2/10", "name": "gpon-olt_1/2/10", "ifindex": 268503296}
+    ]
+  }
+}
+```
+При успешном опросе OLT без совпадающих GPON-интерфейсов возвращается `200` с `ports: []`, `count: 0`.
+
+**Ошибки:**
+* **400** — для OLT не настроен SNMP `community`.
+* **404** — неизвестная OLT.
+* **504** — таймаут SNMP-опроса OLT.
+
+---
+
+### `GET /olt/unconfigured`
+Незарегистрированные (обнаруженные) ONU на **всех** OLT.
+
+| Параметр | Описание |
+|----------|----------|
+| `live` | По умолчанию (`0`/не указан) отдаёт кэш фонового опроса (`rogue_check_interval`, поле `checked_at`). `live=1` (`1`/`true`/`yes`) запускает параллельный живой опрос всех OLT |
+
+**Ответ (`200`):**
+```json
+{
+  "ok": true,
+  "live": false,
+  "data": {
+    "total": 2,
+    "olts": {
+      "OLT_Manushino": {
+        "count": 1,
+        "source": "snmp",
+        "checked_at": "2026-11-30T10:00:00",
+        "onus": [
+          {
+            "sn": "GPON506D28ED",
+            "port": "gpon-olt_1/1/9",
+            "model": "POINT-ONU-XPON",
+            "version": "V3.3.8",
+            "suggested_type": "1ETH-bridge"
+          }
+        ]
+      },
+      "OLT_Gubernsky": {
+        "count": 0,
+        "onus": [],
+        "error": "timeout"
+      }
+    }
+  }
+}
+```
+Если у OLT есть `error`, массив `onus` пуст — устаревшие данные при сбое не отдаются.
+
+---
+
+### `GET /olt/<olt>/unconfigured`
+Незарегистрированные ONU одной OLT в реальном времени (SNMP, при неудаче Telnet).
+
+**Ответ (`200`):**
+```json
+{
+  "ok": true,
+  "source": "snmp",
+  "data": [
+    {
+      "sn": "GPON506D28ED",
+      "port": "gpon-olt_1/1/9",
+      "model": "POINT-ONU-XPON",
+      "version": "V3.3.8",
+      "suggested_type": "1ETH-bridge"
+    }
+  ]
+}
+```
+
+---
+
+### `GET /olt/<olt>/profiles`
+Список типов ONU / сервисных профилей OLT (сначала из кэша Oxidized, иначе через Telnet — для C620 `show onu-type`).
+
+**Ответ (`200`):**
+```json
+{
+  "ok": true,
+  "source": "oxidized",
+  "data": ["1ETH-bridge", "4ETH-bridge", "ZTE-F660"]
+}
+```
+
+---
+
+### `GET /olt/<olt>/state[?phase=<phase>]`
+Состояния всех ONU на всей OLT (все порты). При наличии SNMP сначала читает таблицы phase/admin/SN по SNMP, иначе использует Telnet `sh gpon onu state`, затем дополняет `type` и недостающие `sn` из кэша Oxidized / SNMP.
+
+| Параметр | Описание |
+|----------|----------|
+| `phase` | Опциональный фильтр фазы без учёта регистра (например, `working`, `LOS`, `OffLine`, `DyingGasp`) |
+
+**Ответ (`200`, с заголовком `X-Observed-At`):**
+```json
+{
+  "ok": true,
+  "data": {
+    "olt": "OLT_Name",
+    "count": 128,
+    "summary": {"working": 120, "LOS": 5, "OffLine": 3},
+    "states": [
+      {
+        "onu_addr": "gpon-onu_1/1/1:1",
+        "idx": "1/1/1:1",
+        "sn": "ZTEGC1007AB2",
+        "phase": "working",
+        "admin": "enable",
+        "omcc": "",
+        "channel": "",
+        "type": "ZTE-F660"
+      }
+    ]
+  }
+}
+```
+**Ошибки:** `404` (неизвестная OLT), `503` (OLT недоступна).
+
+---
+
+## Порт — сигналы, состояния ONU, действия
+
+### `GET /port/<olt>/signals?port=gpon-olt_1/1/1`
+Оптические сигналы всех ONU на одном GPON-порту через SNMP (требуется `community`).
+
+| Параметр | Обязательный | Описание |
+|----------|--------------|----------|
+| `port` | Да | Координаты PON-порта (`gpon-olt_X/X/X` или `gpon_olt-X/X/X`) |
+
+**Ответ (`200`):**
+```json
+{
+  "ok": true,
+  "data": {
+    "olt": "OLT_Name",
+    "port": "gpon-olt_1/1/1",
+    "count": 54,
+    "entries": [
+      {
+        "onu_addr": "gpon-onu_1/1/1:1",
+        "onu_rx": -21.5,
+        "onu_tx": 2.0,
+        "olt_rx": -20.1,
+        "olt_tx": 3.0,
+        "atten_dn": 24.5,
+        "atten_up": 23.1
+      }
+    ]
+  }
+}
+```
+
+---
+
+### `GET /port/<olt>/state?port=gpon-olt_1/1/1[&phase=working]`
+Состояния всех ONU на одном GPON-порту (SNMP-first, при ошибке/пустом SNMP — Telnet `sh gpon onu state` с обогащением серийных номеров через SNMP или `show gpon onu baseinfo`).
+
+| Параметр | Обязательный | Описание |
+|----------|--------------|----------|
+| `port` | Да | Координаты PON-порта (`gpon-olt_X/X/X` или `gpon_olt-X/X/X`) |
+| `phase` | Нет | Фильтр по фазе без учёта регистра (`working`, `LOS`, `OffLine`, `DyingGasp` и т.д.). Если не указан, пуст или `all` — возвращаются все ONU, включая оффлайн |
+
+**Пример:**
+```bash
+curl -i "http://host:5000/api/v1/port/OLT_Name/state?port=gpon-olt_1/2/9" -H "X-API-Key: $KEY"
+```
+
+**Ответ для занятого порта (`200`, с заголовком `X-Observed-At`):**
+```json
+{
+  "ok": true,
+  "data": {
+    "olt": "OLT_Name",
+    "port": "gpon-olt_1/2/9",
+    "count": 2,
+    "states": [
+      {
+        "onu_addr": "gpon-onu_1/2/9:1",
+        "idx": "1/2/9:1",
+        "sn": "ZTEGC1007AB2",
+        "phase": "working",
+        "admin": "enable",
+        "omcc": "enable",
+        "channel": "1(GPON)"
+      },
+      {
+        "onu_addr": "gpon-onu_1/2/9:2",
+        "idx": "1/2/9:2",
+        "sn": "ZTEGC1007AB3",
+        "phase": "OffLine",
+        "admin": "enable",
+        "omcc": "disable",
+        "channel": "1(GPON)"
+      }
+    ]
+  }
+}
+```
+* `onu_addr` — канонический адрес ONU (`gpon-onu_X/X/X:N`), `idx` — индекс без префикса (`X/X/X:N`).
+* `sn` — серийный номер (или `""`, если не удалось получить).
+* При чтении через SNMP поля `omcc` и `channel` имеют значение `""`.
+* При успешном опросе **пустого порта** возвращается `HTTP 200` с `count: 0`, `states: []` и заголовком `X-Observed-At`.
+
+**Ошибки (без заголовка `X-Observed-At`):**
+* **400** — некорректный или отсутствующий параметр `port`.
+* **404** — неизвестная OLT.
+* **502** — ошибка CLI OLT (`%Error ...`, `Invalid input`), пустой ответ или неожиданный нераспознанный формат вывода (в `error` возвращается диагностическое сообщение).
+* **503** — OLT недоступна.
+
+---
+
+### `GET` / `POST /port/<olt>/action`
+Выполнить действие над **всем PON-портом**. По cookie-сессии разрешён только `POST`, по `X-API-Key` — `GET` и `POST`.
+
+| Параметр | Обязательный | Описание |
+|----------|--------------|----------|
+| `port` | Да | Координаты PON-порта (`gpon-olt_X/X/X`) |
+| `action` | Да | Одно из: `shutdown`, `enable`, `reset`, `save` |
+
+| `action` | Описание |
+|----------|----------|
+| `shutdown` | Административно отключить порт |
+| `enable` | Включить порт (`no shutdown`) |
+| `reset` | Сброс порта |
+| `save` | Сохранить конфигурацию OLT (`write` / `save`) |
+
+**Примеры:**
+```bash
+curl -X POST "http://host:5000/api/v1/port/OLT_Name/action" \
+  -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"port":"gpon-olt_1/1/1","action":"shutdown"}'
+
+# Совместимый GET-вариант с X-API-Key
+curl "http://host:5000/api/v1/port/OLT_Name/action?port=gpon-olt_1/1/1&action=enable" -H "X-API-Key: $KEY"
+```
+
+**Ответ (`200`):**
+```json
+{"ok": true, "result": "..."}
 ```
 
 ---
@@ -53,175 +458,247 @@ X-API-Key: <ключ>
 ## ONU — поиск
 
 ### `GET /onu/search?sn=ZTEGXXXXXXXX`
-Поиск ONU по серийнику в кеше Oxidized. **Мгновенно, без телнета.**
+Глобальный поиск ONU по серийнику в кэше Oxidized (БД `oxidized_cache`). **Мгновенно, без Telnet.**
 
 | Параметр | Описание |
 |----------|----------|
-| `sn` | Серийный номер. Поддерживает `*` в конце: `ZTEG*` |
+| `sn` | Серийный номер (регистр неважен). Поддерживает `*` в конце: `ZTEG*` |
 
-**Ответ:**
+**Ответ (`200`):**
 ```json
 {
+  "ok": true,
   "data": {
     "sn": "ZTEGC101F94F",
     "count": 1,
     "found": [
-      {"olt": "OLT_SNT_Michurinec", "onu_addr": "gpon-onu_1/1/3:116",
-       "sn": "ZTEGC101F94F", "olt_ip": "10.21.123.4"}
+      {
+        "olt": "OLT_SNT_Michurinec",
+        "onu_addr": "gpon-onu_1/1/3:116",
+        "sn": "ZTEGC101F94F",
+        "olt_ip": "10.21.123.4"
+      }
     ]
   }
 }
 ```
 
 ### `GET /onu/<olt>/search?sn=ZTEGXXXXXXXX`
-Поиск ONU на конкретном OLT через телнет (актуально если Oxidized не синхронизирован).
+Поиск ONU по серийнику на конкретном OLT через Telnet (`sh gpon onu by sn <sn>`). Актуально, если кэш Oxidized ещё не обновился.
+
+**Ответ (`200`):**
+```json
+{
+  "ok": true,
+  "data": {
+    "sn": "ZTEGC101F94F",
+    "found": ["gpon-onu_1/1/3:116"]
+  }
+}
+```
 
 ---
 
 ## ONU — диагностика
 
-> **Совет:** используй `/onu/info` вместо `/onu/<olt>/<onu>` — избегает проблем с URL-энкодингом слэшей.
+> **Совет:** для полной диагностики используйте `/onu/info?olt=...&onu=...` вместо path-варианта `/onu/<olt>/<onu>` — так не возникает проблем с URL-энкодингом слэшей в прокси.
 
 ### `GET /onu/info?olt=<olt>&onu=<onu_addr>`
-Полная диагностика ONU: статус, сигналы, MAC, история.
+### `GET /onu/<olt>/<onu_addr>`
+Полная диагностика ONU: `detail-info` (через Telnet), оптические сигналы и таблица MAC (SNMP-first, Telnet как запасной вариант).
 
-| Параметр | Пример |
-|----------|--------|
-| `olt` | `OLT_SNT_Michurinec` |
-| `onu` | `gpon-onu_1/1/3:116` |
+| Параметр | Пример | Описание |
+|----------|--------|----------|
+| `olt` | `OLT_SNT_Michurinec` | Имя или алиас OLT |
+| `onu` | `gpon-onu_1/1/3:116` | Адрес ONU (для path-формы слэши можно кодировать как `%2F`) |
 
-**Ответ:**
+**Ответ (`200`, с заголовком `X-Observed-At`):**
 ```json
 {
+  "ok": true,
   "data": {
     "olt": "OLT_SNT_Michurinec",
     "onu": "gpon-onu_1/1/3:116",
-    "info": {"Admin State": "enable", "Omcc State": "up", "Phase": "working", ...},
-    "history": [...],
-    "signals": {"onu_rx": -20.5, "olt_rx": -18.2, "olt_tx": 3.0, "onu_tx": 2.0},
-    "macs": [{"mac": "44f7.709f.4b3c", "vlan": "1401", "vendor": "TP-Link"}]
+    "info": {
+      "Admin State": "enable",
+      "Omcc State": "up",
+      "Phase state": "working"
+    },
+    "history": [
+      {
+        "Index": "1",
+        "AuthpassTime": "2026-11-30 22:00:00",
+        "OfflineTime": "0000-00-00 00:00:00",
+        "Cause": "Online"
+      }
+    ],
+    "last_offline_at": null,
+    "signals": {
+      "olt_rx": -18.2,
+      "onu_tx": 2.0,
+      "up_atten": 20.2,
+      "olt_tx": 3.0,
+      "onu_rx": -20.5,
+      "dn_atten": 23.5
+    },
+    "macs": [
+      {
+        "mac": "44f7.709f.4b3c",
+        "vlan": "1401",
+        "vendor": "TP-Link"
+      }
+    ]
   }
 }
 ```
 
-### `GET /onu/<olt>/gpon-onu_1%2F1%2F3:116`
-То же самое, но через path (слэши нужно энкодить: `/` → `%2F`).
+**Поле `data.last_offline_at`:**
+* Выбирает максимальное значение `OfflineTime` из `data.history`, пропуская нулевые даты (`0000-00-00 00:00:00`).
+* Заполняется строкой ISO-8601 с явным смещением UTC (например, `"2026-11-30T23:04:51+03:00"`), если все ненулевые даты отключения имеют валидный формат и явный часовой пояс.
+* Если `history` пуста, содержит нераспознанную дату или локальную дату без смещения UTC (стандартный вывод ZTE CLI), значение равно `null`. Исходные строки при этом всегда доступны в `data.history`.
 
-### `GET /onu/<olt>/gpon-onu_1%2F1%2F3:116/signal`
-Только оптический сигнал (быстрее).
+**Ошибки:** `400` (неверный формат адреса ONU), `404` (неизвестная OLT или ошибка OLT в `detail-info`, например ONU не существует), `503` (OLT недоступна).
 
-**Ответ:**
+---
+
+### `GET /onu/<olt>/<onu_addr>/signal`
+Быстрый опрос только оптических сигналов ONU (SNMP-first, Telnet fallback). Доступен также роли `installer`.
+
+**Ответ (`200`):**
 ```json
-{"data": {"signals": {"onu_rx": -20.5, "olt_rx": -18.2, ...}, "online": true}}
+{
+  "ok": true,
+  "data": {
+    "signals": {
+      "olt_rx": -18.2,
+      "onu_tx": 2.0,
+      "up_atten": 20.2,
+      "olt_tx": 3.0,
+      "onu_rx": -20.5,
+      "dn_atten": 23.5
+    },
+    "online": true
+  }
+}
 ```
 
-### `GET /onu/<olt>/gpon-onu_1%2F1%2F3:116/macs`
-Только MAC-таблица.
+### `GET /onu/<olt>/<onu_addr>/macs`
+Только таблица MAC-адресов за ONU (SNMP-first, Telnet fallback) с определением вендора по OUI.
 
-### `GET /onu/<olt>/gpon-onu_1%2F1%2F3:116/eth`
-Статус ETH-портов ONU.
+**Ответ (`200`):**
+```json
+{
+  "ok": true,
+  "data": [
+    {"mac": "44f7.709f.4b3c", "vlan": "1401", "vendor": "TP-Link"}
+  ]
+}
+```
+
+### `GET /onu/<olt>/<onu_addr>/eth`
+Статус Ethernet-портов ONU (через Telnet).
+
+**Ответ (`200`):**
+```json
+{
+  "ok": true,
+  "data": [
+    {"Interface": "eth_0/1", "AdminStatus": "enable", "OperStatus": "up", "Speed": "full-1000"}
+  ]
+}
+```
 
 ---
 
 ## ONU — действия
 
-### `GET /onu/<olt>/gpon-onu_1%2F1%2F3:116/action?action=<action>`
-Выполнить действие над **одной ONU**, указанной в адресе (`gpon-onu_X/X/X:N`).
+### `GET` / `POST /onu/<olt>/<onu_addr>/action`
+Выполнить действие над **одной ONU**, указанной в адресе (`gpon-onu_X/X/X:N`). По cookie-сессии разрешён только `POST`, по `X-API-Key` — `GET` и `POST`.
 
-> ⚠️ Все действия здесь затрагивают **только эту ONU** и никогда не трогают
-> весь PON-порт. Операции над всем портом (`shutdown`/`enable`/`reset` порта) —
-> в разделе [Порт → `GET /port/<olt>/action`](#порт).
+> ⚠️ Для операций над всем PON-портом используйте `/port/<olt>/action`.
 
-| action | Команда OLT (на `gpon-onu_X/X/X:N`) | Описание |
-|--------|-------------------------------------|----------|
+| `action` | Команда OLT | Описание |
+|----------|-------------|----------|
 | `reboot` | `reboot` в `pon-onu-mng` | Перезагрузить ONU |
-| `disable_onu` | `disable` на интерфейсе ONU | Отключить ONU (disable) |
-| `enable_onu` | `enable` на интерфейсе ONU | Включить ONU (enable) |
+| `disable_onu` | `disable` на интерфейсе ONU | Отключить ONU (`disable`) |
+| `enable_onu` | `enable` на интерфейсе ONU | Включить ONU (`enable`) |
 | `shutdown_onu` | `shutdown` на интерфейсе ONU | Административно выключить ONU |
-| `no_shutdown_onu` | `no shutdown` на интерфейсе ONU | Снять выключение ONU |
+| `no_shutdown_onu` | `no shutdown` на интерфейсе ONU | Снять административное выключение ONU |
 | `delete` | `no onu N` на порту | Удалить регистрацию этой ONU |
-| `save` | `write` | Сохранить конфиг OLT |
-| `flap` | `eth_0/N state lock/unlock` | Flap ETH-портов ONU (обязательный параметр `ports=1,2`) |
+| `save` | `write` / `save` | Сохранить конфигурацию OLT |
+| `flap` | `eth_0/N state lock/unlock` | Кратковременный сброс линка ETH-портов ONU (требует `ports=1,2`) |
 
-**Параметры:**
-
-| Параметр | Описание |
-|----------|----------|
-| `action` | Одно из значений выше |
-| `ports` | Только для `flap`: список ETH-портов ONU через запятую, напр. `1,2` |
+**Параметры (query или JSON-тело при `POST`):**
+* `action` — одно из значений выше.
+* `ports` — обязательно только для `flap`, например `1,2` (или `["1", "2"]`).
 
 **Примеры:**
 ```bash
 # Перезагрузить ONU
-curl "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action?action=reboot" -H "X-API-Key: ..."
-# Отключить / включить эту ONU
-curl "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action?action=disable_onu" -H "X-API-Key: ..."
-curl "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action?action=enable_onu"  -H "X-API-Key: ..."
-# Flap ETH-портов 1 и 2 этой ONU
-curl "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action?action=flap&ports=1,2" -H "X-API-Key: ..."
-```
+curl -X POST "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action" \
+  -H "X-API-Key: $KEY" -H "Content-Type: application/json" -d '{"action":"reboot"}'
 
-> **Нужно выключить/сбросить весь PON-порт?** Используй
-> `GET /port/<olt>/action?port=gpon-olt_1/1/3&action=shutdown|enable|reset`.
+# Flap ETH-портов 1 и 2 через GET с X-API-Key
+curl "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action?action=flap&ports=1,2" -H "X-API-Key: $KEY"
+```
 
 ---
 
 ## ONU — регистрация
 
-### `POST /onu/<olt>/register-auto` — простая регистрация
-
-Обязательное поле одно — `sn`. Остальное заполняется так же, как в веб-интерфейсе после выбора серийника:
+### `POST /onu/<olt>/register-auto`
+Упрощённая регистрация — достаточно передать только `sn`, остальные параметры подбираются автоматически как в веб-интерфейсе:
 
 | Поле | Если не указано |
 |------|-----------------|
-| `olt_port` | порт, где ONU найдена в списке незарегистрированных (если SN там нет — `404`) |
-| `type` | по модели ONU из Настроек → ONU маппинг (платформа учитывается), иначе тип по умолчанию |
-| `lead` | первый свободный ID на порту (SNMP, при неудаче Telnet) |
-| `line_profile`, `service_profile` | определяются по SN и профилям OLT |
-| `vlan` | берётся из сервисного профиля; если определить нельзя — `422`, передайте `vlan` сами |
+| `olt_port` | Порт, на котором ONU обнаружена в списке незарегистрированных (если SN там не найден — `404`) |
+| `type` | По модели ONU из Настроек → ONU маппинг (с учётом платформы), иначе тип по умолчанию |
+| `lead` | Первый свободный ONU ID на порту (SNMP, при неудаче Telnet) |
+| `line_profile`, `service_profile` | Определяются по SN и профилям OLT |
+| `vlan` | Берётся из сервисного профиля; если определить нельзя — `422`, передайте `vlan` явно |
 
-Любое поле можно передать и тем самым переопределить. Дополнительно: `replace` (заменить ONU с этим ID),
-`description`, `eth_vlans`, `gem_services`, `pon_mng_extra`, `interface_extra`.
-`dry_run: true` — ничего не отправлять на OLT, только показать, что было бы зарегистрировано.
+Любое поле можно передать и переопределить вручную. Дополнительно поддерживаются: `replace`, `description`, `eth_vlans`, `gem_services`, `pon_mng_extra`, `interface_extra`, `dry_run` (`true` — вернуть план без записи на OLT), `force` (`true` — обойти паузу повторной регистрации).
 
 ```bash
-# минимум
+# Минимум
 curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
   -d '{"sn":"GPON506D28ED"}' http://host:5000/api/v1/onu/OLT_Manushino/register-auto
 
-# сначала посмотреть план
-curl -X POST ... -d '{"sn":"GPON506D28ED","dry_run":true}' .../register-auto
+# Предпросмотр плана без изменений на OLT
+curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"sn":"GPON506D28ED","dry_run":true}' http://host:5000/api/v1/onu/OLT_Manushino/register-auto
 ```
 
-Ответ (`dry_run: true`):
+**Ответ (`dry_run: true`, `200`):**
 ```json
-{"ok": true, "data": {"dry_run": true, "plan": {
-  "olt_port": "gpon-olt_1/1/9", "sn": "GPON506D28ED", "lead": 10, "lead_source": "snmp",
-  "type": "1ETH-bridge", "line_profile": "GPON", "service_profile": "", "vlan": "1229"}}}
+{
+  "ok": true,
+  "data": {
+    "dry_run": true,
+    "plan": {
+      "olt": "OLT_Manushino",
+      "olt_port": "gpon-olt_1/1/9",
+      "sn": "GPON506D28ED",
+      "lead": 10,
+      "lead_source": "snmp",
+      "type": "1ETH-bridge",
+      "line_profile": "GPON",
+      "service_profile": "",
+      "vlan": "1229"
+    }
+  }
+}
 ```
-Ответ при регистрации: `onu_iface`, `olt_port`, `lead`, `vlan`, `type`, `service_profile`, `line_profile`,
-`result` (вывод OLT), `plan` и `diag_url` (ссылка на диагностику этой ONU).
+При реальной регистрации в `data` возвращаются `olt`, `onu_iface`, `olt_port`, `lead`, `vlan`, `onu_type`, `service_profile`, `line_profile`, `result` (вывод OLT), `plan` и `diag_url`.
 
-| Код | Когда |
-|-----|-------|
-| 400 | неверный SN или поле |
-| 404 | SN нет среди незарегистрированных и не передан `olt_port` |
-| 409 | ONU уже на этом порту, либо нет свободных ID |
-| 422 | VLAN не определён — передайте `vlan` |
-| 429 | тот же SN уже регистрировался через `register-auto` менее N минут назад (заголовок `Retry-After`, секунд) |
-| 503 | OLT недоступна |
+**Ограничения для роли `installer`:** принимаются только `sn`, `description`, `vlan`, `type`, `dry_run`, `force`. `olt_port` всегда берётся из списка незарегистрированных ONU, а `replace`, `lead`, `olt_port`, `*_extra` и прочие поля игнорируются (их имена возвращаются в `data.ignored_fields`).
 
-**Пауза против двойной регистрации.** После успешного вызова серийник блокируется на заданное время
-(Настройки → Unconfigured ONU → «Регистрация через API», по умолчанию 5 минут, `0` — выключить).
-Неудачный вызов паузу не включает. Обойти паузу: `"force": true`. `dry_run` паузу не затрагивает.
-Пауза хранится в памяти процесса и сбрасывается при перезапуске.
+**Пауза против двойной регистрации:** после успешной регистрации тот же `(olt, sn)` блокируется на `reg_auto_cooldown_min` минут (по умолчанию 5, хранится в памяти процесса, `0` — выключить). При срабатывании возвращается `429` с заголовком `Retry-After`. Неудачная регистрация и `dry_run` паузу не включают; `"force": true` обходит её.
 
-### `POST /onu/<olt>/register` — полная регистрация
+---
 
-Все параметры задаёт клиент. Обязательны `olt_port`, `sn`, `vlan`; остальное необязательно
-(`lead` по умолчанию 1, `type`, `line_profile`, `service_profile`, `eth_vlans`, `gem_services`,
-`replace`, `description`, `pon_mng_extra`, `interface_extra`). Поле `bridge` больше не используется:
-тип ONU определяет схему регистрации.
+### `POST /onu/<olt>/register`
+Полная регистрация с явным заданием параметров. Обязательны `olt_port`, `sn`, `vlan`. Необязательные поля: `lead` (по умолчанию `1`), `type`, `line_profile` (автоопределение по SN, если не передан), `service_profile`, `eth_vlans`, `gem_services`, `replace`, `description`, `pon_mng_extra`, `interface_extra`.
 
 ```json
 {"olt_port": "gpon-olt_1/1/3", "sn": "ZTEGC1007AB2", "vlan": "1401", "lead": 5, "type": "ZTE-F660"}
@@ -229,42 +706,21 @@ curl -X POST ... -d '{"sn":"GPON506D28ED","dry_run":true}' .../register-auto
 
 ---
 
-## OLT
-
-### `GET /olt/unconfigured` — незарегистрированные ONU на всех OLT
-
-По умолчанию отдаёт данные фонового мониторинга (мгновенно; обновляются раз в `rogue_check_interval`
-секунд, время проверки — `checked_at`). `?live=1` — опросить все OLT прямо сейчас (параллельно, медленнее).
-
-```json
-{"ok": true, "live": false, "data": {"total": 2, "olts": {
-  "OLT_Manushino": {"count": 1, "source": "snmp", "checked_at": "2026-11-30T10:00:00",
-    "onus": [{"sn": "GPON506D28ED", "port": "gpon-olt_1/1/9", "model": "POINT-ONU-XPON",
-              "version": "V3.3.8", "suggested_type": "1ETH-bridge"}]},
-  "OLT_Gubernsky": {"count": 0, "onus": [], "error": "timeout"}}}}
-```
-Если у OLT есть `error`, список для неё пуст: данные не хранятся, пока проверка не проходит.
-
-### `GET /olt/<olt>/unconfigured`
-Незарегистрированные ONU одной OLT (в реальном времени: SNMP, при неудаче Telnet). Те же поля, что выше.
-
-### `GET /olt/<olt>/profiles`
-Типы ONU / сервисные профили: из кэша Oxidized, иначе с OLT (для C620 — `show onu-type`).
-
----
-
 ## BRAS
 
 ### `GET /bras/sessions?q=<mac|username>`
-Поиск сессий BRAS.
+Поиск абонентских сессий на всех настроенных BRAS.
 
 | Параметр | Пример |
 |----------|--------|
-| `q` | MAC: `44:f7:70:9f:4b:3c` или логин: `15510134` |
+| `q` | MAC `44:f7:70:9f:4b:3c` или логин `15510134` |
 
-**Ответ:**
+**Ответ (`200`):**
 ```json
 {
+  "ok": true,
+  "count": 1,
+  "errors": [],
   "data": [
     {
       "username": "15510134",
@@ -274,198 +730,64 @@ curl -X POST ... -d '{"sn":"GPON506D28ED","dry_run":true}' .../register-auto
       "interface": "epon0/2:1:58d9d5cc9749",
       "port": "gpon-onu_1/1/3:116"
     }
-  ],
-  "count": 1
+  ]
 }
 ```
-
-> Для сброса сессии бери поле `interface` (оно передаётся в URL) и поле `bras`
-> (в какой BRAS отправлять команду) именно из этого ответа.
+> Поля `interface` и `bras` для сброса сессии нужно брать напрямую из этого ответа.
 
 ### `DELETE /bras/sessions/<interface>`
-Сбросить сессию BRAS.
+Сброс сессии на конкретном BRAS (`bras` передаётся в query `?bras=BRAS1` или JSON-теле `{"bras": "BRAS1"}`).
 
-Нужно указать, **на каком именно BRAS** сбрасывать сессию — один и тот же
-`interface` может существовать на нескольких BRAS. Значения `interface` и `bras`
-берутся напрямую из соответствующих полей ответа `/bras/sessions`.
-
-`bras` можно передать двумя способами (тело DELETE-запроса вырезается многими
-HTTP-клиентами, поэтому query-параметр надёжнее):
-
-| Способ | Пример |
-|--------|--------|
-| Query-параметр (рекомендуется) | `?bras=BRAS1` |
-| JSON-тело | `{"bras": "BRAS1"}` |
-
-**Примеры:**
 ```bash
-# 1. Найти сессию — берём поля bras и interface из результата
-curl "http://host:5000/api/v1/bras/sessions?q=15510134" -H "X-API-Key: ..."
-
-# 2. Сбросить (interface из результата, обычно нужно URL-энкодить слэши)
-curl -X DELETE "http://host:5000/api/v1/bras/sessions/epon0%2F2:1:58d9d5cc9749?bras=BRAS1" \
-     -H "X-API-Key: ..."
+curl -X DELETE "http://host:5000/api/v1/bras/sessions/epon0%2F2:1:58d9d5cc9749?bras=BRAS1" -H "X-API-Key: $KEY"
 ```
 
-**Ответ:**
+**Ответ (`200`):**
 ```json
-{"ok": true, "result": "...", "bras": "BRAS1", "interface": "epon0/2:1:58d9d5cc9749"}
+{"ok": true, "result": "..."}
 ```
-
-**Ошибки:**
-- `400` — не передан `bras`
-- `404` — указанный `bras` не сконфигурирован (в ответе список известных BRAS)
 
 ### `GET /bras/traffic?bras=BRAS1&interface=<iface>`
-Счётчики трафика по интерфейсу.
+Счётчики пакетов и байтов на интерфейсе BRAS.
+
+**Ответ (`200`):**
+```json
+{
+  "ok": true,
+  "data": {
+    "input_bytes": 12345678,
+    "input_packets": 98765,
+    "output_bytes": 87654321,
+    "output_packets": 123456
+  }
+}
+```
+При отсутствии ответа от BRAS возвращается `502`.
 
 ---
 
 ## История миграций
 
 ### `GET /migrations`
+Журнал переносов ONU из БД.
+
 | Параметр | Описание |
 |----------|----------|
-| `page` | Страница (default: 1) |
-| `per_page` | Записей на страницу (default: 50) |
-| `search` | Поиск по SN/порту/оператору |
-| `source_olt` | Фильтр по источнику |
-| `target_olt` | Фильтр по назначению |
+| `page` | Номер страницы (по умолчанию `1`) |
+| `per_page` | Записей на страницу (`1..200`, по умолчанию `50`) |
+| `search` | Подстрока поиска по `sn`, `source_port`, `target_port`, `operator` |
+| `source_olt` | Точный фильтр по исходной OLT |
+| `target_olt` | Точный фильтр по целевой OLT |
 
----
-
-## Пример на Python
-
-```python
-import urllib.request, urllib.parse, json
-
-API = 'http://10.21.250.22:5000'
-KEY = 'ВАШ_КЛЮЧ'
-
-def api_get(path):
-    req = urllib.request.Request(f'{API}/api/v1{path}',
-                                  headers={'X-API-Key': KEY})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read())['data']
-
-# 1. Найти ONU по серийнику
-result = api_get(f'/onu/search?{urllib.parse.urlencode({"sn": "ZTEGC101F94F"})}')
-item = result['found'][0]
-olt, onu = item['olt'], item['onu_addr']
-
-# 2. Получить диагностику
-params = urllib.parse.urlencode({'olt': olt, 'onu': onu})
-info = api_get(f'/onu/info?{params}')
-print(info['signals'])
-print(info['macs'])
-
-# 3. Перезагрузить
-onu_enc = onu.replace('/', '%2F')
-req = urllib.request.Request(
-    f'{API}/api/v1/onu/{olt}/{onu_enc}/action?action=reboot',
-    headers={'X-API-Key': KEY}
-)
-with urllib.request.urlopen(req) as r:
-    print(json.loads(r.read()))
-```
-
----
-
-## Коды ошибок
-
-| Код | Причина |
-|-----|---------|
-| 400 | Неверные параметры |
-| 409 | Конфликт (ONU уже зарегистрирована, нет свободных ID) |
-| 422 | Не удалось определить значение автоматически — передайте его |
-| 503 | OLT недоступна |
-| 401 | Нет или неверный API ключ |
-| 403 | Недостаточно прав |
-| 404 | OLT/ONU не найден |
-| 500 | Внутренняя ошибка (смотри `journalctl -u olt-man`) |
-
----
-
-## Порт
-
-### `GET /port/<olt>/signals?port=gpon-olt_1/1/1`
-Сигналы всех ONU на порту через SNMP.
-
-**Ответ:**
+**Ответ (`200`):**
 ```json
 {
-  "data": {
-    "olt": "OLT_Name", "port": "gpon-olt_1/1/1", "count": 54,
-    "entries": [
-      {"onu_addr": "gpon-onu_1/1/1:1", "onu_rx": -21.5, "onu_tx": 2.0,
-       "olt_rx": -20.1, "olt_tx": 3.0, "atten_dn": 24.5, "atten_up": 23.1}
-    ]
-  }
+  "ok": true,
+  "total": 42,
+  "page": 1,
+  "per_page": 50,
+  "data": [...]
 }
-```
-
-### `GET /port/<olt>/state?port=gpon-olt_1/1/1[&phase=working]`
-Состояния ONU на порту. Опциональный фильтр `phase`: working, LOS, OffLine и т.д.
-
-**Ответ:**
-```json
-{
-  "data": {
-    "olt": "OLT_Name", "port": "gpon-olt_1/1/1", "count": 54,
-    "states": [
-      {"onu_addr": "gpon-onu_1/1/1:1", "sn": "ZTEGC1007AB2",
-       "phase": "working", "admin": "enable", "type": "ZTE-F660"}
-    ]
-  }
-}
-```
-
-### `GET /port/<olt>/action?port=gpon-olt_1/1/1&action=<action>`
-Действие над портом.
-
-| action | Описание |
-|--------|----------|
-| `shutdown` | Административно отключить порт |
-| `enable` | Включить порт |
-| `reset` | Сброс порта |
-| `save` | Write all |
-
-**Примеры:**
-```bash
-curl "http://host:5000/api/v1/port/OLT_Name/state?port=gpon-olt_1/1/1" -H "X-API-Key: ..."
-curl "http://host:5000/api/v1/port/OLT_Name/signals?port=gpon-olt_1/1/1" -H "X-API-Key: ..."
-curl "http://host:5000/api/v1/port/OLT_Name/action?port=gpon-olt_1/1/1&action=shutdown" -H "X-API-Key: ..."
-```
-
----
-
-## OLT — состояние всех ONU
-
-### `GET /olt/<olt>/state[?phase=working]`
-Состояния всех ONU на OLT (все порты). Опциональный фильтр по фазе.
-
-**Ответ:**
-```json
-{
-  "data": {
-    "olt": "OLT_Name",
-    "count": 128,
-    "summary": {"working": 120, "LOS": 5, "OffLine": 3},
-    "states": [
-      {"onu_addr": "gpon-onu_1/1/1:1", "sn": "ZTEGC1007AB2",
-       "phase": "working", "admin": "enable", "type": "ZTE-F660"}
-    ]
-  }
-}
-```
-
-**Примеры:**
-```bash
-# Все ONU
-curl "http://host:5000/api/v1/olt/OLT_Name/state" -H "X-API-Key: ..."
-
-# Только офлайн
-curl "http://host:5000/api/v1/olt/OLT_Name/state?phase=LOS" -H "X-API-Key: ..."
 ```
 
 ---
@@ -473,17 +795,86 @@ curl "http://host:5000/api/v1/olt/OLT_Name/state?phase=LOS" -H "X-API-Key: ..."
 ## Адресная книга
 
 ### `GET /address/by_sn?sn=ZTEGC1007AB2`
-Получить запись из адресной книги по серийному номеру ONU.
-Поддерживает wildcard: `sn=ZTEG*`
+Получить запись из адресной книги по серийному номеру ONU. Поддерживается wildcard `*` (например `sn=ZTEG*`).
 
-**Ответ (один):**
+**Ответ при точном совпадении с одной записью (`200`):**
 ```json
-{"data": {"sn": "ZTEGC1007AB2", "login": "15510134", "address": "ул. Ленина 1", "updated_at": "..."}}
+{
+  "ok": true,
+  "data": {
+    "sn": "ZTEGC1007AB2",
+    "login": "15510134",
+    "address": "ул. Ленина 1",
+    "updated_at": "2026-11-30 12:00:00"
+  }
+}
 ```
 
-**Ответ (wildcard — несколько):**
+**Ответ при wildcard или нескольких записях (`200`):**
 ```json
-{"data": [...], "count": 5}
+{
+  "ok": true,
+  "count": 5,
+  "data": [...]
+}
+```
+**404**, если совпадений нет.
+
+---
+
+## Пример интеграции на Python
+
+```python
+import json
+import urllib.parse
+import urllib.request
+
+API = 'http://10.21.250.22:5000'
+KEY = 'ВАШ_КЛЮЧ'
+
+
+def api_get(path):
+    req = urllib.request.Request(f'{API}/api/v1{path}', headers={'X-API-Key': KEY})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        observed_at = r.headers.get('X-Observed-At')
+        body = json.loads(r.read())
+        return body['data'], observed_at
+
+
+# 1. Найти OLT по IP управления (например, из NetBox)
+olt_info, _ = api_get(f'/olt/lookup?{urllib.parse.urlencode({"ip": "192.0.2.10"})}')
+olt = olt_info['olt']
+
+# 2. Получить физические GPON-порты OLT и состояния ONU на нужном порту
+ports_data, ts_ports = api_get(f'/olt/{urllib.parse.quote(olt)}/ports')
+first_port = ports_data['ports'][0]['name']
+state_data, ts_state = api_get(
+    f'/port/{urllib.parse.quote(olt)}/state?{urllib.parse.urlencode({"port": first_port})}'
+)
+print(first_port, ts_state, state_data['count'])
+
+# 3. Полная диагностика конкретной ONU
+if state_data['states']:
+    onu = state_data['states'][0]['onu_addr']
+    details, ts_onu = api_get(f'/onu/info?{urllib.parse.urlencode({"olt": olt, "onu": onu})}')
+    print(onu, ts_onu, details['last_offline_at'], details['signals'])
 ```
 
-**404** если не найден.
+---
+
+## Коды ошибок HTTP
+
+| Код | Причина |
+|-----|---------|
+| `400` | Отсутствуют или некорректны параметры / тело запроса / нет SNMP `community` у OLT |
+| `401` | Нет авторизации или неверный / отключённый `X-API-Key` |
+| `403` | Недостаточно прав (например, маршрут недоступен роли `installer` или не пройдена CSRF-проверка) |
+| `404` | OLT, ONU, ключ или запись не найдены |
+| `405` | Попытка вызвать изменяющий `/action` через `GET` с cookie-сессией (используйте `POST` или `X-API-Key`) |
+| `409` | Конфликт (ONU уже зарегистрирована, нет свободных ID или несколько OLT с одним IP в `/olt/lookup`) |
+| `422` | Не удалось автоматически определить обязательное значение (например, VLAN) — передайте его явно |
+| `429` | Слишком частые запросы или пауза против повторной регистрации `register-auto` (смотрите `Retry-After`) |
+| `500` | Внутренняя ошибка сервера (подробности в `journalctl -u olt-man`) |
+| `502` | Ошибка команды CLI OLT, пустой/нераспознанный вывод или отсутствие ответа от BRAS |
+| `503` | OLT недоступна |
+| `504` | Таймаут SNMP-опроса OLT (`/olt/<olt>/ports`) |

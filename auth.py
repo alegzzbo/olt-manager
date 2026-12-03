@@ -143,8 +143,8 @@ def login():
     session.permanent = True
     session['user'] = username
     session['role'] = user['role']
-    return jsonify({'ok': True, 'user': username, 'role': user['role']})
-
+    redir = '/installer' if user['role'] == 'installer' else '/'
+    return jsonify({'ok': True, 'user': username, 'role': user['role'], 'redirect': redir})
 
 @auth_bp.post('/logout')
 def logout():
@@ -193,7 +193,8 @@ def users_post():
             return jsonify({'error': 'Пароль минимум 6 символов'}), 400
         users[target] = {
             'password': generate_password_hash(pw),
-            'role': d.get('role', 'user'),
+            #'role': d.get('role', 'user'),
+            'role': d.get('role') if d.get('role') in ('admin', 'user', 'installer') else 'user',
         }
 
     elif action == 'change_password':
@@ -209,7 +210,10 @@ def users_post():
             return jsonify({'error': 'Пользователь не найден'}), 404
         if target == 'admin' and d.get('role') != 'admin':
             return jsonify({'error': 'Нельзя снять роль у admin'}), 400
-        users[target]['role'] = d.get('role', 'user')
+        new_role = d.get('role', 'user')
+        if new_role not in ('admin', 'user', 'installer'):
+            return jsonify({'error': 'Недопустимая роль'}), 400
+        users[target]['role'] = new_role
 
     elif action == 'delete':
         if target == 'admin':

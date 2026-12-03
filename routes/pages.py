@@ -8,6 +8,8 @@ pages_bp = Blueprint('pages', __name__)
 @pages_bp.get('/login')
 def login_page():
     if 'user' in session:
+        if session.get('role') == 'installer':
+            return redirect(url_for('pages.installer'))
         nxt = request.args.get('next', '')
         # only same-site relative paths (no open redirect)
         if nxt.startswith('/') and not nxt.startswith('//') and '\\' not in nxt:
@@ -19,4 +21,13 @@ def login_page():
 @pages_bp.get('/')
 @login_required
 def index():
+    if session.get('role') == 'installer':
+        return redirect(url_for('pages.installer'))
     return render_template('index.html')
+
+
+@pages_bp.get('/installer')
+@login_required
+def installer():
+    """Mobile-friendly unconfigured ONU registration page for field installers."""
+    return render_template('installer.html')

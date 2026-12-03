@@ -21,6 +21,7 @@ or directly inside async routes via
 from __future__ import annotations
 import asyncio
 import logging
+import re
 log = logging.getLogger(__name__)
 
 # ── OID constants ─────────────────────────────────────────────────────────────
@@ -87,6 +88,31 @@ async def get_sys_info(host: str, community: str, timeout: float = 5.0) -> dict:
 
 # ── Interface table ───────────────────────────────────────────────────────────
 
+async def get_gpon_ports(host: str, community: str, timeout: float = 8.0) -> list[dict]:
+    """Discover physical GPON interfaces via IF-MIB::ifDescr, including ports without ONU."""
+    from validators import canon_iface
+
+    ports = []
+    async with _session(host, community, timeout=timeout) as session:
+        async for oid, value in session.getbulk(OID_IF_DESCR):
+            name = value.decode('ascii', errors='replace') if isinstance(value, bytes) else str(value)
+            name = canon_iface(name.strip())
+            match = re.fullmatch(r'gpon-olt_(\d+)/(\d+)/(\d+)', name)
+            if match:
+                coordinates = tuple(map(int, match.groups()))
+                ports.append((coordinates, {
+                    'id': name,
+                    'name': name,
+                    'ifindex': int(oid.rsplit('.', 1)[1]),
+                }))
+    return [port for _, port in sorted(ports, key=lambda entry: entry[0])]
+
+
+def get_gpon_ports_sync(host: str, community: str, timeout: float = 8.0) -> list[dict]:
+    """Synchronous wrapper for get_gpon_ports()."""
+    return asyncio.run(get_gpon_ports(host, community, timeout=timeout))
+
+
 async def get_interfaces_with_traffic(host: str, community: str,
                                       interval: float = 5.0) -> list[dict]:
     """
@@ -120,31 +146,26 @@ async def get_interfaces_with_traffic(host: str, community: str,
                 for p in _re.split(r'(\d+)', x['name'] or '')]
 
     try:
-        # ── Poll 1: metadata + initial counters ───────────────────────────────
-        async with _session(host, community, interval + 5) as s:
-            names    = {oid.split('.')[-1]: _str(v)
-                        async for oid, v in s.getbulk(OID_IF_NAME)}
-            descrs   = {oid.split('.')[-1]: _str(v)
-                        async for oid, v in s.getbulk(OID_IF_DESCR)}
-            aliases  = {oid.split('.')[-1]: _str(v)
-                        async for oid, v in s.getbulk(OID_IF_ALIAS)}
-            statuses = {oid.split('.')[-1]: _int(v, 2)
-                        async for oid, v in s.getbulk(OID_IF_OPER_STATUS)}
-            speeds   = {oid.split('.')[-1]: _int(v)
-                        async for oid, v in s.getbulk(OID_IF_HIGH_SPEED)}
-            t1_in    = {oid.split('.')[-1]: _int(v)
-                        async for oid, v in s.getbulk(OID_IF_HC_IN)}
-            t1_out   = {oid.split('.')[-1]: _int(v)
-                        async for oid, v in s.getbulk(OID_IF_HC_OUT)}
+        # ── Poll 1: metadata + initial counters (7 tables concurrently) ───────
+        async def _col(oid, conv, tmo):
+            async with _session(host, community, tmo) as s:
+                return {o.split('.')[-1]: conv(v) async for o, v in s.getbulk(oid)}
+
+        names, descrs, aliases, statuses, speeds, t1_in, t1_out = await asyncio.gather(
+            _col(OID_IF_NAME,        _str,                 interval + 5),
+            _col(OID_IF_DESCR,       _str,                 interval + 5),
+            _col(OID_IF_ALIAS,       _str,                 interval + 5),
+            _col(OID_IF_OPER_STATUS, lambda v: _int(v, 2), interval + 5),
+            _col(OID_IF_HIGH_SPEED,  _int,                 interval + 5),
+            _col(OID_IF_HC_IN,       _int,                 interval + 5),
+            _col(OID_IF_HC_OUT,      _int,                 interval + 5))
 
         await asyncio.sleep(interval)
 
         # ── Poll 2: counters only ─────────────────────────────────────────────
-        async with _session(host, community, 10) as s:
-            t2_in    = {oid.split('.')[-1]: _int(v)
-                        async for oid, v in s.getbulk(OID_IF_HC_IN)}
-            t2_out   = {oid.split('.')[-1]: _int(v)
-                        async for oid, v in s.getbulk(OID_IF_HC_OUT)}
+        t2_in, t2_out = await asyncio.gather(
+            _col(OID_IF_HC_IN,  _int, 10),
+            _col(OID_IF_HC_OUT, _int, 10))
 
         # ── Build result ──────────────────────────────────────────────────────
         all_idx = sorted(set(names) | set(descrs), key=int)
@@ -283,7 +304,7 @@ import threading as _threading
 import time as _time
 
 OID_SYS_OBJECT_ID  = '1.3.6.1.2.1.1.2.0'
-_C600_OBJID_PREFIX = '1.3.6.1.4.1.3902.1082.'
+_C600_OBJID_PREFIX = '1.3.6.1.4.1.3902.1082.1001.6'
 _C600_DESCR_RE     = _re.compile(r'(?<![A-Z0-9])C6(?:00|20|50|80)(?![A-Z0-9])', _re.I)
 
 _PLATFORM_CACHE: dict = {}                 # host -> (platform, expires_monotonic)
@@ -885,18 +906,18 @@ async def get_uncfg_onus_snmp(host: str, community: str,
             rows.append({'sn': _zte_sn_decode(sn_raw), 'pon_port': pon_port, 'source': 'oid_50'})
         return rows
 
-    try:
-        if P['family'] == 'c600':
-            return await _walk_c600()
-        rows = await _walk_primary()
-        if not rows:
-            log.debug(f'uncfg primary OID empty for {host}, trying fallback')
-            async with _session(host, community, timeout) as s2:
-                rows = await _walk_fallback(s2)
-        return rows
-    except Exception as e:
-        log.warning(f'get_uncfg_onus_snmp {host}: {e}')
-        return []
+#    try:
+    if P['family'] == 'c600':
+        return await _walk_c600()
+    rows = await _walk_primary()
+    if not rows:
+        log.debug(f'uncfg primary OID empty for {host}, trying fallback')
+        async with _session(host, community, timeout) as s2:
+            rows = await _walk_fallback(s2)
+    return rows
+    #except Exception as e:
+    #    log.warning(f'get_uncfg_onus_snmp {host}: {e}')
+    #    return []
 
 
 async def get_rogue_onus_snmp(host: str, community: str,
@@ -1396,3 +1417,145 @@ def get_olt_offline_info_snmp_sync(host: str, community: str, timeout: float = 1
         return {}
     finally:
         loop.close()
+
+
+# ══ Port / OLT state tables and OLT TX power (SNMP-first readers) ═════════════
+
+# phase name from the SNMP maps → spelling used by 'show gpon onu state'
+_PHASE_CLI = {'working': 'working', 'los': 'LOS', 'dyinggasp': 'DyingGasp', 'offline': 'OffLine',
+              'syncMib': 'SyncMib', 'logging': 'Logging', 'authfail': 'AuthFailed'}
+
+
+def _phase_cli(status: str) -> str:
+    return _PHASE_CLI.get(status, status or 'unknown')
+
+
+async def _walk_prefix(s, base: str) -> dict:
+    """{suffix after base: value} for one table (stops when the subtree ends)."""
+    out, pref = {}, base + '.'
+    async for oid, val in s.getbulk(base):
+        if not oid.startswith(pref):
+            break
+        out[oid[len(pref):]] = val
+    return out
+
+
+async def get_port_states_snmp(host: str, community: str, olt_port: str,
+                               timeout: float = 10.0) -> list[dict]:
+    """
+    ONU states of ONE PON port (replacement for 'sh gpon onu state <port>').
+    Returns [{idx '1/2/3:5', lead, admin 'enable'|'disable', omcc '', phase 'working'|'LOS'|..,
+              channel '', sn}] sorted by lead. Raises on SNMP errors (caller falls back to Telnet).
+    """
+    shelf, slot, port, _ = _parse_port(olt_port)
+    P = await _profile(host, community, timeout)
+    pidx = P['encode'](shelf, slot, port)
+
+    async def _tbl(base):
+        async with _session(host, community, timeout) as s:
+            return await _walk_prefix(s, f'{base}.{pidx}')
+
+    phases, admins, onus = await asyncio.gather(
+        _tbl(P['phase']), _tbl(P['admin']), get_port_onus_snmp(host, community, olt_port, timeout))
+    sn_map = {o['lead']: o['sn'] for o in onus}
+    leads = {int(k.split('.')[0]) for k in phases} | set(sn_map)
+    res = []
+    for lead in sorted(leads):
+        ph = phases.get(str(lead))
+        ad = admins.get(str(lead))
+        res.append({
+            'idx':     f'{shelf}/{slot}/{port}:{lead}',
+            'lead':    lead,
+            'admin':   'disable' if (ad is not None and int(ad) != 1) else 'enable',
+            'omcc':    '',
+            'phase':   _phase_cli(P['phase_map'].get(int(ph if ph is not None else P['phase_default']), 'unknown')),
+            'channel': '',
+            'sn':      sn_map.get(lead, ''),
+        })
+    return res
+
+
+def get_port_states_snmp_sync(host: str, community: str, olt_port: str,
+                              timeout: float = 10.0) -> list[dict]:
+    return asyncio.run(get_port_states_snmp(host, community, olt_port, timeout))
+
+
+async def get_olt_states_snmp(host: str, community: str, timeout: float = 20.0) -> list[dict]:
+    """
+    ONU states of the WHOLE OLT (replacement for 'sh gpon onu state').
+    Uses the phase table (get_onu_oper_states_snmp), the admin table and the SN table
+    (get_all_onus_snmp) concurrently. Raises on SNMP errors / empty phase table is returned as [].
+    Returns [{idx, admin, omcc '', phase, channel '', sn}] sorted by port, lead.
+    """
+    P = await _profile(host, community, timeout)
+
+    async def _admins():
+        out = {}
+        async with _session(host, community, timeout) as s:
+            for suf, val in (await _walk_prefix(s, P['admin'])).items():
+                parts = suf.split('.')
+                if len(parts) >= 2:
+                    out[f'{_decode_port(P, parts[-2])}:{parts[-1]}'] = int(val)
+        return out
+
+    phases, admins, sns = await asyncio.gather(
+        get_onu_oper_states_snmp(host, community, timeout),
+        _admins(),
+        get_all_onus_snmp(host, community, timeout))
+    res = []
+    for r in phases:
+        idx = r['onu_iface'].replace('gpon-onu_', '')
+        m = re.match(r'^(\d+)/(\d+)/(\d+):(\d+)$', idx)
+        if not m:
+            continue
+        sh, sl, po, ld = map(int, m.groups())
+        res.append({
+            'idx':     idx,
+            'admin':   'disable' if admins.get(idx, 1) != 1 else 'enable',
+            'omcc':    '',
+            'phase':   _phase_cli(r['status']),
+            'channel': '',
+            'sn':      sns.get((sl, po, ld), ''),
+            '_k':      (sh, sl, po, ld),
+        })
+    res.sort(key=lambda x: x['_k'])
+    for r in res:
+        r.pop('_k')
+    return res
+
+
+def get_olt_states_snmp_sync(host: str, community: str, timeout: float = 20.0) -> list[dict]:
+    return asyncio.run(get_olt_states_snmp(host, community, timeout))
+
+
+async def get_olt_tx_signals_snmp(host: str, community: str, timeout: float = 10.0) -> list[dict]:
+    """
+    OLT TX power of every GPON port: [{iface 'gpon-olt_1/1/1', power '3.512' | 'N/A'}],
+    sorted by shelf/slot/port. Table 1082.30.40.2.4.1.3, raw value / 1000 = dBm.
+    """
+    P = await _profile(host, community, timeout)
+    fam = P['family']
+    async with _session(host, community, timeout) as s:
+        rows = await _walk_prefix(s, _ZTE_OLT_TX_POWER)
+    res = []
+    for suf, raw in rows.items():
+        try:
+            n = int(suf.split('.')[0])
+            if fam == 'c600':
+                if (n >> 24) != 0x11:
+                    continue                      # not a PON port index
+            elif (n >> 28) != 1:
+                continue
+            sh, sl, po = (n >> 16) & 0xFF, (n >> 8) & 0xFF, n & 0xFF
+            v = int(raw)
+        except (ValueError, TypeError):
+            continue
+        ok_val = abs(v) < 1_000_000 and v != -80000
+        res.append(((sh, sl, po), {'iface': f'gpon-olt_{sh}/{sl}/{po}',
+                                    'power': str(round(v / 1000, 3)) if ok_val else 'N/A'}))
+    res.sort(key=lambda x: x[0])
+    return [r for _, r in res]
+
+
+def get_olt_tx_signals_snmp_sync(host: str, community: str, timeout: float = 10.0) -> list[dict]:
+    return asyncio.run(get_olt_tx_signals_snmp(host, community, timeout))

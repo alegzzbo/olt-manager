@@ -73,6 +73,15 @@ def clear_all():
     if not sessions:
         return jsonify({'error': 'Нет сессий'}), 400
     user = get_current_user()
+    from validators import safe_bras_interface
+    try:
+        sessions = [{**s_, 'interface': safe_bras_interface(s_.get('interface', ''))}
+                    for s_ in sessions if isinstance(s_, dict)]
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    if not sessions or any(not str(s_.get('bras', '')).strip() or '\n' in str(s_.get('bras')) or '\r' in str(s_.get('bras'))
+                           for s_ in sessions):
+        return jsonify({'error': 'Некорректные сессии'}), 400
     try:
         ok, fail = cm.bras_clear_all(sessions)
         bras_names = list({s['bras'] for s in sessions})

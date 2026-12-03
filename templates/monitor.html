@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OLT-Man — Мониторинг соединений</title>
+<style>
+:root{--bg:#f4f6f9;--s:#fff;--b:#e2e8f0;--t:#0f172a;--m:#64748b;--ok:#16a34a;--okb:#dcfce7;--er:#dc2626;--erb:#fee2e2;--w:#d97706;--wb:#fef3c7}
+@media(prefers-color-scheme:dark){:root{--bg:#0f172a;--s:#1e293b;--b:#334155;--t:#e2e8f0;--m:#94a3b8;--okb:#14532d;--erb:#7f1d1d;--wb:#78350f}}
+body{margin:0;font:14px system-ui,sans-serif;background:var(--bg);color:var(--t);padding:16px}
+h1{font-size:18px;margin:0 0 4px}h2{font-size:15px;margin:20px 0 8px}
+a{color:#2563eb}.bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}
+button,input,select{font:inherit;padding:5px 10px;border:1px solid var(--b);border-radius:6px;background:var(--s);color:var(--t);cursor:pointer}
+.sum span{display:inline-block;padding:3px 10px;border-radius:12px;margin-right:6px;font-weight:600}
+.tw{overflow-x:auto;background:var(--s);border:1px solid var(--b);border-radius:8px}
+table{border-collapse:collapse;width:100%}th,td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--b);white-space:nowrap}
+th{font-size:12px;color:var(--m);text-transform:uppercase}td.err{white-space:normal;max-width:420px;word-break:break-word;color:var(--m);font-size:12px}
+.st{padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600}
+.ok{background:var(--okb);color:var(--ok)}.bad{background:var(--erb);color:var(--er)}.warn{background:var(--wb);color:var(--w)}.na{background:var(--b);color:var(--m)}
+</style></head><body>
+<h1>Мониторинг соединений</h1><a href="/">← на главную</a>
+<div class="bar">
+ <input id="q" placeholder="Фильтр по имени/IP">
+ <select id="f"><option value="">Все</option><option value="bad">Только проблемные</option></select>
+ <label><input type="checkbox" id="probe"> TCP/23 проверка</label>
+ <label><input type="checkbox" id="auto" checked> авто 15с</label>
+ <button onclick="load()">Обновить</button><span id="ts" style="color:var(--m)"></span>
+</div>
+<div class="sum" id="sum"></div>
+<h2>OLT</h2><div class="tw"><table><thead><tr><th>Статус</th><th>Имя</th><th>Host</th><th>Vendor</th><th>Сессии</th><th>Простой</th><th>Последний вход</th><th>Ошибка</th><th>Действия</th></tr></thead><tbody id="olt"></tbody></table></div>
+<h2>BRAS</h2><div class="tw"><table><thead><tr><th>Статус</th><th>Имя</th><th>Host</th><th>Простой</th><th>Последний вход</th><th>Ошибка</th></tr></thead><tbody id="bras"></tbody></table></div>
+<script>
+const E=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const dur=s=>s==null?'—':s<60?s+'с':s<3600?Math.floor(s/60)+'м':Math.floor(s/3600)+'ч '+Math.floor(s%3600/60)+'м';
+const st=(c,t)=>`<span class="st ${c}">${t}</span>`;
+function oltState(o){
+ if(o.health&&o.health.dead) return ['bad','DEAD '+dur(o.health.dead_s)];
+ if(o.tcp_error) return ['bad','TCP недоступен'];
+ if(o.down_reason) return ['bad','Недоступен'];
+ if(o.health&&o.health.fails>0&&!o.pool.some(x=>x.connected)) return ['warn','Нет ответа ('+o.health.fails+')'];
+ if(!o.pool_started) return ['na','Нет сессии (не использовался)'];
+ const n=o.pool.length,ok=o.pool.filter(x=>x.connected).length;
+ if(ok===n) return ['ok','OK'];
+ if(ok>0) return ['warn',`Частично ${ok}/${n}`];
+ return ['bad','Нет соединения'];
+}
+function brasState(b){
+ if(b.health&&b.health.dead) return ['bad','DEAD '+dur(b.health.dead_s)];
+ if(b.tcp_error) return ['bad','TCP недоступен'];
+ if(!b.client) return ['na','Не инициализирован'];
+ return b.client.connected?['ok','OK']:['bad','Нет соединения'];
+}
+async function reset(h){if(!confirm('Сбросить пул '+h+'?'))return;
+ await fetch('/api/monitor/reset-olt',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'XMLHttpRequest'},body:JSON.stringify({host:h})});setTimeout(load,1500)}
+async function load(){
+ const p=document.getElementById('probe').checked?'?probe=1':'';
+ let d;try{d=await fetch('/api/monitor/connections'+p).then(r=>r.json())}catch(e){return}
+ if(d.error){document.getElementById('sum').textContent=d.error;return}
+ const q=document.getElementById('q').value.toLowerCase(),f=document.getElementById('f').value;
+ const keep=(c,n,h)=>(!q||(n+' '+h).toLowerCase().includes(q))&&(!f||c==='bad'||c==='warn');
+ let cnt={ok:0,warn:0,bad:0,na:0},oh='',bh='';
+ for(const o of d.olts){const [c,t]=oltState(o);cnt[c]++;if(!keep(c,o.name||'',o.host))continue;
+  const last=o.pool.map(x=>x.last_ok_s).filter(x=>x!=null);
+  const errs=[o.tcp_error,o.health&&o.health.reason,o.down_reason,...o.pool.map(x=>x.error)].filter(Boolean);
+  oh+=`<tr><td>${st(c,t)}</td><td>${E(o.name)}</td><td>${E(o.host)}</td><td>${E(o.vendor)}</td>
+  <td>${o.pool.map(x=>x.connected?(x.busy?'🟡':'🟢'):'🔴').join(' ')||'—'}</td>
+  <td>${dur(o.pool.length?Math.min(...o.pool.map(x=>x.idle_s??1e9).map(x=>x===1e9?null:x).filter(x=>x!=null)):null)}</td>
+  <td>${last.length?dur(Math.min(...last))+' назад':'—'}</td><td class="err">${E([...new Set(errs)].join('; '))}</td>
+  <td><a href="/?module=diag&olt=${encodeURIComponent(o.name||o.host)}&check=olt" target="_blank">Диагностика</a>
+  <button data-reset="${E(o.host)}">Сброс</button></td></tr>`}
+ for(const b of d.bras){const [c,t]=brasState(b);cnt[c]++;if(!keep(c,b.name||'',b.host||''))continue;
+  const x=b.client||{};
+  bh+=`<tr><td>${st(c,t)}</td><td>${E(b.name)}</td><td>${E(b.host)}</td><td>${dur(x.idle_s)}</td>
+  <td>${x.last_ok_s!=null?dur(x.last_ok_s)+' назад':'—'}</td><td class="err">${E([b.tcp_error,b.health&&b.health.reason,x.error].filter(Boolean).join('; '))}</td></tr>`}
+ document.getElementById('olt').innerHTML=oh||'<tr><td colspan=9>—</td></tr>';
+ document.getElementById('bras').innerHTML=bh||'<tr><td colspan=6>—</td></tr>';
+ document.getElementById('sum').innerHTML=`<span class="ok">OK ${cnt.ok}</span><span class="warn">Частично ${cnt.warn}</span><span class="bad">Проблемы ${cnt.bad}</span><span class="na">Не активны ${cnt.na}</span>`;
+ document.getElementById('ts').textContent=new Date(d.ts*1000).toLocaleTimeString();
+}
+['q','f','probe'].forEach(i=>document.getElementById(i).addEventListener('input',load));
+document.addEventListener('click',e=>{const h=e.target.dataset&&e.target.dataset.reset;if(h)reset(h)});
+setInterval(()=>{if(document.getElementById('auto').checked)load()},15000);load();
+</script></body></html>

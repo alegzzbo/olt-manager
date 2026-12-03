@@ -34,3 +34,4 @@ users.json
 docs/tz*
 deploy.sh
 commit.cmd
+patch/
