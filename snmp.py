@@ -87,6 +87,27 @@ async def get_sys_info(host: str, community: str, timeout: float = 5.0) -> dict:
 
 # ── Interface table ───────────────────────────────────────────────────────────
 
+async def get_gpon_ports(host: str, community: str) -> list[dict]:
+    """Discover physical GPON interfaces, including ports without ONU."""
+    import re
+    from validators import canon_iface
+
+    ports = []
+    async with _session(host, community) as session:
+        async for oid, value in session.getbulk(OID_IF_DESCR):
+            name = value.decode('ascii', errors='replace') if isinstance(value, bytes) else str(value)
+            name = canon_iface(name.strip())
+            match = re.fullmatch(r'gpon-olt_(\d+)/(\d+)/(\d+)', name)
+            if match:
+                coordinates = tuple(map(int, match.groups()))
+                ports.append((coordinates, {'id': name, 'name': name, 'ifindex': int(oid.rsplit('.', 1)[1])}))
+    return [port for _, port in sorted(ports, key=lambda entry: entry[0])]
+
+
+def get_gpon_ports_sync(host: str, community: str) -> list[dict]:
+    return asyncio.run(get_gpon_ports(host, community))
+
+
 async def get_interfaces_with_traffic(host: str, community: str,
                                       interval: float = 5.0) -> list[dict]:
     """

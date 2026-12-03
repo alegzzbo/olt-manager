@@ -38,6 +38,32 @@ def ok(data=None, **extra):
     return jsonify(r)
 
 
+def observation_time():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def observed(data, timestamp):
+    response = ok(data=data)
+    response.headers['X-Observed-At'] = timestamp
+    return response
+
+
+def last_offline_at(history):
+    events = []
+    for row in history:
+        raw = row.get('OfflineTime')
+        if not raw or raw == '0000-00-00 00:00:00':
+            continue
+        try:
+            event = datetime.datetime.fromisoformat(raw.replace('Z', '+00:00'))
+        except ValueError:
+            return None
+        if event.utcoffset() is None:
+            return None
+        events.append(event)
+    return max(events).isoformat() if events else None
+
+
 def err(msg: str, code: int = 400):
     return jsonify({'ok': False, 'error': msg}), code
 
@@ -309,6 +335,10 @@ def v1_bras_traffic():
 @api_required
 def v1_onu_get(olt_name, onu_addr):
     """Full ONU diagnostics."""
+    return _onu_details(olt_name, onu_addr)
+
+
+def _onu_details(olt_name, onu_addr):
     onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
@@ -322,15 +352,16 @@ def v1_onu_get(olt_name, onu_addr):
             (vcmd(cfg, 'signal',      onu=onu_addr), p),
             (vcmd(cfg, 'mac_table',   onu=onu_addr), p),
         ], 30)
+        timestamp = observation_time()
         info, history = parse_onu_detail_info(outs[0] if outs else '')
         if info.get('_olt_error'):
             return err(f'OLT error: {info["_olt_error"]}', 404)
         signals       = parse_signals(outs[1] if len(outs) > 1 else '')
         macs          = [{**m, 'vendor': _mac_vendor(m['mac'])}
                          for m in parse_mac_table(outs[2] if len(outs) > 2 else '')]
-        return ok(data={'olt': olt_name, 'onu': onu_addr,
-                        'info': info, 'history': history,
-                        'signals': signals, 'macs': macs})
+        return observed({'olt': olt_name, 'onu': onu_addr,
+                        'info': info, 'history': history, 'last_offline_at': last_offline_at(history),
+                        'signals': signals, 'macs': macs}, timestamp)
     except Exception as e:
         return _safe_err(e)
 
@@ -764,28 +795,26 @@ def v1_onu_info_query():
     onu_addr = request.args.get('onu', '').strip()
     if not olt_name or not onu_addr:
         return err('olt and onu parameters required')
-    onu_addr = canon_iface(onu_addr)
-    if not _RE_ONU.match(onu_addr):
-        return err(f'Invalid onu: {onu_addr}')
+    return _onu_details(olt_name, onu_addr)
+
+
+@api_v1.get('/olt/<olt_name>/ports')
+@api_required
+def v1_olt_ports(olt_name):
+    from olt_driver import get_olt_config
+    from snmp import get_gpon_ports_sync
+
     try:
-        from olt_driver import get_olt_config, cmd as vcmd, olt_run
-        from parsers import parse_onu_detail_info, parse_signals, parse_mac_table, _mac_vendor
-        cfg  = get_olt_config(olt_name)
-        p    = cfg['prompt']
-        outs = olt_run(olt_name, [
-            (vcmd(cfg, 'detail_info', onu=onu_addr), p),
-            (vcmd(cfg, 'signal',      onu=onu_addr), p),
-            (vcmd(cfg, 'mac_table',   onu=onu_addr), p),
-        ], 30)
-        info, history = parse_onu_detail_info(outs[0] if outs else '')
-        if info.get('_olt_error'):
-            return err(f'OLT error: {info["_olt_error"]}', 404)
-        signals       = parse_signals(outs[1] if len(outs) > 1 else '')
-        macs          = [{**m, 'vendor': _mac_vendor(m['mac'])}
-                         for m in parse_mac_table(outs[2] if len(outs) > 2 else '')]
-        return ok(data={'olt': olt_name, 'onu': onu_addr,
-                        'info': info, 'history': history,
-                        'signals': signals, 'macs': macs})
+        try:
+            cfg = get_olt_config(olt_name)
+        except ValueError:
+            return err('Unknown OLT', 404)
+        if not cfg.get('community'):
+            return err('SNMP community not configured for this OLT', 400)
+        ports = get_gpon_ports_sync(cfg['host'], cfg['community'])
+        return observed({'olt': olt_name, 'ports': ports, 'count': len(ports)}, observation_time())
+    except TimeoutError:
+        return err('OLT poll timed out', 504)
     except Exception as e:
         return _safe_err(e)
 
@@ -844,12 +873,13 @@ def v1_port_state(olt_name):
         from parsers import parse_onu_states
         cfg  = get_olt_config(olt_name)
         outs = olt_run(olt_name, [(vcmd(cfg, 'onu_state', olt_port=olt_port), cfg['prompt'])], 30)
+        timestamp = observation_time()
         raw  = outs[0] if outs else ''
         states = parse_onu_states(raw)
         if phase_filter != 'all':
             states = [s for s in states if s.get('phase', '').lower() == phase_filter]
-        return ok(data={'olt': olt_name, 'port': olt_port,
-                        'count': len(states), 'states': states})
+        return observed({'olt': olt_name, 'port': olt_port,
+                        'count': len(states), 'states': states}, timestamp)
     except Exception as e:
         return _safe_err(e)
 
