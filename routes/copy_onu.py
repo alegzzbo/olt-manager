@@ -3,6 +3,8 @@ import re
 import logging
 import datetime
 import uuid
+import threading
+from contextlib import ExitStack
 
 log = logging.getLogger(__name__)
 from flask import Blueprint, jsonify, request
@@ -11,11 +13,18 @@ from olt_driver import (olt_run, olt_run_write, get_olt_config, cmd as vcmd,
                         iface_to_c320, iface_to_c620, onu_to_vport)
 from db import load_settings, db_conn, execute
 from logger import audit, get_current_user
+from parsers import check_write_reply, parse_onu_state, OltOutputError
 from validators import validated, parse_copy_write, parse_copy_read_by_sn
 
 copy_bp = Blueprint('copy', __name__, url_prefix='/api/copy')
 
-_RE_OCC = re.compile(r'(?:gpon-onu_)?\d+/\d+/\d+:(\d+)')
+_active_ports = set()
+_active_ports_lock = threading.Lock()
+
+
+def _release_copy_port(port_key):
+    with _active_ports_lock:
+        _active_ports.remove(port_key)
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -34,7 +43,7 @@ def _olt_port_cmd(cfg: dict, olt_port: str) -> str:
         else f'sh run interface {olt_port}'
 
 
-def _port_blocks(text: str, olt_port: str) -> str:
+def _port_blocks(text: str, olt_port: str, *, fallback=True) -> str:
     """
     Concatenate all 'interface <olt_port>' blocks of a full OLT config
     (blocks end with '!' on C320 or '$' on C620). Falls back to the whole text.
@@ -52,7 +61,7 @@ def _port_blocks(text: str, olt_port: str) -> str:
                 take = False
                 continue
             out.append(line)
-    return '\n'.join(out) if out else text
+    return '\n'.join(out) if out or not fallback else text
 
 
 def _parse_bind_profiles(raw: str, onu_id: str) -> dict:
@@ -561,6 +570,37 @@ def _vlan_signature(onu: dict, sections: tuple[str, ...]) -> list[tuple[str, str
 @login_required
 @validated(parse_copy_write)
 def write(data):
+    try:
+        cfg = get_olt_config(data['olt'])
+    except Exception as e:
+        return jsonify({'error': f'Не удалось получить настройки OLT: {e}'}), 502
+
+    # Reserve the physical port before discovery. OLT aliases share this key.
+    slot = tuple(map(int, data['target_port'].removeprefix('gpon-olt_').split('/')))
+    port_key = (cfg['host'].strip().lower(), slot)
+    with _active_ports_lock:
+        if port_key in _active_ports:
+            return jsonify({'error': 'На этом порту уже выполняется перенос ONU'}), 409
+        _active_ports.add(port_key)
+    with ExitStack() as cleanup:
+        cleanup.callback(_release_copy_port, port_key)
+        return _start_copy(data, cfg, port_key, cleanup)
+
+
+def _verify_registered(olt_name, cfg, tgt_port, assigned):
+    replies = olt_run(olt_name, [(_olt_port_cmd(cfg, tgt_port), cfg['prompt'])], 120, cfg=cfg)
+    raw = _canon(replies[0]) if replies else ''
+    check_write_reply(raw)
+    if re.search(r'^\s*interface\s+', raw, re.M):
+        raw = _port_blocks(raw, tgt_port, fallback=False)
+    registered = {int(idx): sn.upper() for idx, sn in re.findall(
+        r'^\s*onu\s+(\d+)\s+(?:type\s+\S+\s+)?sn\s+(\S+)', raw, re.I | re.M)}
+    for onu in assigned:
+        if registered.get(int(onu['new_id'])) != onu['sn'].upper():
+            raise OltOutputError(f"OLT не подтвердила привязку {onu['sn']} к {onu['new_port']}")
+
+
+def _start_copy(data, cfg, port_key, cleanup):
     olt_name   = data['olt']
     tgt_port   = data['target_port']
     onus       = data['onus']
@@ -574,7 +614,6 @@ def write(data):
     onus = [_remap_onu_vlans(onu, vlan_rules) for onu in onus]
 
     try:
-        cfg = get_olt_config(olt_name)
         community = cfg.get('community', '')
         occupied: set = set()
         if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
@@ -582,9 +621,12 @@ def write(data):
             occupied = get_occupied_leads_snmp_sync(cfg['host'], community, tgt_port)
         if not occupied:
             p = cfg['prompt']
-            outs_state = olt_run(olt_name, [(f'sh gpon onu state {tgt_port}', p)], 15)
+            outs_state = olt_run(olt_name, [(f'sh gpon onu state {tgt_port}', p)], 15, cfg=cfg)
             raw_state = outs_state[0] if outs_state else ''
-            occupied = {int(m.group(1)) for m in _RE_OCC.finditer(raw_state)}
+            # Some firmware prefixes the first table column with the interface type.
+            raw_state = re.sub(r'(?im)^(\s*)gpon(?:-onu_|_onu-)(?=\d+/)', r'\1', raw_state)
+            states = parse_onu_state(raw_state, strict=True)
+            occupied = {int(row['idx'].rsplit(':', 1)[1]) for row in states}
     except Exception as e:
         log.warning(f'copy_onu occupied leads failed: {e}')
         return jsonify({'error': f'Не удалось определить занятые ONU ID: {e}'}), 502
@@ -622,7 +664,7 @@ def write(data):
 
         async def _run_write(commands, timeout=30):
             return await loop.run_in_executor(
-                None, lambda: olt_run_write(olt_name, commands, timeout))
+                None, lambda: olt_run_write(olt_name, commands, timeout, checked=True, cfg=cfg))
 
         try:
             _emit(f'▶ Начинаем перенос {len(assigned)} ONU на {tgt_port}')
@@ -632,20 +674,20 @@ def write(data):
 
             # Phase 1: register all on port
             _emit(f'📋 Регистрация на порту {tgt_port}...')
-            cfg_w = get_olt_config(olt_name)
-            reg_cmds = _build_reg_phase(tgt_port, assigned, cfg_w)
+            reg_cmds = _build_reg_phase(tgt_port, assigned, cfg)
             await _run_write(reg_cmds, 15)
+            await asyncio.to_thread(_verify_registered, olt_name, cfg, tgt_port, assigned)
 
             # Phase 2: configure each ONU individually with progress
             for i, a in enumerate(assigned, 1):
                 _emit(f'[{i}/{total}] {a["sn"]} → {a["new_port"]}...')
-                iface_cmds = _build_iface_phase(a, cfg_w)
+                iface_cmds = _build_iface_phase(a, cfg)
                 if iface_cmds:
                     await _run_write(iface_cmds, 15)
-                vport_cmds = _build_vport_phase(a, cfg_w)       # C620 only
+                vport_cmds = _build_vport_phase(a, cfg)       # C620 only
                 if vport_cmds:
                     await _run_write(vport_cmds, 15)
-                mng_cmds = _build_mng_phase(a, cfg_w)
+                mng_cmds = _build_mng_phase(a, cfg)
                 if mng_cmds:
                     await _run_write(mng_cmds, 15)
                 _emit(f'  ✅ {a["sn"]} → {a["new_port"]}')
@@ -653,9 +695,7 @@ def write(data):
 
             # Phase 3: write
             _emit('💾 Сохранение конфигурации...')
-            cfg2 = get_olt_config(olt_name)
-            from olt_driver import cmd as vcmd
-            await _run_write([(vcmd(cfg2, 'write'), cfg2['prompt'])], 90)
+            await _run_write([(vcmd(cfg, 'write'), cfg['prompt'])], 90)
 
             # Log to DB
             now = datetime.datetime.now().isoformat(sep=' ', timespec='seconds')
@@ -682,8 +722,16 @@ def write(data):
             log.error(f'copy_onu write error: {e}')
             audit(user, 'copy_onu', olt_name, f'target={tgt_port}', result=f'error: {e}')
             _emit(f'❌ Ошибка: {e}', done=True, error=str(e))
+        finally:
+            _release_copy_port(port_key)
 
-    cm._submit_bg(_run_copy())
+    job = _run_copy()
+    try:
+        cm._submit_bg(job)
+    except Exception:
+        job.close()
+        raise
+    cleanup.pop_all()  # the submitted job now owns the reservation
     return jsonify({'task_id': task_id, 'count': len(assigned),
                     'assigned': [{'sn': a['sn'], 'new_port': a['new_port']} for a in assigned]})
 

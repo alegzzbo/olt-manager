@@ -326,6 +326,18 @@ class OltOutputError(RuntimeError):
     """Raised when OLT CLI returns an error or unexpected unparseable output."""
 
 
+_RE_WRITE_FAILURE = re.compile(
+    r'^\s*(?:%\s*(?:Error|Code|Invalid|Unknown|Failed|Failure)\b|'
+    r'(?:Failed|Failure)\b|(?:Command|Save|Write)\s+failed\b)', re.I)
+
+
+def check_write_reply(output: str) -> None:
+    """A confirmed CLI prompt may have no output; explicit rejections must stop the batch."""
+    for line in output.splitlines():
+        if _RE_OLT_HARD_ERROR.search(line) or _RE_WRITE_FAILURE.search(line):
+            raise OltOutputError(line.strip())
+
+
 def parse_signals(raw: str) -> dict:
     result = {}
     m = _RE_SIG_UP.search(raw)

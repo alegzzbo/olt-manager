@@ -32,11 +32,10 @@ def settings_get():
             if olt.get('community'): olt['community'] = '***'
         for b in s.get('bras', []):
             if b.get('password'): b['password'] = '***'
-        # Mask API tokens — Zabbix, Oxidized
-        if s.get('zabbix', {}).get('token'):
-            s['zabbix'] = dict(s['zabbix']); s['zabbix']['token'] = '***'
-        if s.get('oxidized', {}).get('token'):
-            s['oxidized'] = dict(s['oxidized']); s['oxidized']['token'] = '***'
+        for integration in ('zabbix', 'oxidized', 'esb'):
+            block = s.get(integration)
+            if isinstance(block, dict) and block.get('token'):
+                block['token'] = '***'
         if s.get('incidents'):
             s['incidents'] = dict(s['incidents'])
             for k in ('telegram_token', 'vlogs_password'):

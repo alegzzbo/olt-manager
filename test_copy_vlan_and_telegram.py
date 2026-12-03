@@ -8,7 +8,7 @@ import unittest
 from contextlib import closing, nullcontext
 from pathlib import Path
 from types import ModuleType
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from flask import Flask
 
@@ -99,7 +99,9 @@ class CopyVlanTests(unittest.TestCase):
 
     def test_write_sends_the_same_mapped_vlan_as_preview(self):
         client = _authenticated_client(copy_bp)
-        config = {'vendor': 'zte_c620', 'name': 'C620', 'prompt': '#', 'cmds': {'write': 'write'}}
+        config = {'host': 'olt.test', 'vendor': 'zte_c620', 'name': 'C620',
+                  'prompt': '#', 'cmds': {'write': 'write',
+                                          'run_olt_port': 'show running-config-interface {olt_port}'}}
         payload = {
             'olt': 'C620', 'target_port': 'gpon-olt_1/1/1', 'vlan_rules': self.rules,
             'onus': [{'sn': 'ZTEGC1234567', 'type': 'F660',
@@ -107,11 +109,12 @@ class CopyVlanTests(unittest.TestCase):
         }
         with (
             patch('routes.copy_onu.get_olt_config', return_value=config),
-            patch('routes.copy_onu.olt_run', return_value=['']),
+            patch('routes.copy_onu.olt_run', side_effect=[
+                ['ONU Number: 0'], ['interface gpon_olt-1/1/1\n onu 1 type F660 sn ZTEGC1234567\n$']]),
             patch('routes.copy_onu.olt_run_write') as write,
             patch('connection_manager.cm._submit_bg', side_effect=asyncio.run),
             patch('routes.copy_onu.db_conn', return_value=nullcontext(None)),
-            patch('routes.copy_onu.execute'),
+            patch('routes.copy_onu.execute') as insert,
             patch('routes.copy_onu.audit'),
         ):
             preview = client.post('/api/copy/generate', json=payload)
@@ -121,6 +124,138 @@ class CopyVlanTests(unittest.TestCase):
         self.assertIn(expected, preview.json['commands'])
         sent = [cmd for call in write.call_args_list for cmd, _ in call.args[1]]
         self.assertIn(expected, sent)
+        insert.assert_called_once()
+
+
+class CopyWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.client = _authenticated_client(copy_bp)
+        self.config = {'host': 'olt.test', 'vendor': 'zte', 'prompt': '#',
+                       'cmds': {'write': 'write all'}}
+        self.enterContext(patch('routes.copy_onu.get_olt_config', return_value=self.config))
+        self.read = self.enterContext(patch('routes.copy_onu.olt_run', return_value=['ONU Number: 0']))
+        self.enterContext(patch('routes.copy_onu.db_conn', return_value=nullcontext(None)))
+        self.insert = self.enterContext(patch('routes.copy_onu.execute'))
+        self.audit = self.enterContext(patch('routes.copy_onu.audit'))
+        self.socket = self.enterContext(patch('connection_manager.cm._sio'))
+        self.payload = {'olt': 'OLT', 'target_port': 'gpon-olt_1/1/1',
+                        'onus': [{'sn': 'ZTEGC1234567', 'type': 'F660'}]}
+
+    def post(self, **changes):
+        return self.client.post('/api/copy/write', json={**self.payload, **changes})
+
+    def test_concurrent_alias_is_rejected_then_port_is_read_again(self):
+        jobs = []
+        with (patch('connection_manager.cm._submit_bg', side_effect=jobs.append),
+              patch('routes.copy_onu.olt_run_write')):
+            first = self.post()
+            self.assertEqual(first.json['assigned'][0]['new_port'], 'gpon-onu_1/1/1:1')
+            self.assertEqual(self.post(olt='alias').status_code, 409)
+            self.read.assert_called_once()
+            self.assertEqual(self.post(target_port='gpon-olt_1/1/2').status_code, 200)
+            self.read.return_value = ['onu 1 type F660 sn ZTEGC1234567']
+            for job in jobs:
+                asyncio.run(job)
+            jobs.clear()
+            self.read.return_value = ['gpon-onu_1/1/1:1 enable enable working 1(GPON)']
+            second = self.post()
+            self.assertEqual(second.json['assigned'][0]['new_port'], 'gpon-onu_1/1/1:2')
+            self.read.return_value = ['onu 2 type F660 sn ZTEGC1234567']
+            asyncio.run(jobs.pop())
+        self.assertEqual(self.insert.call_count, 3)
+
+    def test_unreadable_state_aborts_before_writing_and_releases_port(self):
+        with patch('connection_manager.cm._submit_bg') as submit:
+            for output in ('', '%Error 10', 'unexpected output'):
+                self.read.return_value = [output]
+                self.assertEqual(self.post().status_code, 502)
+            submit.assert_not_called()
+        self.insert.assert_not_called()
+
+    def test_cli_rejection_stops_batch_and_prevents_success_history(self):
+        from connection_manager import OltPool
+        with patch('connection_manager._get_olt_pool_size', return_value=1):
+            pool = OltPool('olt.test', 'user', '', 'Username:', 'Password:', '#', '')
+        session = pool.sessions[0]
+        session.disconnect = AsyncMock()
+        for failed_command in ('conf t', 'write all'):
+            with self.subTest(failed_command=failed_command):
+                session.connected = True
+                self.read.side_effect = [['ONU Number: 0'], ['onu 1 type F660 sn ZTEGC1234567']]
+                session.send = AsyncMock(side_effect=lambda cmd, *args, **kwargs:
+                                         '%Code 100: rejected' if cmd == failed_command else '')
+
+                def send_batch(olt, commands, timeout, *, checked, cfg):
+                    self.assertTrue(checked)
+                    return asyncio.run(pool.run_commands(commands, '#', timeout, checked=checked))
+
+                with (patch('connection_manager.cm._submit_bg', side_effect=asyncio.run),
+                      patch('routes.copy_onu.olt_run_write', side_effect=send_batch)):
+                    self.assertEqual(self.post().status_code, 200)  # task accepted
+                self.assertEqual(session.send.await_args.args[0], failed_command)
+                self.insert.assert_not_called()
+                self.assertIn('error:', self.audit.call_args.kwargs['result'])
+                event = self.socket.emit.call_args.args[1]
+                self.assertTrue(event['done'])
+                self.assertIn('rejected', event['error'])
+
+    def test_wrong_registered_serial_blocks_configuration_and_history(self):
+        self.read.side_effect = [['ONU Number: 0'], [
+            'interface gpon-olt_1/1/1\n onu 1 type F660 sn OTHER\n!\n'
+            'interface gpon-olt_1/1/2\n onu 1 type F660 sn ZTEGC1234567\n!']]
+        with (patch('connection_manager.cm._submit_bg', side_effect=asyncio.run),
+              patch('routes.copy_onu.olt_run_write') as write):
+            self.assertEqual(self.post().status_code, 200)
+        write.assert_called_once()  # only registration, before subscriber configuration
+        self.insert.assert_not_called()
+        self.assertIn('ZTEGC1234567', self.socket.emit.call_args.args[1]['error'])
+
+    def test_reads_cannot_interleave_with_checked_batch_on_same_session(self):
+        from connection_manager import OltPool
+
+        async def run():
+            with patch('connection_manager._get_olt_pool_size', return_value=2):
+                pool = OltPool('olt.test', 'user', '', 'Username:', 'Password:', '#', '')
+            writing = asyncio.Event()
+            release = asyncio.Event()
+
+            async def first_send(cmd, *args, **kwargs):
+                if cmd == 'phase one':
+                    writing.set()
+                    await release.wait()
+                return ''
+
+            first, second = pool.sessions
+            first.connected = second.connected = True
+            first.send = AsyncMock(side_effect=first_send)
+            second.send = AsyncMock(return_value='state')
+            task = asyncio.create_task(pool.run_commands(['phase one', 'phase two'], '#', checked=True))
+            try:
+                await asyncio.wait_for(writing.wait(), 2)
+                self.assertEqual(await pool.run_commands(['read'], '#'), ['state'])
+            finally:
+                release.set()
+                await task
+            self.assertEqual([call.args[0] for call in first.send.await_args_list],
+                             ['phase one', 'phase two'])
+        asyncio.run(run())
+
+    def test_missing_prompt_does_not_retry_write(self):
+        from connection_manager import OltSession
+        session = OltSession('olt.test', 'user', '', 'Username:', 'Password:', '#', '')
+        session.connected = True
+        session.reader = Mock()
+        session.reader.at_eof.return_value = False
+        session.reader.read = AsyncMock(side_effect=asyncio.TimeoutError)
+        session.writer = Mock()
+        session.writer.drain = AsyncMock()
+        session._read_until = AsyncMock(side_effect=asyncio.TimeoutError)
+        session.reconnect = AsyncMock()
+        with patch.object(session, '_is_socket_alive', return_value=True):
+            with self.assertRaises(TimeoutError):
+                asyncio.run(session.send('write all', '#', 1, checked=True))
+        session.writer.write.assert_called_once()
+        session.reconnect.assert_not_awaited()
 
 
 def _authenticated_client(blueprint):
@@ -131,6 +266,21 @@ def _authenticated_client(blueprint):
     with client.session_transaction() as session:
         session['user'] = 'tester'
     return client
+
+
+class SettingsResponseTests(unittest.TestCase):
+    def test_esb_token_visibility_depends_on_role(self):
+        from routes.settings import settings_bp
+        client = _authenticated_client(settings_bp)
+        settings = {'esb': {'token': 'test-only', 'url': 'https://esb.test'}}
+        for role, expected in [('user', '***'), ('admin', 'test-only')]:
+            with (self.subTest(role=role), patch('routes.settings.load_settings', return_value=settings),
+                  patch('db.load_users', return_value={'tester': {'role': role}})):
+                response = client.get('/api/settings')
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json['esb'], {'token': expected, 'url': 'https://esb.test'})
+                if role == 'user':
+                    self.assertNotIn(b'test-only', response.data)
 
 
 class TelegramImportTests(unittest.TestCase):

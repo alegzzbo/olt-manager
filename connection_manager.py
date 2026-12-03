@@ -19,6 +19,7 @@ import socket as _socket
 import errno
 
 import telnetlib3
+from parsers import check_write_reply
 
 log = logging.getLogger(__name__)
 
@@ -259,6 +260,7 @@ class OltSession:
         self.shell_prompt = shell_prompt
         self.term_cmd = term_cmd
         self.index = index
+        self.batch_lock = asyncio.Lock()
         self.reader = None
         self.writer = None
         self.connected = False
@@ -548,7 +550,9 @@ class OltSession:
         """Write string as bytes (binary telnet mode)."""
         self.writer.write(s.encode())
 
-    async def send(self, cmd, prompt, timeout, _retry=False):
+    async def send(self, cmd, prompt, timeout, _retry=False, *, checked=False):
+        if checked and (not self.connected or not self._is_socket_alive() or self.reader.at_eof()):
+            raise ConnectionError('Соединение с OLT потеряно во время записи')
         # Pre-check: validate socket health
         if self.connected and not self._is_socket_alive():
             log.warning(f'OLT {self.host}[{self.index}] socket dead before send')
@@ -587,8 +591,14 @@ class OltSession:
                 s = re.sub(r'\r', '', s)
                 lines = s.split('\n')
                 cmd_norm = cmd.strip().lower()
-                while lines and cmd_norm in lines[0].lower():
-                    lines.pop(0)
+                if checked:
+                    # Strip only the echoed command; an error line may quote the command.
+                    if lines and (lines[0].strip().lower() == cmd_norm or
+                                  lines[0].strip().lower().endswith(('#' + cmd_norm, '>' + cmd_norm))):
+                        lines.pop(0)
+                else:
+                    while lines and cmd_norm in lines[0].lower():
+                        lines.pop(0)
                 while lines and lines[-1].strip().endswith(prompt):
                     lines.pop()
                 result = '\n'.join(lines).strip()
@@ -597,21 +607,30 @@ class OltSession:
                 if any(w in cmd.lower() for w in ('write', 'save', 'commit')):
                     try:
                         await asyncio.sleep(0.5)
+                        tail = bytearray()
                         while True:
                             extra = await asyncio.wait_for(self.reader.read(4096), 2.0)
                             if not extra:
                                 break
+                            if checked:
+                                tail.extend(extra)
                     except asyncio.TimeoutError:
                         pass
+                    if checked and tail:
+                        result += '\n' + tail.decode('utf-8', errors='replace')
 
                 return result
             except asyncio.TimeoutError:
                 # хвост вывода может прийти позже и испортить следующую команду -> чистый реконнект
                 self.connected = False
+                if checked:
+                    raise TimeoutError('OLT не подтвердил запись; проверьте состояние порта')
                 return ''
             except Exception as e:
                 log.warning(f'OLT {self.host}[{self.index}] send error on {cmd!r}: {e}')
                 self.connected = False
+                if checked:
+                    raise ConnectionError('Связь с OLT прервана; проверьте состояние порта') from e
                 _err = e
         # retry ВНЕ lock: рекурсивный send внутри lock вешал сессию навсегда
         if not _retry and await self.reconnect():
@@ -642,69 +661,72 @@ class OltSession:
         try:
             while True:
                 await asyncio.sleep(20)
-                if not self.connected or not self.writer:
-                    if not self.connected and not self._lock.locked() and _keepalive_reconnect_enabled():
-                        log.info(f'OLT {self.host}[{self.index}] keepalive: dead, auto-reconnecting...')
-                        await asyncio.sleep(5)
-                        await self.reconnect()
+                if self.batch_lock.locked():
                     continue
-                if self._lock.locked():
-                    continue
-                idle    = _monotime.monotonic() - self._last_used
-                ka_idle = _monotime.monotonic() - self._last_ka
-                if idle < 45 and ka_idle < 25 * 60:
-                    continue
+                async with self.batch_lock:
+                    if not self.connected or not self.writer:
+                        if not self.connected and not self._lock.locked() and _keepalive_reconnect_enabled():
+                            log.info(f'OLT {self.host}[{self.index}] keepalive: dead, auto-reconnecting...')
+                            await asyncio.sleep(5)
+                            await self.reconnect()
+                        continue
+                    if self._lock.locked():
+                        continue
+                    idle    = _monotime.monotonic() - self._last_used
+                    ka_idle = _monotime.monotonic() - self._last_ka
+                    if idle < 45 and ka_idle < 25 * 60:
+                        continue
 
-                if not self._is_socket_alive():
-                    log.info(f'OLT {self.host}[{self.index}] keepalive: socket dead — reconnecting')
-                    self.connected = False
-                    if _keepalive_reconnect_enabled():
-                        await self.reconnect()
-                    continue
-
-                try:
-                    log.debug(f'OLT {self.host}[{self.index}] keepalive ping (idle={idle:.0f}s)')
-                    self.writer.write(b'\r')
-                    await self.writer.drain()
-
-                    try:
-                        chunk = await asyncio.wait_for(self.reader.read(256), 3.0)
-                        if not chunk:
-                            log.info(f'OLT {self.host}[{self.index}] keepalive EOF — reconnecting')
-                            self.connected = False
-                            if _keepalive_reconnect_enabled():
-                                await self.reconnect()
-                        else:
-                            try:
-                                while True:
-                                    extra = await asyncio.wait_for(self.reader.read(256), 0.1)
-                                    if not extra:
-                                        break
-                            except asyncio.TimeoutError:
-                                pass
-                    except asyncio.TimeoutError:
-                        log.info(f'OLT {self.host}[{self.index}] keepalive ping timeout — reconnecting')
+                    if not self._is_socket_alive():
+                        log.info(f'OLT {self.host}[{self.index}] keepalive: socket dead — reconnecting')
                         self.connected = False
                         if _keepalive_reconnect_enabled():
                             await self.reconnect()
+                        continue
 
-                    self._last_used = _monotime.monotonic()
-                    self._last_ka   = _monotime.monotonic()
-                except asyncio.TimeoutError:
-                    log.info(f'OLT {self.host}[{self.index}] keepalive write timeout — reconnecting')
-                    self.connected = False
-                    if _keepalive_reconnect_enabled():
-                        await self.reconnect()
-                except (OSError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as e:
-                    log.info(f'OLT {self.host}[{self.index}] keepalive TCP error: {e} — reconnecting')
-                    self.connected = False
-                    if _keepalive_reconnect_enabled():
-                        await self.reconnect()
-                except Exception as e:
-                    log.info(f'OLT {self.host}[{self.index}] keepalive error: {e} — reconnecting')
-                    self.connected = False
-                    if _keepalive_reconnect_enabled():
-                        await self.reconnect()
+                    try:
+                        log.debug(f'OLT {self.host}[{self.index}] keepalive ping (idle={idle:.0f}s)')
+                        self.writer.write(b'\r')
+                        await self.writer.drain()
+
+                        try:
+                            chunk = await asyncio.wait_for(self.reader.read(256), 3.0)
+                            if not chunk:
+                                log.info(f'OLT {self.host}[{self.index}] keepalive EOF — reconnecting')
+                                self.connected = False
+                                if _keepalive_reconnect_enabled():
+                                    await self.reconnect()
+                            else:
+                                try:
+                                    while True:
+                                        extra = await asyncio.wait_for(self.reader.read(256), 0.1)
+                                        if not extra:
+                                            break
+                                except asyncio.TimeoutError:
+                                    pass
+                        except asyncio.TimeoutError:
+                            log.info(f'OLT {self.host}[{self.index}] keepalive ping timeout — reconnecting')
+                            self.connected = False
+                            if _keepalive_reconnect_enabled():
+                                await self.reconnect()
+
+                        self._last_used = _monotime.monotonic()
+                        self._last_ka   = _monotime.monotonic()
+                    except asyncio.TimeoutError:
+                        log.info(f'OLT {self.host}[{self.index}] keepalive write timeout — reconnecting')
+                        self.connected = False
+                        if _keepalive_reconnect_enabled():
+                            await self.reconnect()
+                    except (OSError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as e:
+                        log.info(f'OLT {self.host}[{self.index}] keepalive TCP error: {e} — reconnecting')
+                        self.connected = False
+                        if _keepalive_reconnect_enabled():
+                            await self.reconnect()
+                    except Exception as e:
+                        log.info(f'OLT {self.host}[{self.index}] keepalive error: {e} — reconnecting')
+                        self.connected = False
+                        if _keepalive_reconnect_enabled():
+                            await self.reconnect()
         except asyncio.CancelledError:
             pass
 
@@ -734,40 +756,46 @@ class OltPool:
         await asyncio.gather(*[s.stop() for s in self.sessions], return_exceptions=True)
 
     async def run_commands(self, commands: list, shell_prompt: str,
-                           timeout: float = 30) -> list[str]:
+                           timeout: float = 30, *, checked: bool = False) -> list[str]:
         reason = host_is_down(self.host)
         if reason:
             return [_unreachable_msg(self.host, reason)] * len(commands)
         async with self._sem:
-            sess = None
-            for s in self.sessions:
-                if s.connected and not s._lock.locked():
-                    sess = s
-                    break
-            if sess is None:
-                sess = self.sessions[0]
+            free = [s for s in self.sessions if not s.batch_lock.locked()]
+            sess = next((s for s in free if s.connected), (free or self.sessions)[0])
+            async with sess.batch_lock:
+                try:
+                    return await self._run_batch(sess, commands, shell_prompt, timeout, checked)
+                except (Exception, asyncio.CancelledError):
+                    if checked:
+                        # The CLI may still be inside a configuration submode.
+                        await sess.disconnect()
+                    raise
 
-            if not sess.connected:
-                if not await sess.reconnect():
-                    return [_unreachable_msg(self.host, host_is_down(self.host) or 'не удалось подключиться')] * len(commands)
+    async def _run_batch(self, sess, commands, shell_prompt, timeout, checked):
+        if not sess.connected:
+            if not await sess.reconnect():
+                return [_unreachable_msg(self.host, host_is_down(self.host) or 'не удалось подключиться')] * len(commands)
 
-            results = []
-            for item in commands:
-                cmd, prompt = (item[0], item[1]) if isinstance(item, tuple) \
-                              else (item, shell_prompt)
-                result = await sess.send(cmd, prompt, timeout)
-                results.append(result)
-                # If send returned an error, session is already dead — stop
-                # sending further commands into the broken session instead of
-                # accumulating garbage results.
-                if isinstance(result, str) and result.startswith('ERROR:'):
-                    pad = len(commands) - len(results)
-                    if pad:
-                        results.extend([result] * pad)
-                    break
-                if len(commands) > 1:
-                    await asyncio.sleep(0.05)
-            return results
+        results = []
+        for item in commands:
+            cmd, prompt = (item[0], item[1]) if isinstance(item, tuple) \
+                          else (item, shell_prompt)
+            result = await sess.send(cmd, prompt, timeout, checked=checked)
+            if checked:
+                check_write_reply(result)
+            results.append(result)
+            # If send returned an error, session is already dead — stop
+            # sending further commands into the broken session instead of
+            # accumulating garbage results.
+            if isinstance(result, str) and result.startswith('ERROR:'):
+                pad = len(commands) - len(results)
+                if pad:
+                    results.extend([result] * pad)
+                break
+            if len(commands) > 1:
+                await asyncio.sleep(0.05)
+        return results
 
 
 # ─── CONNECTION MANAGER ──────────────────────────────────────────────────────
@@ -1078,7 +1106,7 @@ class ConnectionManager:
                               commands: list, timeout: float = 30,
                               username_prompt: str = 'Username:',
                               password_prompt: str = 'Password:',
-                              shell_prompt: str = '#') -> list[str]:
+                              shell_prompt: str = '#', *, checked: bool = False) -> list[str]:
         term_cmd = 'scroll 512' if shell_prompt == '>' \
                    else 'terminal length 0'
         pool = await self._ensure_pool(
@@ -1118,7 +1146,7 @@ class ConnectionManager:
                         else (iface_to_c320(c[0]),) + tuple(c[1:]) if isinstance(c, (tuple, list)) and c
                         else c
                         for c in commands]
-        res = await pool.run_commands(commands, shell_prompt, timeout)
+        res = await pool.run_commands(commands, shell_prompt, timeout, checked=checked)
         if c620:
             res = [iface_to_c320(r) if isinstance(r, str) else r for r in res]
         if res and all(isinstance(r, str) and r.startswith('ERROR: OLT ') and 'недоступна' in r
@@ -1130,11 +1158,11 @@ class ConnectionManager:
                 commands: list, timeout: float = 30,
                 username_prompt: str = 'Username:',
                 password_prompt: str = 'Password:',
-                shell_prompt: str = '#') -> list[str]:
+                shell_prompt: str = '#', *, checked: bool = False) -> list[str]:
         total_t = timeout * max(len(commands), 1) + 30
         return self._submit(
             self._olt_run_async(host, user, pw, commands, timeout,
-                                username_prompt, password_prompt, shell_prompt),
+                                username_prompt, password_prompt, shell_prompt, checked=checked),
             timeout=total_t,
         )
 
@@ -1142,14 +1170,14 @@ class ConnectionManager:
                       commands: list, timeout: float = 30,
                       username_prompt: str = 'Username:',
                       password_prompt: str = 'Password:',
-                      shell_prompt: str = '#') -> list[str]:
+                      shell_prompt: str = '#', *, checked: bool = False) -> list[str]:
         lock = self._get_write_lock(host)
         if not lock.acquire(timeout=120):
             raise TimeoutError(f'OLT {host} заблокирован другой операцией записи (timeout 120s)')
         try:
             log.info(f'OLT {host} write lock acquired')
             return self.olt_run(host, user, pw, commands, timeout,
-                                username_prompt, password_prompt, shell_prompt)
+                                username_prompt, password_prompt, shell_prompt, checked=checked)
         finally:
             lock.release()
             log.info(f'OLT {host} write lock released')

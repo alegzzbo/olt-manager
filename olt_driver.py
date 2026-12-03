@@ -275,13 +275,14 @@ def cmd(olt_cfg: dict, key: str, **fmt) -> str:
 
 # ─── CENTRAL OLT COMMAND RUNNER ───────────────────────────────────────────────
 
-def olt_run(olt_name: str, commands: list, timeout: int = 30) -> list[str]:
+def olt_run(olt_name: str, commands: list, timeout: int = 30, *, cfg=None) -> list[str]:
     """
     Run commands on an OLT by name.
     Looks up credentials and login prompts from settings (per-OLT or global).
     commands: list of str or (str, prompt) tuples.
     """
-    cfg = get_olt_config(olt_name)
+    if cfg is None:
+        cfg = get_olt_config(olt_name)
     return cm.olt_run(
         cfg['host'],
         cfg['username'],
@@ -294,13 +295,15 @@ def olt_run(olt_name: str, commands: list, timeout: int = 30) -> list[str]:
     )
 
 
-def olt_run_write(olt_name: str, commands: list, timeout: int = 30) -> list[str]:
+def olt_run_write(olt_name: str, commands: list, timeout: int = 30, *,
+                  checked: bool = False, cfg=None) -> list[str]:
     """
     Like olt_run but acquires a per-host write lock.
     Use for any config-modifying operations (register, delete, copy)
     to prevent concurrent writes to the same OLT.
     """
-    cfg = get_olt_config(olt_name)
+    if cfg is None:
+        cfg = get_olt_config(olt_name)
     return cm.olt_run_write(
         cfg['host'],
         cfg['username'],
@@ -310,6 +313,7 @@ def olt_run_write(olt_name: str, commands: list, timeout: int = 30) -> list[str]
         username_prompt=cfg['username_prompt'],
         password_prompt=cfg['password_prompt'],
         shell_prompt=cfg['prompt'],
+        checked=checked,
     )
 
 
