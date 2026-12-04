@@ -132,6 +132,30 @@ class RegProfilesTests(unittest.TestCase):
         self.assertEqual(det_c620['vlan_source'], 'oxidized')
         self.assertEqual(det_c620['service_profile'], '1ETH-bridge')
 
+    def test_match_service_profile_prefers_cdata_then_cdata_bridge(self):
+        import routes.reg as reg_mod
+
+        self.assertEqual(
+            reg_mod._match_service_profile('GPON12345678', ['CDATA-4ETH', 'CDATA-bridge', 'CDATA']),
+            'CDATA',
+        )
+        self.assertEqual(
+            reg_mod._match_service_profile('GPON12345678', ['CDATA-4ETH', 'CDATA-bridge']),
+            'CDATA-bridge',
+        )
+        self.assertEqual(
+            reg_mod._match_service_profile('ALCL12345678', ['CDATA-4ETH', 'CDATA-bridge']),
+            'CDATA-bridge',
+        )
+        self.assertEqual(
+            reg_mod._match_service_profile('GPON12345678', ['CDATA-router', 'ZTE-F660']),
+            'CDATA-router',
+        )
+        self.assertEqual(
+            reg_mod._match_service_profile('ZTEGC1234567', ['ZTE-F620G', 'CDATA-bridge']),
+            'ZTE-F620G',
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

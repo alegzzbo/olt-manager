@@ -21,9 +21,9 @@ reg_bp = Blueprint('reg', __name__, url_prefix='/api/reg')
 # SN prefix → keywords to search in real remote profile names
 SN_PROFILE_HINTS = {
     'ZTEGC': {'line': 'ZTEG-F620G', 'keywords': ['620', 'bridge-620', 'f620']},
-    'ZTEG':  {'line': 'CDATA',      'keywords': ['cdata']},
-    'HWTC':  {'line': 'CDATA',      'keywords': ['cdata']},
-    'GPON':  {'line': 'CDATA',      'keywords': ['cdata']},
+    'ZTEG':  {'line': 'CDATA',      'keywords': ['cdata', 'cdata-bridge']},
+    'HWTC':  {'line': 'CDATA',      'keywords': ['cdata', 'cdata-bridge']},
+    'GPON':  {'line': 'CDATA',      'keywords': ['cdata', 'cdata-bridge']},
 }
 
 
@@ -32,6 +32,21 @@ def _detect_line_profile(sn: str) -> str:
         if sn.upper().startswith(prefix):
             return h['line']
     return 'CDATA'
+
+
+def _pick_by_keywords(profiles: list[str], keywords: list[str]) -> str:
+    """Match exact (case-insensitive) profile name first, then substring in keyword order."""
+    for kw in keywords:
+        kw_l = kw.lower()
+        for p in profiles:
+            if p.lower() == kw_l:
+                return p
+    for kw in keywords:
+        kw_l = kw.lower()
+        for p in profiles:
+            if kw_l in p.lower():
+                return p
+    return ''
 
 
 def _match_service_profile(sn: str, profiles: list[str]) -> str:
@@ -44,17 +59,15 @@ def _match_service_profile(sn: str, profiles: list[str]) -> str:
     sn_up = sn.upper()
     for prefix, h in SN_PROFILE_HINTS.items():
         if sn_up.startswith(prefix):
-            keywords = h['keywords']
-            for kw in keywords:
-                for p in profiles:
-                    if kw.lower() in p.lower():
-                        return p
+            matched = _pick_by_keywords(profiles, h['keywords'])
+            if matched:
+                return matched
             # Prefix matched but no keyword match — stop searching other prefixes
             break
-    # Generic fallback: first profile containing 'cdata'
-    for p in profiles:
-        if 'cdata' in p.lower():
-            return p
+    # Generic fallback: CDATA, then CDATA-bridge, then any profile containing 'cdata'
+    matched = _pick_by_keywords(profiles, ['cdata', 'cdata-bridge'])
+    if matched:
+        return matched
     # Last resort: first profile in list
     return profiles[0]
 
