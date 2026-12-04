@@ -39,6 +39,7 @@ async function themeLoad() {
       if(d.notify_uncfg && 'Notification' in window && Notification.permission === 'default') {
         Notification.requestPermission();
       }
+      if(typeof _syncNotifyChecks === 'function') _syncNotifyChecks();
     }
   } catch(e) {
     // 401 or network error — keep localStorage value, already applied
@@ -259,6 +260,7 @@ function nav(id, el) {
   document.getElementById('p-'+id)?.classList.add('act');
   el?.classList.add('act');
   if(id === 'users') usersLoad();
+  if(id === 'rogue' || id === 'inc' || id === 'mon') _syncNotifyChecks();
 }
 
 
@@ -5844,26 +5846,9 @@ function _notifyNewUncfg(results) {
 
   toast(msg, 'warn');
 
-  if (!('Notification' in window)) return;
-
-  if (Notification.permission === 'granted') {
-    new Notification('OLT Manager — Unconfigured ONU', {
-      body: newOnus.map(o => `${o.olt}: ${o.sn} (${o.port||'—'})`).join('\n'),
-      icon: '/static/favicon.ico',
-      requireInteraction: false,
-    });
-  } else if (Notification.permission === 'default') {
-    // Permission not yet requested — ask now and send if granted
-    Notification.requestPermission().then(perm => {
-      if (perm === 'granted') {
-        new Notification('OLT Manager — Unconfigured ONU', {
-          body: newOnus.map(o => `${o.olt}: ${o.sn} (${o.port||'—'})`).join('\n'),
-          icon: '/static/favicon.ico',
-        });
-      }
-    });
-  }
-  // If 'denied' — only toast, no browser notification
+  _bn('OLT Manager — Unconfigured ONU',
+      newOnus.map(o => `${o.olt}: ${o.sn} (${o.port||'—'})`).join('\n'),
+      {tag: 'uncfg', onclick: () => nav('rogue', document.querySelector("[onclick*=\"nav('rogue'\"]"))});
 }
 
 // ════════════════════════════════════
@@ -6655,13 +6640,10 @@ const _INC_TAG = {mass_dying_gasp:'⚡ Массовый DyingGasp', mass_los:'�
 function _incNotifyOn(){ return localStorage.getItem('notify_inc') !== 'false'; }
 
 async function incNotifyToggle(cb){
-  if(cb.checked){
-    if(!('Notification' in window)){ toast('Браузер не поддерживает уведомления','warn'); cb.checked = false; return; }
-    let p = Notification.permission;
-    if(p === 'default') p = await Notification.requestPermission();
-    if(p !== 'granted'){ toast('Уведомления запрещены в браузере','warn'); cb.checked = false; return; }
-  }
+  if(cb.checked && !(await _bnEnable())){ cb.checked = false; return; }
   localStorage.setItem('notify_inc', cb.checked ? 'true' : 'false');
+  toast('Уведомления об авариях: ' + (cb.checked ? 'включены' : 'выключены'), 'ok', 2500);
+  if(cb.checked) _bn('🔔 Уведомления включены', 'Аварии', {tag: 'test-inc'});
 }
 
 async function _incStatusNotify(d){
@@ -6671,11 +6653,8 @@ async function _incStatusNotify(d){
   const rec = d.status === 'recovered';
   const head = (rec ? '✅ Авария #' : '🟡 Авария #') + d.id + (rec ? ' восстановлена' : ' восстанавливается');
   toast(head + (title ? ' — ' + title : ''), rec ? 'ok' : 'warn', 10000);
-  if(!('Notification' in window) || Notification.permission !== 'granted') return;
-  try{
-    const n = new Notification(head, {body: title, tag: 'incident-'+d.id+'-'+d.status});
-    n.onclick = () => { window.focus(); nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); n.close(); };
-  }catch(e){}
+  _bn(head, title, {tag: 'incident-'+d.id+'-'+d.status,
+       onclick: () => { nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); }});
 }
 
 function _incNotify(d){
@@ -6683,17 +6662,9 @@ function _incNotify(d){
   if(!_incNotifyOn()) return;
   // Браузерное уведомление — всем подключённым пользователям (socket.io broadcast)
   toast('🚨 '+d.text.replace(/\n/g,' · '), 'err', 20000);
-  if(!('Notification' in window)) return;
-  const show = () => {
-    try{
-      const n = new Notification('🚨 Авария #'+d.id+' — '+(d.olt||'')+' '+(d.port||''), {
-        body: d.text, tag: 'incident-'+d.id, requireInteraction: true});
-      n.onclick = () => { window.focus(); nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); n.close(); };
-    }catch(e){}
-  };
-  if(Notification.permission === 'granted') show();
-  else if(Notification.permission === 'default')
-    Notification.requestPermission().then(p => { if(p === 'granted') show(); });
+  _bn('🚨 Авария #'+d.id+' — '+(d.olt||'')+' '+(d.port||''), d.text,
+      {tag: 'incident-'+d.id, sticky: true,
+       onclick: () => { nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); }});
 }
 // разрешение на уведомления просим при первом клике (требование браузеров)
 document.addEventListener('click', function _r(){
@@ -6871,11 +6842,8 @@ function _monState(o) {
 let _monPrev = null;   // host -> true (down) / false (up) — предыдущее состояние
 
 function monInit() {
-  const ic = document.getElementById('inc-notify');
-  if(ic) ic.checked = _incNotifyOn() && 'Notification' in window && Notification.permission !== 'denied';
+  _syncNotifyChecks();
   const on = localStorage.getItem('notify_mon') === 'true';
-  const cb = document.getElementById('mon-notify');
-  if(cb) cb.checked = on;
   if(on) { _monEnsureTimer(); monLoad(true); }
 }
 
@@ -6891,14 +6859,14 @@ function _monEnsureTimer() {
 
 async function monNotifyToggle(cb) {
   if(cb.checked) {
-    if(!('Notification' in window)) { toast('Браузер не поддерживает уведомления', 'warn'); cb.checked = false; return; }
-    let perm = Notification.permission;
-    if(perm === 'default') perm = await Notification.requestPermission();
-    if(perm !== 'granted') { toast('Уведомления запрещены в браузере', 'warn'); cb.checked = false; return; }
+    if(!(await _bnEnable())) { cb.checked = false; return; }
     localStorage.setItem('notify_mon', 'true');
     _monEnsureTimer();
+    toast('Уведомления о статусе OLT: включены', 'ok', 2500);
+    _bn('🔔 Уведомления включены', 'Статус OLT', {tag: 'test-mon'});
   } else {
     localStorage.setItem('notify_mon', 'false');
+    toast('Уведомления о статусе OLT: выключены', 'ok', 2500);
   }
 }
 
@@ -6915,8 +6883,7 @@ function _monNotify(olts) {
     if(!list.length) return;
     const body = list.join(', ');
     toast(`${title}: ${body}`, tag === 'down' ? 'err' : 'ok');
-    if('Notification' in window && Notification.permission === 'granted')
-      new Notification(title, {body, tag: 'olt-mon-' + tag, icon: '/static/favicon.ico'});
+    _bn(title, body, {tag: 'olt-mon-' + tag});
   };
   send('🔴 OLT недоступен', down, 'down');
   send('🟢 OLT восстановлен', up, 'up');
@@ -6973,4 +6940,70 @@ async function monReset(host) {
   if(!confirm('Сбросить пул ' + host + '?')) return;
   try { await POST('/monitor/reset-olt', {host}); toast('Пул сброшен', 'ok'); setTimeout(monLoad, 1500); }
   catch(e) { toast(e.message, 'err'); }
+}
+
+
+// ════════════════════════════════════
+// Браузерные уведомления — общий слой
+// ════════════════════════════════════
+const _bnWarned = {};
+
+function _bnOk() {
+  return 'Notification' in window && window.isSecureContext && Notification.permission === 'granted';
+}
+
+// Проверка/запрос разрешения с понятной причиной отказа
+async function _bnEnable() {
+  if(!('Notification' in window)) { toast('Браузер не поддерживает уведомления', 'warn'); return false; }
+  if(!window.isSecureContext) {
+    toast('Уведомления работают только по HTTPS (или localhost). Страница открыта по HTTP — браузер их блокирует.', 'warn', 12000);
+    return false;
+  }
+  let p = Notification.permission;
+  if(p === 'default') p = await Notification.requestPermission();
+  if(p !== 'granted') {
+    toast('Уведомления запрещены: разрешите их для этого сайта в настройках браузера (значок 🔒 у адреса)', 'warn', 12000);
+    return false;
+  }
+  return true;
+}
+
+// Показать уведомление; при невозможности — один раз объяснить почему
+function _bn(title, body, o = {}) {
+  const fail = why => { if(!_bnWarned[why]) { _bnWarned[why] = 1; toast('🔕 ' + why, 'warn', 12000); } return false; };
+  if(!('Notification' in window)) return fail('Браузер не поддерживает уведомления');
+  if(!window.isSecureContext) return fail('Уведомления работают только по HTTPS (или localhost) — страница открыта по HTTP');
+  if(Notification.permission !== 'granted') return fail('Уведомления не разрешены в браузере для этого сайта');
+  try {
+    const n = new Notification(title, {body, tag: o.tag, icon: '/static/favicon.ico', requireInteraction: !!o.sticky, renotify: !!o.tag});
+    if(o.onclick) n.onclick = () => { window.focus(); try { o.onclick(); } catch(e) {} n.close(); };
+    return true;
+  } catch(e) {
+    return fail('Не удалось показать уведомление: ' + e.message + ' (на Android Chrome нужен Service Worker)');
+  }
+}
+
+function _uncfgNotifyOn() {
+  return !!(S.settings?.user_prefs?.notify_uncfg || localStorage.getItem('notify_uncfg') === 'true');
+}
+
+async function uncfgNotifyToggle(cb) {
+  const on = cb.checked;
+  if(on && !(await _bnEnable())) { cb.checked = false; return; }
+  localStorage.setItem('notify_uncfg', on ? 'true' : 'false');
+  if(!S.settings) S.settings = {};
+  if(!S.settings.user_prefs) S.settings.user_prefs = {};
+  S.settings.user_prefs.notify_uncfg = on;
+  POST('/auth/prefs', {key: 'notify_uncfg', value: on}).catch(() => {});
+  const c = document.getElementById('c-notify-uncfg'); if(c) c.checked = on;
+  toast('Уведомления о незарег. ONU: ' + (on ? 'включены' : 'выключены'), 'ok', 2500);
+  if(on) _bn('🔔 Уведомления включены', 'Unconfigured ONU', {tag: 'test-uncfg'});
+}
+
+function _syncNotifyChecks() {
+  const set = (id, v) => { const el = document.getElementById(id); if(el) el.checked = !!v; };
+  const ok = _bnOk();
+  set('rogue-notify', _uncfgNotifyOn() && ok);
+  set('inc-notify', _incNotifyOn() && ok);
+  set('mon-notify', localStorage.getItem('notify_mon') === 'true' && ok);
 }

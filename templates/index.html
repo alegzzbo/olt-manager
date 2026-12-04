@@ -890,7 +890,7 @@
 <!-- ═══ ROGUE ═══ -->
 <div class="panel" id="p-rogue">
   <div class="sh"><div class="st">Unconfigured ONU</div>
-            <button class="btn bg bsm bic" onclick="requestNotifPermission()" title="Включить уведомления о новых ONU">🔔</button></div>
+            <label style="font-size:11px;margin-left:auto" title="Уведомление о новых незарегистрированных ONU (в этом браузере)"><input type="checkbox" id="rogue-notify" onchange="uncfgNotifyToggle(this)"> 🔔 уведомления</label></div>
   <div class="card">
     <div class="fr" style="align-items:center">
       <div style="font-size:11px;color:var(--txt3)">Последняя проверка: <span id="rogue-last">—</span></div>
