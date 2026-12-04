@@ -45,7 +45,7 @@ DEFAULT_SETTINGS = {
     'rogue_enabled': False,
     'bras_pool_size': 1,
     'olt_pool_size':  2,
-    'olt_keepalive_reconnect': False,  # reconnect in keepalive on dead connection
+    'olt_keepalive_reconnect': True,   # reconnect in keepalive on dead connection
     'api_keys': [],
     'monitor_url': '',          # NMS/NAGTECH URL for MAC deep-link
     # Model → ONU type mapping for sh pon onu uncfg auto-detection

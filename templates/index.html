@@ -1234,7 +1234,14 @@
           <div style="font-size:10px;color:var(--txt3);margin-top:3px">2 = рекомендуется (keepalive + запрос)</div>
         </div>
       </div>
-      <div style="font-size:10px;color:var(--warn);margin-top:8px">⚠️ Изменение вступит в силу после перезапуска или при новом подключении к OLT</div>
+      <div style="margin-top:10px">
+        <label class="chk-row">
+          <input type="checkbox" id="c-ka-reconnect" checked>
+          Автовосстановление OLT-сессий при обрыве (keepalive)
+        </label>
+        <div style="font-size:10px;color:var(--txt3);margin-top:3px">При сбое keepalive закрывает зависший сокет и автоматически переподключает сессию (работает сразу после сохранения)</div>
+      </div>
+      <div style="font-size:10px;color:var(--warn);margin-top:8px">⚠️ Изменение размера пула вступит в силу после перезапуска или при новом подключении к OLT</div>
     </div>
     <button class="btn bp bsm" style="margin-top:10px" onclick="cfgSave()">💾 Сохранить</button>
   </div>

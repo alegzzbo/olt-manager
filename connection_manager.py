@@ -44,9 +44,9 @@ def _get_olt_pool_size(host: str = '') -> int:
 def _keepalive_reconnect_enabled() -> bool:
     try:
         from db import load_settings
-        return bool(load_settings().get('olt_keepalive_reconnect', False))
+        return bool(load_settings().get('olt_keepalive_reconnect', True))
     except Exception:
-        return False
+        return True
 
 
 # ─── FAST-FAIL: host reachability ────────────────────────────────────────────
@@ -296,6 +296,7 @@ class OltSession:
         self._last_error = None
         self._last_ok = 0.0          # wall-clock
         self._fail_count = 0
+        self._ka_retry_at = 0.0
 
     def _get_raw_socket(self):
         """Get the actual underlying socket.socket object from telnetlib3 transport."""
@@ -484,6 +485,7 @@ class OltSession:
             self.connected = True
             self._last_error = None
             self._fail_count = 0
+            self._ka_retry_at = 0.0
             self._last_ok = _monotime.time()
             _mark_up(self.host)
             self._last_used = _monotime.monotonic()
@@ -505,7 +507,8 @@ class OltSession:
     async def _cleanup_connection(self):
         """Thoroughly clean up any existing connection."""
         self.connected = False
-        if self._ka_task:
+        cur = asyncio.current_task()
+        if self._ka_task and self._ka_task is not cur:
             self._ka_task.cancel()
             try:
                 await asyncio.wait_for(asyncio.shield(self._ka_task), 2.0)
@@ -691,6 +694,43 @@ class OltSession:
                 self.connected = False
                 await asyncio.sleep(5)
 
+    async def _handle_ka_failure(self, log_reason: str, err_text: str) -> None:
+        self.connected = False
+        self._last_error = err_text[:200]
+        if _keepalive_reconnect_enabled():
+            log.info(f'OLT {self.host}[{self.index}] keepalive {log_reason} — reconnecting')
+            if not await self.reconnect():
+                self._ka_retry_at = _monotime.monotonic() + min(120.0, 20.0 * max(1, self._fail_count))
+        else:
+            log.info(f'OLT {self.host}[{self.index}] keepalive {log_reason} — closing (auto-reconnect disabled)')
+            await self._cleanup_connection()
+
+    async def _ka_ping(self) -> bool:
+        """Send CR keepalive ping; tolerate a single slow stall before dropping."""
+        for attempt in range(2):
+            self.writer.write(b'\r')
+            await self.writer.drain()
+            try:
+                chunk = await asyncio.wait_for(self.reader.read(256), 5.0)
+            except asyncio.TimeoutError:
+                if attempt == 0:
+                    log.debug(f'OLT {self.host}[{self.index}] keepalive ping slow (>5s), retrying once')
+                    continue
+                await self._handle_ka_failure('ping timeout', 'keepalive: таймаут ответа (>10с)')
+                return False
+            if not chunk:
+                await self._handle_ka_failure('EOF', 'keepalive: соединение закрыто OLT (EOF)')
+                return False
+            try:
+                while True:
+                    extra = await asyncio.wait_for(self.reader.read(256), 0.1)
+                    if not extra:
+                        break
+            except asyncio.TimeoutError:
+                pass
+            return True
+        return False
+
     async def _keepalive_loop(self):
         try:
             while True:
@@ -699,10 +739,14 @@ class OltSession:
                     continue
                 async with self.batch_lock:
                     if not self.connected or not self.writer:
-                        if not self.connected and not self._lock.locked() and _keepalive_reconnect_enabled():
+                        now_m = _monotime.monotonic()
+                        if (not self.connected and not self._lock.locked()
+                                and _keepalive_reconnect_enabled()
+                                and not host_is_down(self.host)
+                                and now_m >= self._ka_retry_at):
                             log.info(f'OLT {self.host}[{self.index}] keepalive: dead, auto-reconnecting...')
-                            await asyncio.sleep(5)
-                            await self.reconnect()
+                            if not await self.reconnect():
+                                self._ka_retry_at = _monotime.monotonic() + min(120.0, 20.0 * max(1, self._fail_count))
                         continue
                     if self._lock.locked():
                         continue
@@ -712,55 +756,21 @@ class OltSession:
                         continue
 
                     if not self._is_socket_alive():
-                        log.info(f'OLT {self.host}[{self.index}] keepalive: socket dead — reconnecting')
-                        self.connected = False
-                        if _keepalive_reconnect_enabled():
-                            await self.reconnect()
+                        await self._handle_ka_failure('socket dead', 'keepalive: сокет закрыт')
                         continue
 
                     try:
                         log.debug(f'OLT {self.host}[{self.index}] keepalive ping (idle={idle:.0f}s)')
-                        self.writer.write(b'\r')
-                        await self.writer.drain()
-
-                        try:
-                            chunk = await asyncio.wait_for(self.reader.read(256), 3.0)
-                            if not chunk:
-                                log.info(f'OLT {self.host}[{self.index}] keepalive EOF — reconnecting')
-                                self.connected = False
-                                if _keepalive_reconnect_enabled():
-                                    await self.reconnect()
-                            else:
-                                try:
-                                    while True:
-                                        extra = await asyncio.wait_for(self.reader.read(256), 0.1)
-                                        if not extra:
-                                            break
-                                except asyncio.TimeoutError:
-                                    pass
-                        except asyncio.TimeoutError:
-                            log.info(f'OLT {self.host}[{self.index}] keepalive ping timeout — reconnecting')
-                            self.connected = False
-                            if _keepalive_reconnect_enabled():
-                                await self.reconnect()
-
-                        self._last_used = _monotime.monotonic()
-                        self._last_ka   = _monotime.monotonic()
+                        if await self._ka_ping():
+                            now_m = _monotime.monotonic()
+                            self._last_used = now_m
+                            self._last_ka   = now_m
                     except asyncio.TimeoutError:
-                        log.info(f'OLT {self.host}[{self.index}] keepalive write timeout — reconnecting')
-                        self.connected = False
-                        if _keepalive_reconnect_enabled():
-                            await self.reconnect()
+                        await self._handle_ka_failure('write timeout', 'keepalive: таймаут записи')
                     except (OSError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as e:
-                        log.info(f'OLT {self.host}[{self.index}] keepalive TCP error: {e} — reconnecting')
-                        self.connected = False
-                        if _keepalive_reconnect_enabled():
-                            await self.reconnect()
+                        await self._handle_ka_failure(f'TCP error: {e}', f'keepalive TCP: {e}')
                     except Exception as e:
-                        log.info(f'OLT {self.host}[{self.index}] keepalive error: {e} — reconnecting')
-                        self.connected = False
-                        if _keepalive_reconnect_enabled():
-                            await self.reconnect()
+                        await self._handle_ka_failure(f'error: {e}', f'keepalive: {e}')
         except asyncio.CancelledError:
             pass
 
@@ -847,6 +857,7 @@ class ConnectionManager:
         self._thread.start()
         self._bras: dict[str, BrasClient] = {}
         self._olt_pools: dict[str, OltPool] = {}
+        self._pool_locks: dict[str, asyncio.Lock] = {}
         self._rogue: dict = {}
         self._rogue_lock = threading.Lock()
         self._rogue_timer: threading.Timer | None = None
@@ -1037,15 +1048,24 @@ class ConnectionManager:
     async def _ensure_pool(self, host: str, user: str, pw: str,
                             username_prompt: str, password_prompt: str,
                             shell_prompt: str, term_cmd: str) -> OltPool:
-        reason = host_is_down(host)
-        if reason and host not in self._olt_pools:
-            raise OltUnreachable(f'OLT {host} недоступна: {reason}')
-        if host not in self._olt_pools:
+        lock = self._pool_locks.get(host)
+        if lock is None:
+            lock = self._pool_locks[host] = asyncio.Lock()
+        async with lock:
+            if host in self._olt_pools:
+                return self._olt_pools[host]
+            reason = host_is_down(host)
+            if reason:
+                raise OltUnreachable(f'OLT {host} недоступна: {reason}')
             pool = OltPool(host, user, pw, username_prompt, password_prompt,
                            shell_prompt, term_cmd)
+            try:
+                await pool.start()
+            except Exception:
+                await pool.stop()
+                raise
             self._olt_pools[host] = pool
-            await pool.start()
-        return self._olt_pools[host]
+            return pool
 
     def warmup_olts(self, cfgs: list, concurrency: int = 5) -> None:
         """Open OLT pools in background (after worker start/reload) so the first
