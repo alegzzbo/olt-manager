@@ -10,7 +10,7 @@ if 'config' not in sys.modules:
     try:
         import config  # noqa: F401
     except ModuleNotFoundError:
-        _cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py.example')
+        _cfg_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'config.py.example')
         _loader = importlib.machinery.SourceFileLoader('config', _cfg_path)
         _spec = importlib.util.spec_from_loader('config', _loader)
         _mod = importlib.util.module_from_spec(_spec)

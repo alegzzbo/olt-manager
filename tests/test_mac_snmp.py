@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
 Тест получения MAC адресов ONU по SNMP.
-Запуск: python3 test_mac_snmp.py <host> <community> <onu_iface>
-Пример: python3 test_mac_snmp.py 10.21.250.10 public gpon-onu_1/1/13:25
+Запуск: python3 tests/test_mac_snmp.py <host> <community> <onu_iface>
+Пример: python3 tests/test_mac_snmp.py 10.21.250.10 public gpon-onu_1/1/13:25
 """
-import sys, asyncio
+import asyncio
+import sys
+from pathlib import Path
 
-sys.path.insert(0, '/mnt/user-data/outputs')  # для локального теста
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 async def test(host, community, onu_iface):
     from snmp import get_onu_macs_snmp
@@ -33,7 +35,7 @@ async def test(host, community, onu_iface):
 
 if __name__ == '__main__':
     if len(sys.argv) < 4:
-        print('Использование: python3 test_mac_snmp.py <host> <community> <onu_iface>')
-        print('Пример: python3 test_mac_snmp.py 10.21.250.10 public gpon-onu_1/1/13:25')
+        print('Использование: python3 tests/test_mac_snmp.py <host> <community> <onu_iface>')
+        print('Пример: python3 tests/test_mac_snmp.py 10.21.250.10 public gpon-onu_1/1/13:25')
         sys.exit(1)
     asyncio.run(test(sys.argv[1], sys.argv[2], sys.argv[3]))
