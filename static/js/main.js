@@ -6353,7 +6353,9 @@ async function addrImport(input, full=false) {
     const r = await fetch('/api/address/import', {method:'POST', body: fd, headers: {'X-Requested-With':'XMLHttpRequest'}});
     let d;
     try { d = await r.json(); } catch(e) {
-      st.textContent = `❌ Сервер вернул ошибку (${r.status})`;
+      st.textContent = r.status === 413
+        ? '❌ 413: файл больше лимита прокси (nginx client_max_body_size)'
+        : `❌ Сервер вернул ошибку (${r.status})`;
       return;
     }
     if(d.error) { st.textContent = '❌ ' + d.error; return; }
@@ -6815,4 +6817,79 @@ function _incCfgCollect(s){
   catch(e){ toast('Топология: неверный JSON','err'); return false; }
   s.incidents = v;
   return true;
+}
+
+
+// ════════════════════════════════════
+// MONITOR — статус всех OLT
+// ════════════════════════════════════
+let _monData = null, _monTimer = null;
+
+function _monState(o) {
+  const dur = s => s == null ? '' : s < 60 ? s+'с' : s < 3600 ? Math.floor(s/60)+'м' : Math.floor(s/3600)+'ч';
+  if(o.health?.dead) return ['err', 'DEAD ' + dur(o.health.dead_s)];
+  if(o.tcp_error)    return ['err', 'TCP недоступен'];
+  if(o.down_reason)  return ['err', 'Недоступен'];
+  const pool = o.pool || [];
+  if(o.health?.fails > 0 && !pool.some(x => x.connected)) return ['warn', `Нет ответа (${o.health.fails})`];
+  if(!o.pool_started) return o.probed ? ['ok', 'Доступен (TCP)'] : ['na', 'Не проверялся'];
+  const ok = pool.filter(x => x.connected).length;
+  if(ok === pool.length) return ['ok', 'OK'];
+  if(ok > 0) return ['warn', `Частично ${ok}/${pool.length}`];
+  return ['err', 'Нет соединения'];
+}
+
+async function monLoad() {
+  if(!_monTimer) _monTimer = setInterval(() => {
+    if(document.getElementById('p-mon')?.classList.contains('act') && document.getElementById('mon-auto')?.checked) monLoad();
+  }, 15000);
+  setBtnLoad('btn-mon', true, '🔄 Обновить');
+  try {
+    _monData = await GET('/monitor/connections?probe=1');
+    monRender();
+  } catch(e) {
+    document.getElementById('mon-tbody').innerHTML = `<tr><td colspan="7" style="color:var(--err)">❌ ${E(e.message)}</td></tr>`;
+  } finally { setBtnLoad('btn-mon', false, '🔄 Обновить'); }
+}
+
+function monRender() {
+  if(!_monData) return;
+  const q = (document.getElementById('mon-q')?.value || '').toLowerCase();
+  const onlyBad = document.getElementById('mon-bad')?.checked;
+  const cnt = {ok:0, warn:0, err:0, na:0};
+  let rows = '';
+  for(const o of _monData.olts || []) {
+    const [c, t] = _monState(o); cnt[c]++;
+    if(q && !((o.name||'') + ' ' + o.host).toLowerCase().includes(q)) continue;
+    if(onlyBad && c !== 'err' && c !== 'warn') continue;
+    const errs = [...new Set([o.tcp_error, o.health?.reason, o.down_reason, ...(o.pool||[]).map(x => x.error)].filter(Boolean))];
+    const cls = c === 'ok' ? 'bok2' : c === 'err' ? 'berr2' : c === 'warn' ? 'bwarn2' : '';
+    rows += `<tr style="cursor:pointer" title="Открыть диагностику" onclick="monOpenDiag('${EA(o.name || o.host)}')">
+      <td><span class="badge ${cls}">${E(t)}</span></td>
+      <td>${E(o.name||'')}</td><td class="mono" style="font-size:11px">${E(o.host)}</td><td>${E(o.vendor||'')}</td>
+      <td>${(o.pool||[]).map(x => x.connected ? (x.busy ? '🟡' : '🟢') : '🔴').join(' ') || '—'}</td>
+      <td style="font-size:11px;color:var(--txt3);white-space:normal">${E(errs.join('; '))}</td>
+      <td>${S.role === 'admin' ? `<button class="btn bg bsm" onclick="event.stopPropagation();monReset('${EA(o.host)}')">Сброс</button>` : ''}</td>
+    </tr>`;
+  }
+  document.getElementById('mon-tbody').innerHTML = rows || '<tr><td colspan="7" style="color:var(--txt3)">—</td></tr>';
+  document.getElementById('mon-sum').innerHTML =
+    `<span class="badge bok2">✅ OK: ${cnt.ok}</span>` +
+    (cnt.warn ? `<span class="badge bwarn2">⚠️ Частично: ${cnt.warn}</span>` : '') +
+    (cnt.err  ? `<span class="badge berr2">❌ Проблемы: ${cnt.err}</span>` : '') +
+    (cnt.na   ? `<span class="badge">Не проверялись: ${cnt.na}</span>` : '');
+  document.getElementById('mon-ts').textContent = _monData.ts ? new Date(_monData.ts*1000).toLocaleTimeString('ru') : '';
+  const b = document.getElementById('mon-badge');
+  if(b) { b.textContent = cnt.err; b.classList.toggle('h', !cnt.err); }
+}
+
+function monOpenDiag(name) {
+  nav('diag', document.querySelector('.ni[onclick*="\'diag\'"]'));
+  diagOltSelect(name, name);
+}
+
+async function monReset(host) {
+  if(!confirm('Сбросить пул ' + host + '?')) return;
+  try { await POST('/monitor/reset-olt', {host}); toast('Пул сброшен', 'ok'); setTimeout(monLoad, 1500); }
+  catch(e) { toast(e.message, 'err'); }
 }

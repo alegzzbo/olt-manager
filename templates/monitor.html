@@ -11,7 +11,7 @@ button,input,select{font:inherit;padding:5px 10px;border:1px solid var(--b);bord
 .sum span{display:inline-block;padding:3px 10px;border-radius:12px;margin-right:6px;font-weight:600}
 .tw{overflow-x:auto;background:var(--s);border:1px solid var(--b);border-radius:8px}
 table{border-collapse:collapse;width:100%}th,td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--b);white-space:nowrap}
-th{font-size:12px;color:var(--m);text-transform:uppercase}td.err{white-space:normal;max-width:420px;word-break:break-word;color:var(--m);font-size:12px}
+th{font-size:12px;color:var(--m);text-transform:uppercase}tr.go{cursor:pointer}tr.go:hover{background:var(--bg)}td.err{white-space:normal;max-width:420px;word-break:break-word;color:var(--m);font-size:12px}
 .st{padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600}
 .ok{background:var(--okb);color:var(--ok)}.bad{background:var(--erb);color:var(--er)}.warn{background:var(--wb);color:var(--w)}.na{background:var(--b);color:var(--m)}
 </style></head><body>
@@ -19,7 +19,7 @@ th{font-size:12px;color:var(--m);text-transform:uppercase}td.err{white-space:nor
 <div class="bar">
  <input id="q" placeholder="Фильтр по имени/IP">
  <select id="f"><option value="">Все</option><option value="bad">Только проблемные</option></select>
- <label><input type="checkbox" id="probe"> TCP/23 проверка</label>
+ <label><input type="checkbox" id="probe" checked> TCP/23 проверка</label>
  <label><input type="checkbox" id="auto" checked> авто 15с</label>
  <button onclick="load()">Обновить</button><span id="ts" style="color:var(--m)"></span>
 </div>
@@ -35,7 +35,7 @@ function oltState(o){
  if(o.tcp_error) return ['bad','TCP недоступен'];
  if(o.down_reason) return ['bad','Недоступен'];
  if(o.health&&o.health.fails>0&&!o.pool.some(x=>x.connected)) return ['warn','Нет ответа ('+o.health.fails+')'];
- if(!o.pool_started) return ['na','Нет сессии (не использовался)'];
+ if(!o.pool_started) return o.probed?['ok','Доступен (TCP)']:['na','Нет сессии (не использовался)'];
  const n=o.pool.length,ok=o.pool.filter(x=>x.connected).length;
  if(ok===n) return ['ok','OK'];
  if(ok>0) return ['warn',`Частично ${ok}/${n}`];
@@ -59,11 +59,11 @@ async function load(){
  for(const o of d.olts){const [c,t]=oltState(o);cnt[c]++;if(!keep(c,o.name||'',o.host))continue;
   const last=o.pool.map(x=>x.last_ok_s).filter(x=>x!=null);
   const errs=[o.tcp_error,o.health&&o.health.reason,o.down_reason,...o.pool.map(x=>x.error)].filter(Boolean);
-  oh+=`<tr><td>${st(c,t)}</td><td>${E(o.name)}</td><td>${E(o.host)}</td><td>${E(o.vendor)}</td>
+  oh+=`<tr class="go" data-olt="${E(o.name||o.host)}" title="Открыть диагностику"><td>${st(c,t)}</td><td>${E(o.name)}</td><td>${E(o.host)}</td><td>${E(o.vendor)}</td>
   <td>${o.pool.map(x=>x.connected?(x.busy?'🟡':'🟢'):'🔴').join(' ')||'—'}</td>
   <td>${dur(o.pool.length?Math.min(...o.pool.map(x=>x.idle_s??1e9).map(x=>x===1e9?null:x).filter(x=>x!=null)):null)}</td>
   <td>${last.length?dur(Math.min(...last))+' назад':'—'}</td><td class="err">${E([...new Set(errs)].join('; '))}</td>
-  <td><a href="/?module=diag&olt=${encodeURIComponent(o.name||o.host)}&check=olt" target="_blank">Диагностика</a>
+  <td><a href="/?module=diag&olt=${encodeURIComponent(o.name||o.host)}&check=olt">Диагностика</a>
   <button data-reset="${E(o.host)}">Сброс</button></td></tr>`}
  for(const b of d.bras){const [c,t]=brasState(b);cnt[c]++;if(!keep(c,b.name||'',b.host||''))continue;
   const x=b.client||{};
@@ -75,6 +75,8 @@ async function load(){
  document.getElementById('ts').textContent=new Date(d.ts*1000).toLocaleTimeString();
 }
 ['q','f','probe'].forEach(i=>document.getElementById(i).addEventListener('input',load));
-document.addEventListener('click',e=>{const h=e.target.dataset&&e.target.dataset.reset;if(h)reset(h)});
+document.addEventListener('click',e=>{const r=e.target.closest&&e.target.closest('tr.go');
+ if(r&&!e.target.closest('a,button')){location.href='/?module=diag&olt='+encodeURIComponent(r.dataset.olt)+'&check=olt';return}
+ const h=e.target.dataset&&e.target.dataset.reset;if(h)reset(h)});
 setInterval(()=>{if(document.getElementById('auto').checked)load()},15000);load();
 </script></body></html>

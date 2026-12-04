@@ -33,6 +33,7 @@
   <div class="ni" onclick="nav('reg',this)"><span class="ic">➕</span>Регистрация</div>
   <div class="ni" onclick="nav('copy',this)"><span class="ic">📋</span>Перенос ONU</div>
   <div class="nsec">Мониторинг</div>
+  <div class="ni" onclick="nav('mon',this);monLoad()"><span class="ic">📊</span>Статус OLT<span class="nbadge w h" id="mon-badge">0</span></div>
   <div class="ni" onclick="nav('rogue',this)"><span class="ic">⚠️</span>Unconfigured ONU<span class="nbadge w h" id="rogue-badge">0</span></div>
   <div class="ni" onclick="nav('inc',this);incLoad()"><span class="ic">🚨</span>Аварии<span class="nbadge w h" id="inc-badge">0</span></div>
   <div class="nsec">Журнал</div>
@@ -864,6 +865,24 @@
   </div></div>
   <div id="inc-out"></div>
   <div id="inc-card"></div>
+</div>
+
+<!-- ═══ MON (статус всех OLT) ═══ -->
+<div class="panel" id="p-mon">
+  <div class="sh"><div class="st">Статус OLT</div></div>
+  <div class="card">
+    <div class="fr" style="align-items:center;gap:10px;flex-wrap:wrap">
+      <input class="fc" id="mon-q" placeholder="Фильтр по имени/IP" style="max-width:220px" oninput="monRender()">
+      <label style="font-size:11px"><input type="checkbox" id="mon-bad" onchange="monRender()"> только проблемные</label>
+      <label style="font-size:11px"><input type="checkbox" id="mon-auto" checked> авто 15с</label>
+      <span id="mon-ts" style="font-size:11px;color:var(--txt3)"></span>
+      <button class="btn bw" id="btn-mon" onclick="monLoad()" style="margin-left:auto">🔄 Обновить</button>
+    </div>
+  </div>
+  <div id="mon-sum" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;font-size:11px"></div>
+  <div class="card"><div class="tw"><table><thead><tr>
+    <th>Статус</th><th>OLT</th><th>Host</th><th>Vendor</th><th>Сессии</th><th>Ошибка</th><th></th>
+  </tr></thead><tbody id="mon-tbody"><tr><td colspan="7" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
 </div>
 
 <!-- ═══ ROGUE ═══ -->

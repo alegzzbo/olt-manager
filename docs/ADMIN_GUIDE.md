@@ -135,6 +135,7 @@ API-вызовы для него закрыты (на сервере, а не т
 | Любая ошибка | `journalctl -u olt-man -n 200` |
 | OLT зависает или отваливается по Telnet | `/monitor` — проверить состояние пула, ошибки и при необходимости сбросить пул (`admin`) |
 | Webhook Alertmanager отвечает 403 | 403 даёт не приложение, а nginx/WAF перед ним. Приложение без ключа отвечает 401. Проверьте `allow/deny`, basic auth и правила WAF для `/webhook/` |
+| Импорт Telegram: 413 | Лимит даёт nginx (по умолчанию 1 МБ), не приложение (там 256 МБ). В `server`/`location /api/address/import` задайте `client_max_body_size 256m;` и `proxy_read_timeout 600s;`, затем `nginx -s reload` |
 | Команда на C320 «Invalid input» | см. раздел 5 |
 | В Unconfigured «висит» уже исчезнувшая ONU | раздел 3; в настройках уменьшите интервал, нажмите **🔍 Проверить** |
 | После обновления «старый» интерфейс | Ctrl+F5; для Python-кода — `systemctl reload olt-man` |
