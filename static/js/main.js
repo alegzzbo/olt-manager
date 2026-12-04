@@ -6887,14 +6887,22 @@ async function monNotifyToggle(cb) {
 }
 
 function _monNotify(olts) {
-  const cur = {};
-  for(const o of olts) cur[o.host] = _monState(o)[0] === 'err';
-  const prev = _monPrev;
-  _monPrev = cur;
-  if(!prev || localStorage.getItem('notify_mon') !== 'true') return;   // первая загрузка — без уведомлений
-  const names = {}; olts.forEach(o => names[o.host] = o.name || o.host);
-  const down = [], up = [];
-  for(const h in cur) if(h in prev && prev[h] !== cur[h]) (cur[h] ? down : up).push(names[h]);
+  // Состояние по хосту: 'up' | 'down'. warn/na (после рестарта сервера health ещё пуст,
+  // fails=1 и т.п.) — не подтверждено, предыдущее состояние не меняем и не уведомляем.
+  const prev = _monPrev || {};
+  const cur = {...prev};
+  const names = {}, down = [], up = [];
+  for(const o of olts) {
+    names[o.host] = o.name || o.host;
+    const c = _monState(o)[0];
+    const st = c === 'err' ? 'down' : c === 'ok' ? 'up' : null;
+    if(!st) continue;
+    if(prev[o.host] === 'up' && st === 'down') down.push(names[o.host]);
+    if(prev[o.host] === 'down' && st === 'up') up.push(names[o.host]);
+    cur[o.host] = st;
+  }
+  _monPrev = cur;   // первая загрузка: prev пуст → уведомлений нет
+  if(localStorage.getItem('notify_mon') !== 'true') return;
   const send = (title, list, tag) => {
     if(!list.length) return;
     const body = list.join(', ');
