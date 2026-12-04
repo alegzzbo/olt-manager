@@ -24,7 +24,7 @@ from olt_driver import olt_run, olt_run_write, get_olt_config, cmd as vcmd, onu_
 from parsers import (
     parse_onu_detail_info, parse_signals, parse_mac_table,
     parse_eth_interfaces, parse_onu_state, parse_port_signals, _mac_vendor,
-    onu_status_from_history,
+    onu_status_from_history, OltOutputError,
 )
 from logger import audit, get_current_user
 
@@ -332,10 +332,19 @@ def port_action():
         cmds = _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports)
         if cmds is None:
             return jsonify({'error': f'Неизвестное действие: {action}'}), 400
-        outs = olt_run_write(olt_name, cmds, 30)
+        # checked=True: отказ OLT («Invalid input», %Error…) и таймаут ожидания приглашения
+        # поднимаются как ошибка, а не молча превращаются в «выполнено».
+        outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        bad = next((o for o in outs if isinstance(o, str) and o.startswith('ERROR:')), None)
+        if bad:
+            raise OltOutputError(bad)
         audit(user, f'port_action:{action}', olt_name,
               f'onu={onu_addr}' + (f' ports={ports}' if ports else ''))
         return jsonify({'result': '\n'.join(o for o in outs if o)})
+    except (OltOutputError, TimeoutError, ConnectionError) as e:
+        audit(user, f'port_action:{action}', olt_name,
+              f'onu={onu_addr}', result=f'error: {e}')
+        return jsonify({'error': f'OLT: {e}'}), 502
     except Exception as e:
         audit(user, f'port_action:{action}', olt_name,
               f'onu={onu_addr}', result=f'error: {e}')

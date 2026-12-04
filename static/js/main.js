@@ -1000,6 +1000,15 @@ function _portAddr() {               // port is taken straight from the search-b
   return p ? `gpon-onu_${p}:1` : (S.diagOnu || '');             // port typed → port
 }
 function _portOlt() { return gv('d-olt') || S.diagOlt || ''; }
+// Port mode: wipe everything the ONU tab still shows from the previous ONU diagnostics
+function _onuTabReset() {
+  ['d-smart-card','d-sig-card','d-mac-card','d-eth-card','d-act-card','d-edit-cfg-card',
+   'd-onu-stats-card','d-info-card','d-hist-card'].forEach(id => document.getElementById(id)?.classList.add('h'));
+  ['d-info-grid','d-sigs','d-mac-tbody','d-eth-content','d-hist-tbody','d-smart-body',
+   'd-onu-stats-content'].forEach(id => { const e = document.getElementById(id); if(e) e.innerHTML = ''; });
+  termClear('d-term-onu');
+  S.diagMacs = []; S.diagInfoData = {}; S.diagSigData = {};
+}
 // "olt|1/2/3" of the port shown in the PORT tab cards (for ONU ↔ PORT navigation)
 function _portKeyNow() {
   const m = (_portAddr() || '').match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
@@ -1015,6 +1024,7 @@ async function diagQuickPort(portArg, what) {   // deep-link: state | signals | 
   const port = _parsePort(portArg);
   if (!port) { toast('Укажите порт: 1/1/1', 'warn'); return; }
   S.diagOlt = gv('d-olt'); S.diagOnu = null;
+  _onuTabReset();
   gv2('d-onu', port);
   diagTab('port', document.getElementById('dtab-port'));
   if (what === 'signals')    await diagPortSignals();
@@ -1046,6 +1056,7 @@ async function diagRun() {
   if(/^(?:gpon-olt_)?\d+\/\d+(?:\/\d+)?$/.test(onu)) {
     const port = _parsePort(onu);
     S.diagOlt = olt; S.diagOnu = null;
+    _onuTabReset();
     _portSync();
     termClear('d-term'); termPrint('d-term', `📡 Режим порта: ${olt} / gpon-olt_${port}\nВкладка ONU недоступна — укажите ONU для диагностики.`);
     ['d-port-sigs-card','d-port-state-card','d-port-stats-card'].forEach(id => document.getElementById(id)?.classList.add('h'));
@@ -2539,14 +2550,18 @@ async function diagAct(action) {
     disable_onu:'Выключить ONU (disable)', enable_onu:'Включить ONU (enable)',
     shutdown_onu:'Shutdown ONU', no_shutdown_onu:'No shutdown ONU',
   };
-  if(!confirm(`Выполнить: ${labels[action]||action}?`)) return;
+  if(!confirm(`Выполнить: ${labels[action]||action}?\nOLT: ${_olt}\n${_portLvl ? 'Порт' : 'ONU'}: ${_addr || '—'}`)) return;
   const term = document.getElementById('dsub-port')?.classList.contains('h') ? 'd-term' : 'd-term-port';
   try {
     const d = await POST('/diag/port_action',{olt:_olt, action, onu_addr:_addr || ''});
-    termPrint(term, `\n✅ ${labels[action]||action} выполнен`);
+    if(d.result && d.result.trim()) termPrint(term, '\n' + d.result.trim());
+    termPrint(term, `\n✅ ${labels[action]||action}: команды приняты OLT`);
     toast((labels[action]||action)+' OK','ok');
     if(action==='delete'){ hide('d-act-card'); S.diagOnu=null; }
-  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+  } catch(e) {
+    termPrint(term, `\n❌ ${labels[action]||action}: ${e.message}`);
+    toast('Ошибка: '+e.message,'err', 10000);
+  }
 }
 
 function showFlapModal(){
