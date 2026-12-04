@@ -861,7 +861,8 @@
   <div class="card"><div class="fr" style="align-items:center;gap:8px">
     <button class="btn bw bsm" id="inc-tab-a" onclick="incTab(0)">Активные</button>
     <button class="btn bg bsm" id="inc-tab-h" onclick="incTab(1)">Архив</button>
-    <button class="btn bg bsm" onclick="incLoad()" style="margin-left:auto">🔄</button>
+    <label style="font-size:11px;margin-left:auto" title="Уведомления о новых авариях и восстановлении (в этом браузере)"><input type="checkbox" id="inc-notify" onchange="incNotifyToggle(this)"> 🔔 уведомления</label>
+    <button class="btn bg bsm" onclick="incLoad()">🔄</button>
   </div></div>
   <div id="inc-out"></div>
   <div id="inc-card"></div>
@@ -875,6 +876,7 @@
       <input class="fc" id="mon-q" placeholder="Фильтр по имени/IP" style="max-width:220px" oninput="monRender()">
       <label style="font-size:11px"><input type="checkbox" id="mon-bad" onchange="monRender()"> только проблемные</label>
       <label style="font-size:11px"><input type="checkbox" id="mon-auto" checked> авто 15с</label>
+      <label style="font-size:11px" title="Уведомление при падении/восстановлении OLT, пока открыта вкладка приложения"><input type="checkbox" id="mon-notify" onchange="monNotifyToggle(this)"> 🔔 уведомления</label>
       <span id="mon-ts" style="font-size:11px;color:var(--txt3)"></span>
       <button class="btn bw" id="btn-mon" onclick="monLoad()" style="margin-left:auto">🔄 Обновить</button>
     </div>

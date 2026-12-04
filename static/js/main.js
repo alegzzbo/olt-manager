@@ -164,7 +164,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     sock.on('bad_signal', d => _notifyBadSignal(d));
     sock.on('incident_new', d => _incNotify(d));
-    sock.on('incident_update', () => incLoad());
+    sock.on('incident_update', d => { incLoad(); _incStatusNotify(d); });
     sock.on('incident_closed', () => incLoad());
 
     // Make sock accessible for manual reconnect if needed
@@ -183,6 +183,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   // ── URL deep-link: ?module=bras&q=user OR ?module=diag&olt=X&q=gpon-onu_... ──
   _handleUrlParams();
+  monInit();
 
   // Delegated dblclick for MAC cells in diagnostics (data-dblclick="mac")
   document.addEventListener('dblclick', function(ev) {
@@ -6650,10 +6651,38 @@ const _INC_TAG = {mass_dying_gasp:'⚡ Массовый DyingGasp', mass_los:'�
                   olt_unreachable:'📵 OLT недоступна', switch_down:'📵 Коммутатор недоступен',
                   uplink_down:'🔌 Аплинк/коммутатор', power_outage:'⚡ Питание узла', olt_ports:'🧩 Много портов OLT', switch_ports:'🧩 Много интерфейсов коммутатора'};
 
+// по умолчанию включено; хранится в этом браузере
+function _incNotifyOn(){ return localStorage.getItem('notify_inc') !== 'false'; }
+
+async function incNotifyToggle(cb){
+  if(cb.checked){
+    if(!('Notification' in window)){ toast('Браузер не поддерживает уведомления','warn'); cb.checked = false; return; }
+    let p = Notification.permission;
+    if(p === 'default') p = await Notification.requestPermission();
+    if(p !== 'granted'){ toast('Уведомления запрещены в браузере','warn'); cb.checked = false; return; }
+  }
+  localStorage.setItem('notify_inc', cb.checked ? 'true' : 'false');
+}
+
+async function _incStatusNotify(d){
+  if(!_incNotifyOn() || !d || (d.status !== 'recovered' && d.status !== 'partial')) return;
+  let title = '';
+  try{ title = (await GET('/incidents/'+d.id)).title || ''; }catch(e){}
+  const rec = d.status === 'recovered';
+  const head = (rec ? '✅ Авария #' : '🟡 Авария #') + d.id + (rec ? ' восстановлена' : ' восстанавливается');
+  toast(head + (title ? ' — ' + title : ''), rec ? 'ok' : 'warn', 10000);
+  if(!('Notification' in window) || Notification.permission !== 'granted') return;
+  try{
+    const n = new Notification(head, {body: title, tag: 'incident-'+d.id+'-'+d.status});
+    n.onclick = () => { window.focus(); nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); n.close(); };
+  }catch(e){}
+}
+
 function _incNotify(d){
+  incLoad();
+  if(!_incNotifyOn()) return;
   // Браузерное уведомление — всем подключённым пользователям (socket.io broadcast)
   toast('🚨 '+d.text.replace(/\n/g,' · '), 'err', 20000);
-  incLoad();
   if(!('Notification' in window)) return;
   const show = () => {
     try{
@@ -6832,24 +6861,76 @@ function _monState(o) {
   if(o.down_reason)  return ['err', 'Недоступен'];
   const pool = o.pool || [];
   if(o.health?.fails > 0 && !pool.some(x => x.connected)) return ['warn', `Нет ответа (${o.health.fails})`];
-  if(!o.pool_started) return o.probed ? ['ok', 'Доступен (TCP)'] : ['na', 'Не проверялся'];
+  if(!o.pool_started) return (o.probed || (o.health && o.health.fails === 0)) ? ['ok', 'Доступен (TCP)'] : ['na', 'Не проверялся'];
   const ok = pool.filter(x => x.connected).length;
   if(ok === pool.length) return ['ok', 'OK'];
   if(ok > 0) return ['warn', `Частично ${ok}/${pool.length}`];
   return ['err', 'Нет соединения'];
 }
 
-async function monLoad() {
-  if(!_monTimer) _monTimer = setInterval(() => {
-    if(document.getElementById('p-mon')?.classList.contains('act') && document.getElementById('mon-auto')?.checked) monLoad();
+let _monPrev = null;   // host -> true (down) / false (up) — предыдущее состояние
+
+function monInit() {
+  const ic = document.getElementById('inc-notify');
+  if(ic) ic.checked = _incNotifyOn() && 'Notification' in window && Notification.permission !== 'denied';
+  const on = localStorage.getItem('notify_mon') === 'true';
+  const cb = document.getElementById('mon-notify');
+  if(cb) cb.checked = on;
+  if(on) { _monEnsureTimer(); monLoad(true); }
+}
+
+function _monEnsureTimer() {
+  if(_monTimer) return;
+  _monTimer = setInterval(() => {
+    const panelAuto = document.getElementById('p-mon')?.classList.contains('act') && document.getElementById('mon-auto')?.checked;
+    const notify = localStorage.getItem('notify_mon') === 'true';
+    if(panelAuto) monLoad();
+    else if(notify) monLoad(true);
   }, 15000);
-  setBtnLoad('btn-mon', true, '🔄 Обновить');
+}
+
+async function monNotifyToggle(cb) {
+  if(cb.checked) {
+    if(!('Notification' in window)) { toast('Браузер не поддерживает уведомления', 'warn'); cb.checked = false; return; }
+    let perm = Notification.permission;
+    if(perm === 'default') perm = await Notification.requestPermission();
+    if(perm !== 'granted') { toast('Уведомления запрещены в браузере', 'warn'); cb.checked = false; return; }
+    localStorage.setItem('notify_mon', 'true');
+    _monEnsureTimer();
+  } else {
+    localStorage.setItem('notify_mon', 'false');
+  }
+}
+
+function _monNotify(olts) {
+  const cur = {};
+  for(const o of olts) cur[o.host] = _monState(o)[0] === 'err';
+  const prev = _monPrev;
+  _monPrev = cur;
+  if(!prev || localStorage.getItem('notify_mon') !== 'true') return;   // первая загрузка — без уведомлений
+  const names = {}; olts.forEach(o => names[o.host] = o.name || o.host);
+  const down = [], up = [];
+  for(const h in cur) if(h in prev && prev[h] !== cur[h]) (cur[h] ? down : up).push(names[h]);
+  const send = (title, list, tag) => {
+    if(!list.length) return;
+    const body = list.join(', ');
+    toast(`${title}: ${body}`, tag === 'down' ? 'err' : 'ok');
+    if('Notification' in window && Notification.permission === 'granted')
+      new Notification(title, {body, tag: 'olt-mon-' + tag, icon: '/static/favicon.ico'});
+  };
+  send('🔴 OLT недоступен', down, 'down');
+  send('🟢 OLT восстановлен', up, 'up');
+}
+
+async function monLoad(silent) {
+  if(silent !== true) { _monEnsureTimer(); setBtnLoad('btn-mon', true, '🔄 Обновить'); }
   try {
-    _monData = await GET('/monitor/connections?probe=1');
+    _monData = await GET('/monitor/connections');
+    _monNotify(_monData.olts || []);
     monRender();
   } catch(e) {
-    document.getElementById('mon-tbody').innerHTML = `<tr><td colspan="7" style="color:var(--err)">❌ ${E(e.message)}</td></tr>`;
-  } finally { setBtnLoad('btn-mon', false, '🔄 Обновить'); }
+    if(silent !== true) document.getElementById('mon-tbody').innerHTML = `<tr><td colspan="7" style="color:var(--err)">❌ ${E(e.message)}</td></tr>`;
+  } finally { if(silent !== true) setBtnLoad('btn-mon', false, '🔄 Обновить'); }
 }
 
 function monRender() {

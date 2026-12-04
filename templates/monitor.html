@@ -19,7 +19,7 @@ th{font-size:12px;color:var(--m);text-transform:uppercase}tr.go{cursor:pointer}t
 <div class="bar">
  <input id="q" placeholder="Фильтр по имени/IP">
  <select id="f"><option value="">Все</option><option value="bad">Только проблемные</option></select>
- <label><input type="checkbox" id="probe" checked> TCP/23 проверка</label>
+ <label><input type="checkbox" id="probe"> TCP/23 проверка</label>
  <label><input type="checkbox" id="auto" checked> авто 15с</label>
  <button onclick="load()">Обновить</button><span id="ts" style="color:var(--m)"></span>
 </div>
@@ -35,7 +35,7 @@ function oltState(o){
  if(o.tcp_error) return ['bad','TCP недоступен'];
  if(o.down_reason) return ['bad','Недоступен'];
  if(o.health&&o.health.fails>0&&!o.pool.some(x=>x.connected)) return ['warn','Нет ответа ('+o.health.fails+')'];
- if(!o.pool_started) return o.probed?['ok','Доступен (TCP)']:['na','Нет сессии (не использовался)'];
+ if(!o.pool_started) return (o.probed||(o.health&&o.health.fails===0))?['ok','Доступен (TCP)']:['na','Нет сессии (не использовался)'];
  const n=o.pool.length,ok=o.pool.filter(x=>x.connected).length;
  if(ok===n) return ['ok','OK'];
  if(ok>0) return ['warn',`Частично ${ok}/${n}`];
