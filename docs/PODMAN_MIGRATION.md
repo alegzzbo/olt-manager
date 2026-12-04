@@ -49,11 +49,11 @@ build_dir=$(mktemp -d)
 unzip -q "$archive" -d "$build_dir" && cd "$build_dir"
 ```
 
-Убедитесь, что в новом каталоге есть `app.py`, `config.py.example` и `requirements-deploy.txt`. Используйте чистую распаковку релиза: рабочие секреты и БД передаются отдельно. Создайте `Containerfile` в этом каталоге.
+Убедитесь, что в новом каталоге есть `app.py`, `config.py.example` и `requirements-deploy.txt`. Используйте чистую распаковку релиза: рабочие секреты и БД передаются отдельно. Создайте `Containerfile` в этом каталоге (для контейнера используется Python 3.14):
 
 ```bash
 cat > Containerfile <<'EOF'
-FROM docker.io/library/python:3.12-slim
+FROM docker.io/library/python:3.14-slim
 WORKDIR /app
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/oltman
 
