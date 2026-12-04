@@ -345,14 +345,17 @@ def vlan_by_name(olt_name: str, wanted: str = 'PPPOE', telnet_cmd: str = '') -> 
         return hit[2]
     res = ('', '')
     try:
-        if _olt_in_oxidized(olt_name):
-            ids = find_vlan_by_name(_fetch_oxd_config(olt_name), wanted)
-            if ids:
-                res = (str(ids[0]), 'oxidized')
-                if len(ids) > 1:
-                    log.warning(f'vlan_by_name {olt_name}: several VLANs named {wanted!r}: {ids}, using {ids[0]}')
+        raw = _fetch_oxd_config(olt_name)      # '' если Oxidized не настроен
+        names = parse_vlan_names(raw)
+        ids = find_vlan_by_name(raw, wanted)
+        log.info(f'vlan_by_name {olt_name}: oxidized config {len(raw)} bytes, '
+                 f'vlans parsed={len(names)}, {wanted!r} -> {ids}')
+        if ids:
+            res = (str(ids[0]), 'oxidized')
+            if len(ids) > 1:
+                log.warning(f'vlan_by_name {olt_name}: several VLANs named {wanted!r}: {ids}, using {ids[0]}')
     except Exception as e:
-        log.warning(f'vlan_by_name {olt_name}: oxidized: {e}')
+        log.warning(f'vlan_by_name {olt_name}: oxidized: {e!r}')
     if not res[0] and telnet_cmd:
         try:
             from olt_driver import olt_run, get_olt_config

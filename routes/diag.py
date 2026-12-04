@@ -29,6 +29,29 @@ from parsers import (
 from logger import audit, get_current_user
 
 diag_bp = Blueprint('diag', __name__, url_prefix='/api/diag')
+
+
+@diag_bp.before_request
+def _fast_fail_dead_olt():
+    """OLT признан dead/недоступным (TCP/23) → сразу ошибка, без SNMP-таймаутов (5–20 с)
+    и telnet-попыток. Явные SNMP-инструменты (/snmp/*) не трогаем."""
+    if request.method != 'POST' or '/snmp/' in request.path:
+        return None
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        return None
+    olt_name = (d.get('olt') or '').strip() if isinstance(d.get('olt'), str) else ''
+    if not olt_name:
+        return None
+    try:
+        from connection_manager import host_is_down
+        cfg = get_olt_config(olt_name)
+        reason = host_is_down(cfg['host'])
+    except Exception:
+        return None
+    if reason:
+        return jsonify({'error': f'OLT {olt_name} недоступна: {reason}'}), 503
+    return None
 _RE_ONU     = re.compile(r'gpon-onu_(\d+/\d+/\d+):(\d+)')
 _RE_OLT_PORT = re.compile(r'^gpon-olt_\d+/\d+/\d+$')
 
