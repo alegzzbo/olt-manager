@@ -334,7 +334,9 @@ def port_action():
             return jsonify({'error': f'Неизвестное действие: {action}'}), 400
         # checked=True: отказ OLT («Invalid input», %Error…) и таймаут ожидания приглашения
         # поднимаются как ошибка, а не молча превращаются в «выполнено».
+        log.info(f'port_action {action} {olt_name} onu={onu_addr!r} cmds={[c[0] if isinstance(c, (tuple, list)) else c for c in cmds]}')
         outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        log.info(f'port_action {action} {olt_name} result={[str(o)[:120] for o in outs]}')
         bad = next((o for o in outs if isinstance(o, str) and o.startswith('ERROR:')), None)
         if bad:
             raise OltOutputError(bad)
@@ -342,10 +344,12 @@ def port_action():
               f'onu={onu_addr}' + (f' ports={ports}' if ports else ''))
         return jsonify({'result': '\n'.join(o for o in outs if o)})
     except (OltOutputError, TimeoutError, ConnectionError) as e:
+        log.warning(f'port_action {action} {olt_name} onu={onu_addr!r} failed: {e!r}')
         audit(user, f'port_action:{action}', olt_name,
               f'onu={onu_addr}', result=f'error: {e}')
         return jsonify({'error': f'OLT: {e}'}), 502
     except Exception as e:
+        log.exception(f'port_action {action} {olt_name} onu={onu_addr!r}')
         audit(user, f'port_action:{action}', olt_name,
               f'onu={onu_addr}', result=f'error: {e}')
         return jsonify({'error': safe_error(e)}), 500

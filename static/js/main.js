@@ -2552,6 +2552,7 @@ async function diagAct(action) {
   };
   if(!confirm(`Выполнить: ${labels[action]||action}?\nOLT: ${_olt}\n${_portLvl ? 'Порт' : 'ONU'}: ${_addr || '—'}`)) return;
   const term = document.getElementById('dsub-port')?.classList.contains('h') ? 'd-term' : 'd-term-port';
+  termPrint(term, `\n⏳ ${labels[action]||action}: отправка на OLT (до 30 с на команду)...`);
   try {
     const d = await POST('/diag/port_action',{olt:_olt, action, onu_addr:_addr || ''});
     if(d.result && d.result.trim()) termPrint(term, '\n' + d.result.trim());

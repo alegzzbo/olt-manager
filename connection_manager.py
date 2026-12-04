@@ -246,6 +246,28 @@ class BrasClient:
             pass
 
 
+# ─── PROMPT MATCHING ─────────────────────────────────────────────────────────
+_PROMPT_END = (b'#', b'>', b':', b']', b'?')
+
+
+def _prompt_hit(buf: bytes, prompt_b: bytes) -> bool:
+    """Приглашение найдено в конце вывода.
+
+    Обычные приглашения ('#', '(config)#') — строго в конце буфера. Токены режимов
+    ('pon-onu-mng', 'yes/no') часто лежат внутри приглашения, а не в его конце:
+    «OLT(gpon-onu-mng 1/1/3:21)#» или «Confirm to reboot? [yes/no]:». Для них
+    достаточно, чтобы токен был в последней строке, а строка заканчивалась
+    символом приглашения (эхо самой команды такой символ не содержит).
+    """
+    tail = buf.rstrip(b' \t\r\n\x00')
+    if tail.endswith(prompt_b):
+        return True
+    if prompt_b[-1:] in (b'#', b'>'):
+        return False
+    last = tail.rsplit(b'\n', 1)[-1].rstrip()
+    return prompt_b in last and last.endswith(_PROMPT_END)
+
+
 # ─── OLT SESSION — one persistent Telnet connection ──────────────────────────
 
 class OltSession:
@@ -388,7 +410,7 @@ class OltSession:
             buf += chunk
             if len(buf) > MAX_BUF:
                 raise ConnectionError(f"Buffer overflow ({len(buf)} bytes) — OLT flood")
-            if buf.rstrip(b' \t\r\n\x00').endswith(prompt_b):
+            if _prompt_hit(buf, prompt_b):
                 return buf.decode('utf-8', errors='replace')
 
     async def connect(self):
@@ -509,6 +531,18 @@ class OltSession:
         await asyncio.sleep(0.1)
 
     async def disconnect(self):
+        await self._cleanup_connection()
+
+    async def graceful_close(self):
+        """Выйти из config-режима и разлогиниться перед закрытием сокета, чтобы OLT
+        освободил VTY-линию (иначе после сбойной записи слот занят до таймаута OLT)."""
+        try:
+            if self.writer and self._is_socket_alive():
+                self.writer.write(b'\r\nend\r\nexit\r\n')
+                await asyncio.wait_for(self.writer.drain(), 1.0)
+                await asyncio.sleep(0.3)
+        except Exception:
+            pass
         await self._cleanup_connection()
 
     async def reconnect(self):
@@ -769,7 +803,7 @@ class OltPool:
                 except (Exception, asyncio.CancelledError):
                     if checked:
                         # The CLI may still be inside a configuration submode.
-                        await sess.disconnect()
+                        await sess.graceful_close()
                     raise
 
     async def _run_batch(self, sess, commands, shell_prompt, timeout, checked):
@@ -781,7 +815,11 @@ class OltPool:
         for item in commands:
             cmd, prompt = (item[0], item[1]) if isinstance(item, tuple) \
                           else (item, shell_prompt)
+            _t0 = _monotime.monotonic()
             result = await sess.send(cmd, prompt, timeout, checked=checked)
+            _dt = _monotime.monotonic() - _t0
+            if _dt > 2.0:       # видно, какая команда тормозит (регистрация, write и т.п.)
+                log.info(f'OLT {self.host} slow cmd {cmd[:80]!r}: {_dt:.1f}s')
             if checked:
                 check_write_reply(result)
             results.append(result)

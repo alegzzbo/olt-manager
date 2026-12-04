@@ -3,6 +3,7 @@ OLT service profile parsing and DB cache.
 Extracted to avoid circular imports between routes/oxidized.py and routes/reg.py.
 """
 import re as _re
+import time as _time
 import logging
 
 log = logging.getLogger(__name__)
@@ -289,4 +290,83 @@ def parse_onu_types(raw: str) -> list:
             if m.group(1).lower() == 'gpon' and cur not in res:
                 res.append(cur)
             cur = None
+    return res
+
+
+# ─── VLAN ПО ИМЕНИ (ZTE C620: «vlan 1415 / name PPPOE / $») ──────────────────
+_RE_VLAN_HDR  = _re.compile(r'^vlan\s+(\d{1,4})\s*$', _re.I)
+_RE_VLAN_NAME = _re.compile(r'^\s+name\s+(\S+)\s*$', _re.I)
+_RE_VLAN_ROW  = _re.compile(r'^\s*(\d{1,4})\s+(\S+)')
+_vlan_cache: dict = {}          # (olt, name) -> (ts, ttl, (vlan, source))
+_VLAN_TTL_OK, _VLAN_TTL_MISS = 600, 60
+
+
+def parse_vlan_names(raw: str) -> dict:
+    """{vlan_id: name} из конфига: блок 'vlan N' в начале строки + отступная 'name X'.
+    Строка '$' или '!' (и любая следующая строка без отступа) закрывает блок."""
+    out: dict = {}
+    cur = None
+    for line in (raw or '').splitlines():
+        line = line.rstrip('\r')
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            m = _RE_VLAN_HDR.match(line.strip())
+            cur = int(m.group(1)) if m else None
+            continue
+        if cur is not None:
+            m = _RE_VLAN_NAME.match(line)
+            if m:
+                out.setdefault(cur, m.group(1))
+    return out
+
+
+def find_vlan_by_name(raw: str, wanted: str) -> list:
+    """Отсортированные id VLAN с именем wanted (без учёта регистра).
+    Если блоков конфига нет — пробуем табличный вывод «1415  PPPOE ...»."""
+    w = (wanted or '').strip().lower()
+    if not w:
+        return []
+    names = parse_vlan_names(raw)
+    if not names:
+        for line in (raw or '').splitlines():
+            m = _RE_VLAN_ROW.match(line)
+            if m:
+                names.setdefault(int(m.group(1)), m.group(2))
+    return sorted(v for v, n in names.items() if n.lower() == w)
+
+
+def vlan_by_name(olt_name: str, wanted: str = 'PPPOE', telnet_cmd: str = '') -> tuple:
+    """(vlan, source). Oxidized-конфиг (без нагрузки на OLT) → telnet_cmd (если задан).
+    Результат кэшируется: успех 10 мин, неудача 1 мин."""
+    key = (olt_name, (wanted or '').lower())
+    hit = _vlan_cache.get(key)
+    if hit and _time.monotonic() - hit[0] < hit[1]:
+        return hit[2]
+    res = ('', '')
+    try:
+        if _olt_in_oxidized(olt_name):
+            ids = find_vlan_by_name(_fetch_oxd_config(olt_name), wanted)
+            if ids:
+                res = (str(ids[0]), 'oxidized')
+                if len(ids) > 1:
+                    log.warning(f'vlan_by_name {olt_name}: several VLANs named {wanted!r}: {ids}, using {ids[0]}')
+    except Exception as e:
+        log.warning(f'vlan_by_name {olt_name}: oxidized: {e}')
+    if not res[0] and telnet_cmd:
+        try:
+            from olt_driver import olt_run, get_olt_config
+            cfg = get_olt_config(olt_name)
+            outs = olt_run(olt_name, [(telnet_cmd, cfg['prompt'])], 20)
+            raw = outs[0] if outs else ''
+            ids = find_vlan_by_name(raw, wanted)
+            if ids:
+                res = (str(ids[0]), 'telnet')
+                if len(ids) > 1:
+                    log.warning(f'vlan_by_name {olt_name}: several VLANs named {wanted!r}: {ids}, using {ids[0]}')
+            else:
+                log.info(f'vlan_by_name {olt_name}: {wanted!r} not found via {telnet_cmd!r}; head={raw[:200]!r}')
+        except Exception as e:
+            log.warning(f'vlan_by_name {olt_name}: telnet: {e}')
+    _vlan_cache[key] = (_time.monotonic(), _VLAN_TTL_OK if res[0] else _VLAN_TTL_MISS, res)
     return res

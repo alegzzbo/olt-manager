@@ -234,11 +234,25 @@ def vlan_from_profile():
         # Fallback to telnet
         cfg  = get_olt_config(olt_name)
         if cfg['vendor'] == 'zte_c620':
-            return jsonify({'vlan': '', 'source': 'none'})   # C620 service profiles carry no VLAN
+            v, src = _c620_vlan(olt_name)      # C620 service profiles carry no VLAN → by name from config
+            return jsonify({'vlan': v, 'source': src or 'none'})
         vlan = _get_vlan_from_profile(olt_name, profile, cfg)
         return jsonify({'vlan': vlan, 'source': 'telnet'})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
+
+
+def _c620_vlan(olt_name: str) -> tuple:
+    """VLAN C620 по имени из конфига OLT (по умолчанию «PPPOE»): (vlan, source).
+    Настройки: reg_vlan_name; c620_vlan_cmd — telnet-команда, если OLT нет в Oxidized
+    (пусто = не ходить на OLT)."""
+    from db import load_settings
+    from olt_profiles import vlan_by_name
+    s = load_settings()
+    name = (s.get('reg_vlan_name') or 'PPPOE').strip()
+    tcmd = s.get('c620_vlan_cmd')
+    tcmd = 'show running-config-vlan' if tcmd is None else str(tcmd).strip()
+    return vlan_by_name(olt_name, name, tcmd)
 
 
 def _detect_core(olt_name: str, sn: str) -> dict:
@@ -293,6 +307,13 @@ def _detect_core(olt_name: str, sn: str) -> dict:
             has_svc = bool(oxd) and (oxd.get(typ) or {}).get('kind', 'service') == 'service'
             result.update({'onu_type': typ, 'line_profile': _c620_line_profile(typ),
                            'service_profile': typ if has_svc else ''})
+            try:
+                v, src = _c620_vlan(olt_name)
+                if v:
+                    result['vlan'] = v
+                    result['vlan_source'] = src
+            except Exception as e:
+                log.warning(f'detect {olt_name}: c620 vlan: {e}')
             return result
         service_profile = _match_service_profile(sn, profiles) if sn else ''
         result['service_profile'] = service_profile
@@ -453,6 +474,14 @@ def _do_register(data: dict, user: str):
                                  f' (admin=shutdown?)'}, 409
                 # On different port — warn but allow (user may be re-registering)
 
+        if cfg['vendor'] == 'zte_c620' and not str(vlan or '').strip():
+            try:
+                vlan = _c620_vlan(olt_name)[0]
+            except Exception as e:
+                log.warning(f'register {olt_name}: c620 vlan: {e}')
+            if not vlan and not any(g.get('name') and g.get('vlan') for g in gem_services):
+                return {'error': 'VLAN не указан и не найден в конфиге OLT '
+                                 '(vlan N / name PPPOE) — задайте VLAN вручную'}, 400
         if not onu_type:
             onu_type = '1ETH-bridge' if cfg['vendor'] == 'zte_c620' else 'CDATA'
         if cfg['vendor'] == 'zte_c620':
