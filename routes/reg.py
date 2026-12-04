@@ -62,17 +62,32 @@ def _match_service_profile(sn: str, profiles: list[str]) -> str:
 # Profile parsing moved to olt_profiles.py to avoid circular imports
 from olt_profiles import (
     get_profiles_cached as _get_profiles_cached,
+    usable_profile_names as _usable_profile_names,
 )
 
 
 def _parse_profiles(raw: str) -> list[str]:
     """Parse 'show pon onu-profile gpon remote' output."""
     profiles = []
-    for line in raw.splitlines():
+    for line in (raw or '').splitlines():
         line = line.strip()
-        if not line or line.startswith('-') or line.lower().startswith('profile'):
+        if not line or line.startswith('-'):
             continue
-        profiles.append(line)
+        low = line.lower()
+        if low.startswith(('%error', 'invalid input', 'error:')) or line.endswith(('#', '>')):
+            continue
+        m = re.match(r'^profile(?:\s+name)?\s*:\s*(\S+)$', line, re.I)
+        if m:
+            profiles.append(m.group(1))
+            continue
+        if low.startswith('profile'):
+            continue
+        if ' ' in line:
+            if any(w in low for w in ('not found', 'ambiguous', 'unknown', 'no ', 'total')):
+                continue
+            profiles.append(line.split()[0])
+        else:
+            profiles.append(line)
     return profiles
 
 
@@ -204,8 +219,9 @@ def get_profiles():
         cfg = get_olt_config(d['olt'])
         # Try Oxidized first
         oxd = _get_profiles_cached(d['olt'])
-        if oxd:
-            return jsonify({'profiles': sorted(oxd.keys()), 'source': 'oxidized'})
+        oxd_profiles = _usable_profile_names(oxd, cfg['vendor'] == 'zte_c620')
+        if oxd_profiles:
+            return jsonify({'profiles': oxd_profiles, 'source': 'oxidized'})
         if cfg['vendor'] == 'zte_c620':
             return jsonify({'profiles': _c620_types_telnet(d['olt'], cfg), 'source': 'telnet'})
         # Fallback to telnet
@@ -251,7 +267,7 @@ def _c620_vlan(olt_name: str) -> tuple:
     s = load_settings()
     name = (s.get('reg_vlan_name') or 'PPPOE').strip()
     tcmd = s.get('c620_vlan_cmd')
-    tcmd = 'show running-config-vlan' if tcmd is None else str(tcmd).strip()
+    tcmd = ('show running-config-vlan', 'show vlan') if tcmd is None else str(tcmd).strip()
     return vlan_by_name(olt_name, name, tcmd)
 
 
@@ -283,9 +299,10 @@ def _detect_core(olt_name: str, sn: str) -> dict:
 
         # 1. Get profile list — Oxidized cache first, telnet fallback
         oxd = _get_profiles_cached(olt_name)
-        log.info(f'detect {olt_name}: oxd_profiles={list(oxd.keys())[:5] if oxd else "empty"}')
-        if oxd:
-            profiles = sorted(oxd.keys())
+        oxd_profiles = _usable_profile_names(oxd, cfg['vendor'] == 'zte_c620')
+        log.info(f'detect {olt_name}: oxd_profiles={oxd_profiles[:5] if oxd_profiles else "empty"}')
+        if oxd_profiles:
+            profiles = oxd_profiles
         elif cfg['vendor'] == 'zte_c620':
             profiles = _c620_types_telnet(olt_name, cfg)     # 'show onu-type', gpon only
         else:

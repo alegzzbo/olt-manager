@@ -2661,14 +2661,7 @@ async function regSelect(port, sn, lead_hint, suggested_type) {
   const applyDetect = (d) => {
     if(!d) return;
     if(d.onu_type && !suggested_type) gv2('r-type', d.onu_type);
-    if(d.profiles?.length) _regFillProfiles(d.profiles);
-    if(d.line_profile)    _regSetProfile('r-line-profile', d.line_profile);
-    if(d.service_profile) _regSetProfile('r-profile', d.service_profile);
-    if(d.vlan) {
-      gv2('r-vlan', d.vlan);
-      toast(`VLAN ${d.vlan} (профиль: ${d.service_profile||'—'})`, 'ok');
-    }
-    regUpdatePreview();
+    _regApplyProfilesAndVlan(d);
   };
 
   // Detect — fast (DB cache) — apply immediately
@@ -4610,6 +4603,17 @@ async function regLoadProfiles() {
   finally { setBtnLoad('btn-r-profiles', false, '📋'); }
 }
 
+function _regApplyProfilesAndVlan(d) {
+  if(Array.isArray(d.profiles)) _regFillProfiles(d.profiles);
+  if(d.line_profile) _regSetProfile('r-line-profile', d.line_profile);
+  _regSetProfile('r-profile', d.service_profile || '');
+  if(d.vlan) {
+    gv2('r-vlan', d.vlan);
+    toast(`VLAN ${d.vlan} (профиль: ${d.service_profile||'—'})`, 'ok');
+  }
+  regUpdatePreview();
+}
+
 async function regSnChanged() {
   const sn = gv('r-sn').trim();
   if(sn.length < 4) return;
@@ -4626,13 +4630,7 @@ async function regSnChanged() {
       gv2('r-type', d.onu_type || d.line_profile);
       document.getElementById('r-type-hint').textContent = '(по SN)';
     }
-    if(d.profiles?.length) _regFillProfiles(d.profiles);
-    if(d.line_profile)    _regSetProfile('r-line-profile', d.line_profile);
-    if(d.service_profile) _regSetProfile('r-profile', d.service_profile);
-    if(d.vlan) {
-      gv2('r-vlan', d.vlan);
-      toast(`VLAN ${d.vlan} (профиль: ${d.service_profile||'—'})`, 'ok');
-    }
+    _regApplyProfilesAndVlan(d);
   } catch(e) {}
 }
 
@@ -4707,13 +4705,11 @@ function regOltSelect(name) {
 
 async function regAutoLoadProfiles(olt) {
   if(!olt) return;
-  // If SN is already set (e.g. coming from unconfigured), regSelect already
-  // called /detect which returns profiles — don't duplicate
   const sn = gv('r-sn').trim();
-  if(sn.length >= 4) return;
+  if(sn.length >= 4) { await regSnChanged(); return; }
   try {
     const d = await POST('/reg/profiles', {olt});
-    if(d.profiles?.length) _regFillProfiles(d.profiles);
+    if(Array.isArray(d.profiles)) _regFillProfiles(d.profiles);
   } catch(e) {}
 }
 

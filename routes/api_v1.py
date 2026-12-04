@@ -845,12 +845,13 @@ def v1_olt_profiles(olt_name):
     """List ONU types / service profiles of the OLT (Oxidized cache first, then telnet)."""
     try:
         from olt_driver import get_olt_config, olt_run
-        from olt_profiles import get_profiles_cached
+        from olt_profiles import get_profiles_cached, usable_profile_names
         from routes.reg import _parse_profiles, _c620_types_telnet
         cfg = get_olt_config(olt_name)
         oxd = get_profiles_cached(olt_name)
-        if oxd:
-            return ok(data=sorted(oxd.keys()), source='oxidized')
+        oxd_profiles = usable_profile_names(oxd, cfg['vendor'] == 'zte_c620')
+        if oxd_profiles:
+            return ok(data=oxd_profiles, source='oxidized')
         if cfg['vendor'] == 'zte_c620':
             return ok(data=_c620_types_telnet(olt_name, cfg), source='telnet')
         outs = olt_run(olt_name, [('show pon onu-profile gpon remote', cfg['prompt'])], 15)

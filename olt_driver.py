@@ -127,6 +127,7 @@ def _get_olt_cfg_cache() -> dict:
                 'password_prompt': olt.get('password_prompt') or login_cfg['password_prompt'],
                 'prompt':          olt.get('prompt')          or login_cfg['prompt'],
                 'aliases':         olt.get('aliases', []),
+                'oxd_name':        olt.get('oxd_name', ''),
                 'cmds':            dict(VENDOR_CMDS.get(vendor, VENDOR_CMDS['zte'])),
             }
             if vendor == 'custom' and 'cmd_overrides' in olt:
