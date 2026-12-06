@@ -1,7 +1,7 @@
 """Migration log routes — /api/migrations/"""
 from flask import Blueprint, jsonify, request
 from auth import login_required
-from db import get_db, fetchall, execute
+from db import db_conn, fetchall, execute
 
 mig_bp = Blueprint('migrations', __name__, url_prefix='/api/migrations')
 
@@ -36,12 +36,11 @@ def list_migrations():
 
     ws = ('WHERE ' + ' AND '.join(where)) if where else ''
     try:
-        db    = get_db()
-        total = fetchall(db, f'SELECT COUNT(*) AS n FROM migrations {ws}', params)[0]['n']
-        rows  = fetchall(db,
-            f'SELECT * FROM migrations {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
-            params + [per, (page - 1) * per])
-        db.close()
+        with db_conn() as db:
+            total = fetchall(db, f'SELECT COUNT(*) AS n FROM migrations {ws}', params)[0]['n']
+            rows  = fetchall(db,
+                f'SELECT * FROM migrations {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+                params + [per, (page - 1) * per])
         return jsonify({'total': total, 'page': page, 'per_page': per, 'items': rows})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -75,24 +74,23 @@ def locate_by_sn():
         return jsonify({'error': 'sn required'}), 400
 
     try:
-        db = get_db()
+        with db_conn() as db:
 
-        # All registration events for this SN
-        regs = fetchall(db,
-            'SELECT timestamp, olt, onu_iface AS port, onu_type, vlan, operator, '
-            '       \'registration\' AS event_type '
-            'FROM registrations WHERE sn=? ORDER BY timestamp DESC',
-            (sn,))
+            # All registration events for this SN
+            regs = fetchall(db,
+                'SELECT timestamp, olt, onu_iface AS port, onu_type, vlan, operator, '
+                '       \'registration\' AS event_type '
+                'FROM registrations WHERE sn=? ORDER BY timestamp DESC',
+                (sn,))
 
-        # All migration events (use target as current location)
-        migs = fetchall(db,
-            'SELECT timestamp, target_olt AS olt, target_port AS port, '
-            '       source_olt, source_port, operator, notes, '
-            '       \'migration\' AS event_type '
-            'FROM migrations WHERE sn=? ORDER BY timestamp DESC',
-            (sn,))
+            # All migration events (use target as current location)
+            migs = fetchall(db,
+                'SELECT timestamp, target_olt AS olt, target_port AS port, '
+                '       source_olt, source_port, operator, notes, '
+                '       \'migration\' AS event_type '
+                'FROM migrations WHERE sn=? ORDER BY timestamp DESC',
+                (sn,))
 
-        db.close()
 
         # Merge and sort all events newest-first
         all_events = []
@@ -141,90 +139,89 @@ def reverse_lookup():
         return jsonify({'error': 'olt or port required'}), 400
 
     try:
-        db = get_db()
+        with db_conn() as db:
 
-        # Build port match — support partial (gpon-olt_1/1/1 matches all ONUs on that port)
-        # Normalize: gpon-olt_ → match gpon-onu_ prefix
-        port_match = port
-        if port.startswith('gpon-olt_'):
-            # Match all ONUs on this port
-            port_match = port.replace('gpon-olt_', 'gpon-onu_') + ':%'
-            port_op = 'LIKE'
-        else:
-            port_op = '='
+            # Build port match — support partial (gpon-olt_1/1/1 matches all ONUs on that port)
+            # Normalize: gpon-olt_ → match gpon-onu_ prefix
+            port_match = port
+            if port.startswith('gpon-olt_'):
+                # Match all ONUs on this port
+                port_match = port.replace('gpon-olt_', 'gpon-onu_') + ':%'
+                port_op = 'LIKE'
+            else:
+                port_op = '='
 
-        # 1. SNs registered at this location (registrations table)
-        reg_where, reg_params = [], []
-        if olt:
-            reg_where.append('olt=?'); reg_params.append(olt)
-        if port:
-            reg_where.append(f'onu_iface {port_op} ?'); reg_params.append(port_match)
-        reg_ws = 'WHERE ' + ' AND '.join(reg_where) if reg_where else ''
-        reg_sns = fetchall(db,
-            f'SELECT DISTINCT sn FROM registrations {reg_ws}',
-            reg_params)
+            # 1. SNs registered at this location (registrations table)
+            reg_where, reg_params = [], []
+            if olt:
+                reg_where.append('olt=?'); reg_params.append(olt)
+            if port:
+                reg_where.append(f'onu_iface {port_op} ?'); reg_params.append(port_match)
+            reg_ws = 'WHERE ' + ' AND '.join(reg_where) if reg_where else ''
+            reg_sns = fetchall(db,
+                f'SELECT DISTINCT sn FROM registrations {reg_ws}',
+                reg_params)
 
-        # 2. SNs that came FROM this location (source in migrations)
-        src_where, src_params = [], []
-        if olt:
-            src_where.append('source_olt=?'); src_params.append(olt)
-        if port:
-            src_where.append(f'source_port {port_op} ?'); src_params.append(port_match)
-        src_ws = 'WHERE ' + ' AND '.join(src_where) if src_where else ''
-        src_sns = fetchall(db,
-            f'SELECT DISTINCT sn FROM migrations {src_ws}',
-            src_params)
+            # 2. SNs that came FROM this location (source in migrations)
+            src_where, src_params = [], []
+            if olt:
+                src_where.append('source_olt=?'); src_params.append(olt)
+            if port:
+                src_where.append(f'source_port {port_op} ?'); src_params.append(port_match)
+            src_ws = 'WHERE ' + ' AND '.join(src_where) if src_where else ''
+            src_sns = fetchall(db,
+                f'SELECT DISTINCT sn FROM migrations {src_ws}',
+                src_params)
 
-        # 3. SNs that arrived AT this location (target in migrations)
-        tgt_where, tgt_params = [], []
-        if olt:
-            tgt_where.append('target_olt=?'); tgt_params.append(olt)
-        if port:
-            tgt_where.append(f'target_port {port_op} ?'); tgt_params.append(port_match)
-        tgt_ws = 'WHERE ' + ' AND '.join(tgt_where) if tgt_where else ''
-        tgt_sns = fetchall(db,
-            f'SELECT DISTINCT sn FROM migrations {tgt_ws}',
-            tgt_params)
+            # 3. SNs that arrived AT this location (target in migrations)
+            tgt_where, tgt_params = [], []
+            if olt:
+                tgt_where.append('target_olt=?'); tgt_params.append(olt)
+            if port:
+                tgt_where.append(f'target_port {port_op} ?'); tgt_params.append(port_match)
+            tgt_ws = 'WHERE ' + ' AND '.join(tgt_where) if tgt_where else ''
+            tgt_sns = fetchall(db,
+                f'SELECT DISTINCT sn FROM migrations {tgt_ws}',
+                tgt_params)
 
-        # Unique SN set across all sources
-        all_sns = {r['sn'] for r in reg_sns} | \
-                  {r['sn'] for r in src_sns} | \
-                  {r['sn'] for r in tgt_sns}
+            # Unique SN set across all sources
+            all_sns = {r['sn'] for r in reg_sns} | \
+                      {r['sn'] for r in src_sns} | \
+                      {r['sn'] for r in tgt_sns}
 
-        results = []
-        for sn in sorted(all_sns):
-            # Full history for this SN from both tables
-            regs = fetchall(db,
-                'SELECT timestamp, olt, onu_iface AS port, '
-                '       onu_type, vlan, operator, \'registration\' AS event_type '
-                'FROM registrations WHERE sn=? ORDER BY timestamp DESC',
-                (sn,))
-            migs = fetchall(db,
-                'SELECT timestamp, target_olt AS olt, target_port AS port, '
-                '       source_olt, source_port, operator, notes, '
-                '       \'migration\' AS event_type '
-                'FROM migrations WHERE sn=? ORDER BY timestamp DESC',
-                (sn,))
+            results = []
+            for sn in sorted(all_sns):
+                # Full history for this SN from both tables
+                regs = fetchall(db,
+                    'SELECT timestamp, olt, onu_iface AS port, '
+                    '       onu_type, vlan, operator, \'registration\' AS event_type '
+                    'FROM registrations WHERE sn=? ORDER BY timestamp DESC',
+                    (sn,))
+                migs = fetchall(db,
+                    'SELECT timestamp, target_olt AS olt, target_port AS port, '
+                    '       source_olt, source_port, operator, notes, '
+                    '       \'migration\' AS event_type '
+                    'FROM migrations WHERE sn=? ORDER BY timestamp DESC',
+                    (sn,))
 
-            history = sorted(
-                [dict(r) for r in regs] + [dict(m) for m in migs],
-                key=lambda e: e['timestamp'], reverse=True
-            )
+                history = sorted(
+                    [dict(r) for r in regs] + [dict(m) for m in migs],
+                    key=lambda e: e['timestamp'], reverse=True
+                )
 
-            if not history:
-                continue
+                if not history:
+                    continue
 
-            latest = history[0]
-            results.append({
-                'sn':         sn,
-                'last_olt':   latest['olt'],
-                'last_port':  latest['port'],
-                'last_event': latest['event_type'],
-                'last_ts':    latest['timestamp'],
-                'history':    history,
-            })
+                latest = history[0]
+                results.append({
+                    'sn':         sn,
+                    'last_olt':   latest['olt'],
+                    'last_port':  latest['port'],
+                    'last_event': latest['event_type'],
+                    'last_ts':    latest['timestamp'],
+                    'history':    history,
+                })
 
-        db.close()
 
         # Sort by last event time descending
         results.sort(key=lambda r: r['last_ts'], reverse=True)

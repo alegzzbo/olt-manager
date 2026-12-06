@@ -14,8 +14,7 @@ Supported vendors:
   custom  — user-defined login sequence and command templates
 """
 from __future__ import annotations
-from db import (load_settings, load_settings_with_version, settings_version,
-                invalidate_settings_cache as _inv_settings)
+from db import load_settings, load_settings_with_version, settings_version
 from connection_manager import cm
 import logging
 import threading as _threading

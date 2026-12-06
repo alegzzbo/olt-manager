@@ -311,8 +311,8 @@ def _pick(labels: dict, names: str) -> str:
 
 def _find_ids(olt: str, port: str) -> list[int]:
     with db_conn() as c:
-        rows = fetchall(c, f"SELECT id, port FROM incidents WHERE olt=? AND scope!='rca' "
-                           f"AND status IN (?,?,?)", (olt, *DEDUP))
+        rows = fetchall(c, "SELECT id, port FROM incidents WHERE olt=? AND scope!='rca' "
+                           "AND status IN (?,?,?)", (olt, *DEDUP))
     return [r['id'] for r in rows if not port or r['port'] in ('', port)]
 
 

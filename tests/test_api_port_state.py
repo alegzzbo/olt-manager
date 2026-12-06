@@ -1,3 +1,4 @@
+import tests  # noqa: F401  (герметичная среда: tests/__init__.py)
 import importlib.machinery
 import importlib.util
 import os

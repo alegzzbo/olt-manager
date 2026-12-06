@@ -21,10 +21,10 @@ backlog        = 64
 # copy_onu (bulk transfer) can take several minutes.
 timeout        = 600
 
-# Allow large file uploads (Telegram JSON export can be 100MB+)
-limit_request_line       = 0        # unlimited request line
+# Лимиты заголовков HTTP (размер тела задаётся в app.py: 2 МБ, импорт Telegram — 256 МБ после входа)
+limit_request_line       = 8190     # максимум gunicorn; 0 = без лимита (DoS)
 limit_request_fields     = 200
-limit_request_field_size = 0        # unlimited header size
+limit_request_field_size = 8190     # размер одного заголовка; 0 = без лимита (DoS)
 keepalive      = 5
 graceful_timeout = 30
 

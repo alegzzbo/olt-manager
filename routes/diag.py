@@ -20,7 +20,7 @@ try:
     from app import safe_error
 except ImportError:
     def safe_error(e): return str(e)
-from olt_driver import olt_run, olt_run_write, get_olt_config, cmd as vcmd, onu_to_vport
+from olt_driver import olt_run, olt_run_write, get_olt_config, cmd as vcmd
 from connection_manager import OltUnreachable
 from parsers import (
     parse_onu_detail_info, parse_signals, parse_mac_table,
@@ -227,7 +227,7 @@ def port_delete_onu():
 
         from logger import get_current_user, audit
         user = get_current_user()
-        detail = f'clear_all' if clear_all else f'onu_nums={onu_nums}'
+        detail = 'clear_all' if clear_all else f'onu_nums={onu_nums}'
         audit(user, 'delete_onu', olt_name, f'port={olt_port} {detail}')
 
         if clear_all:
@@ -620,8 +620,13 @@ def apply_cfg():
         return jsonify({'error': 'olt and onu_addr required'}), 400
     if not iface_lines and not vport_lines and not pon_mng_lines:
         return jsonify({'error': 'Нет команд для применения'}), 400
-    if any('\x00' in ln for ln in (*iface_lines, *vport_lines, *pon_mng_lines)):
-        return jsonify({'error': 'Недопустимый символ в командах'}), 400
+    try:        # управляющие символы и команды управления устройством (reload, username, ...)
+        from cli_safe import check_cli_line
+        iface_lines   = [check_cli_line(l, 'iface_cmds')   for l in iface_lines]
+        vport_lines   = [check_cli_line(l, 'vport_cmds')   for l in vport_lines]
+        pon_mng_lines = [check_cli_line(l, 'pon_mng_cmds') for l in pon_mng_lines]
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
     try:
         vport_idx = _parse_vport_idx(d.get('vport_idx'))
     except (TypeError, ValueError):
@@ -1046,7 +1051,7 @@ def search_by_sn():
     if not sn_raw:
         return jsonify({'error': 'sn required'}), 400
     try:
-        from validators import safe_sn, safe_onu_iface
+        from validators import safe_sn
         sn = safe_sn(sn_raw)
     except ValueError as e:
         return jsonify({'error': str(e)}), 400

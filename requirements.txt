@@ -1,11 +1,11 @@
-flask>=3.0.0
-flask-socketio>=5.3.6
-werkzeug>=3.0.0
-telnetlib3>=2.0.0
-gufo-snmp>=0.12.0
-mac-vendor-lookup>=0.1.12
+flask>=3.0.0,<4
+flask-socketio>=5.3.6,<6
+werkzeug>=3.0.0,<4
+telnetlib3>=2.0.0,<6
+gufo-snmp>=0.12.0,<1
+mac-vendor-lookup>=0.1.12,<1
 # MariaDB/MySQL support (optional — only needed if db.type = 'mariadb')
-pymysql>=1.1.0
-cryptography>=41.0
-requests
-zabbix-utils>=2.0.0
+pymysql>=1.1.0,<2
+cryptography>=41.0,<52
+requests>=2.31,<3
+zabbix-utils>=2.0.0,<3

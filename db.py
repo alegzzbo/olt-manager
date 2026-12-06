@@ -13,6 +13,9 @@ import os
 import sqlite3
 from contextlib import contextmanager
 
+from envutil import load_dotenv
+load_dotenv()
+
 from config import (
     DB_HOST, DB_NAME, DB_PASSWORD, DB_PATH,
     DB_PORT, DB_TYPE, DB_USER, DEFAULT_SETTINGS,
@@ -173,6 +176,19 @@ def upsert_sql(table: str, cols: list[str], conflict_col: str,
     updates = ', '.join(f'`{c}`=excluded.`{c}`' for c in update_cols)
     return (f'INSERT INTO {table} ({col_list}) VALUES ({placeholders}) '
             f'ON CONFLICT(`{conflict_col}`) DO UPDATE SET {updates}')
+
+
+def fetchall_in(conn, sql: str, values, chunk: int = 500) -> list:
+    """fetchall для `... IN ({ph}) ...` по любому числу значений.
+
+    sql содержит маркер `{ph}`; значения режутся на пачки, чтобы не упереться в лимит
+    переменных SQLite (999 в старых сборках) и max_allowed_packet MariaDB."""
+    vals = list(values)
+    out: list = []
+    for i in range(0, len(vals), chunk):
+        part = vals[i:i + chunk]
+        out.extend(fetchall(conn, sql.replace('{ph}', ','.join('?' * len(part))), part))
+    return out
 
 
 def fetchall(conn, sql: str, params=()) -> list[dict]:
@@ -882,18 +898,10 @@ def _load_settings_from_db() -> dict:
 
 def _save_settings_kv(s: dict) -> None:
     """Write settings as individual key/value rows (encrypts sensitive fields)."""
-    # Encrypt sensitive fields before storing
-    try:
-        from crypto import encrypt_settings
-        s = encrypt_settings(s)
-        # Verify encryption happened
-        pw = s.get('olt_credentials', {}).get('password', '')
-        if pw and not pw.startswith('enc:'):
-            log.warning('settings: olt_credentials.password NOT encrypted after encrypt_settings!')
-        elif pw:
-            log.debug('settings: passwords encrypted OK')
-    except Exception as e:
-        log.warning(f'settings encrypt failed: {e}')
+    # Encrypt sensitive fields before storing. Fail-closed: при недоступном шифровании
+    # CryptoUnavailable прерывает сохранение, пароли не пишутся открытым текстом.
+    from crypto import encrypt_settings
+    s = encrypt_settings(s, strict=True)
 
     with db_conn() as conn:
         # Remove legacy blob if exists
@@ -944,16 +952,36 @@ def save_settings(s: dict) -> None:
 
 # ─── USERS (stored in app_users table) ───────────────────────────────────────
 
+_USERS_TTL = 3.0           # сек; load_users() вызывается на каждый запрос (проверка сессии)
+_users_cache: tuple[float, dict] | None = None
+_users_cache_lock = _threading.Lock()
+
+
+def _invalidate_users_cache() -> None:
+    global _users_cache
+    with _users_cache_lock:
+        _users_cache = None
+
+
 def load_users() -> dict:
+    global _users_cache
+    now = _time.monotonic()
+    with _users_cache_lock:
+        c = _users_cache
+    if c and now - c[0] < _USERS_TTL:
+        return copy.deepcopy(c[1])
     try:
         with db_conn() as conn:
             rows = fetchall(conn, 'SELECT username, password, role, prefs FROM app_users')
         if rows:
-            return {r['username']: {
+            users = {r['username']: {
                         'password': r['password'],
                         'role':     r['role'],
                         'prefs':    json.loads(r.get('prefs') or '{}')
                     } for r in rows}
+            with _users_cache_lock:
+                _users_cache = (now, copy.deepcopy(users))
+            return users
     except Exception as e:
         # fail closed: при ошибке БД НЕ подставляем admin/admin
         log.error(f'load_users DB error: {e}')
@@ -971,6 +999,7 @@ def load_users() -> dict:
 
 def save_users(users: dict) -> None:
     """Upsert users via upsert_sql() — works on both SQLite and MariaDB."""
+    _invalidate_users_cache()
     with db_conn() as conn:
         # Remove users no longer in the dict
         if users:
@@ -983,6 +1012,7 @@ def save_users(users: dict) -> None:
         for username, u in users.items():
             prefs_str = json.dumps(u.get('prefs', {}), ensure_ascii=False)
             execute(conn, sql, (username, u['password'], u.get('role', 'user'), prefs_str))
+    _invalidate_users_cache()      # и после коммита: параллельное чтение могло закэшировать старое
 
 
 def get_user_pref(username: str, key: str, default=None):
@@ -1007,6 +1037,7 @@ def set_user_pref(username: str, key: str, value) -> None:
             execute(conn,
                 'UPDATE app_users SET prefs=? WHERE username=?',
                 (json.dumps(prefs, ensure_ascii=False), username))
+        _invalidate_users_cache()
     except Exception as e:
         log.warning(f'set_user_pref error: {e}')
 

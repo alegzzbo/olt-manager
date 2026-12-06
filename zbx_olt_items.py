@@ -8,7 +8,7 @@ Usage:
     python3 zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --search onu
     python3 zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --search online --limit 100
 """
-import argparse, sys, json, re
+import argparse, sys, re
 from datetime import datetime
 
 

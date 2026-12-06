@@ -20,6 +20,8 @@ import errno
 
 import telnetlib3
 from parsers import check_write_reply, OltOutputError
+from cli_safe import assert_safe_cmd
+from timeutil import utcnow
 
 log = logging.getLogger(__name__)
 
@@ -123,7 +125,7 @@ class BrasClient:
 
     async def _read_until(self, expected: str, timeout: float = 30) -> str:
         buf = ''
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         idle_loops = 0
         while expected not in buf:
@@ -163,7 +165,7 @@ class BrasClient:
             self._fail_count = 0
             self._last_ok = _monotime.time()
             self._lock = asyncio.Lock()
-            self._ka_task = asyncio.get_event_loop().create_task(self._keepalive())
+            self._ka_task = asyncio.get_running_loop().create_task(self._keepalive())
             log.info(f'BRAS {self.name} connected')
             return True
         except Exception as e:
@@ -196,6 +198,7 @@ class BrasClient:
 
     async def send(self, cmd: str, timeout: float = 60,
                    prompt: str = '#', _retry: bool = False) -> str | None:
+        assert_safe_cmd(cmd)        # CR/LF в значении = вторая команда на оборудовании
         if not self.connected:
             if not await self.reconnect():
                 return None
@@ -401,10 +404,10 @@ class OltSession:
     async def _read_until(self, prompt, timeout):
         buf = b''
         prompt_b = prompt.encode() if isinstance(prompt, str) else prompt
-        deadline = asyncio.get_event_loop().time() + timeout
+        deadline = asyncio.get_running_loop().time() + timeout
         MAX_BUF = 10 * 1024 * 1024
         while True:
-            remaining = deadline - asyncio.get_event_loop().time()
+            remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
                 log.warning(f'OLT {self.host}[{self.index}] prompt {prompt!r} not seen in {timeout}s; '
                             f'tail={buf[-200:]!r}')
@@ -627,6 +630,7 @@ class OltSession:
         self.writer.write(s.encode())
 
     async def send(self, cmd, prompt, timeout, _retry=False, *, checked=False):
+        assert_safe_cmd(cmd)
         if checked and (not self.connected or not self._is_socket_alive() or self.reader.at_eof()):
             raise ConnectionError('Соединение с OLT потеряно во время записи')
         # Pre-check: validate socket health
@@ -1277,6 +1281,8 @@ class ConnectionManager:
                 username_prompt: str = 'Username:',
                 password_prompt: str = 'Password:',
                 shell_prompt: str = '#', *, checked: bool = False) -> list[str]:
+        for c in commands:          # до подключения: ни одна команда не должна нести CR/LF/NUL
+            assert_safe_cmd(c)
         total_t = timeout * max(len(commands), 1) + 30
         return self._submit(
             self._olt_run_async(host, user, pw, commands, timeout,
@@ -1345,7 +1351,7 @@ class ConnectionManager:
             with self._rogue_lock:
                 self._rogue[olt['name']] = {
                     'rogues': rogues,
-                    'checked_at': datetime.datetime.utcnow().isoformat(),
+                    'checked_at': utcnow().isoformat(),
                 }
         except Exception as e:
             with self._rogue_lock:
@@ -1382,7 +1388,7 @@ class ConnectionManager:
                 with self._rogue_lock:
                     self._rogue[t['name']] = {
                         'rogues': rogues,
-                        'checked_at': datetime.datetime.utcnow().isoformat(),
+                        'checked_at': utcnow().isoformat(),
                     }
             except Exception as e:
                 with self._rogue_lock:
@@ -1465,7 +1471,7 @@ class ConnectionManager:
                 with self._rogue_lock:
                     self._rogue[t['name']] = {
                         'rogues': [], 'error': str(e)[:200],
-                        'checked_at': datetime.datetime.utcnow().isoformat(),
+                        'checked_at': utcnow().isoformat(),
                         'source': source, 'host': t.get('host', ''),
                     }
                 _uncfg_cache_save(t['name'], [])
@@ -1481,7 +1487,7 @@ class ConnectionManager:
                         del self._rogue[k]
                 self._rogue[t['name']] = {
                     'rogues':     onus,
-                    'checked_at': datetime.datetime.utcnow().isoformat(),
+                    'checked_at': utcnow().isoformat(),
                     'source':     'snmp',
                     'host':       host,
                 }
@@ -1541,7 +1547,7 @@ class ConnectionManager:
 
     def load_uncfg_cache(self) -> None:
         try:
-            from db import get_db, fetchall, load_settings
+            from db import db_conn, fetchall, load_settings
             settings = load_settings()
             interval = settings.get('rogue_check_interval', 300)
             ttl_seconds = interval * 2
@@ -1549,14 +1555,13 @@ class ConnectionManager:
             # datetime("now", ?) is a SQLite-only function and raises a SQL
             # error on MariaDB — compute the cutoff timestamp in Python
             # instead so the comparison works on both backends.
-            cutoff = (datetime.datetime.utcnow()
+            cutoff = (utcnow()
                       - datetime.timedelta(seconds=ttl_seconds)).isoformat(sep=' ', timespec='seconds')
-            db = get_db()
-            rows = fetchall(db,
-                'SELECT olt_name, sn, port, model, version, seen_at FROM uncfg_cache '
-                'WHERE seen_at >= ?',
-                (cutoff,))
-            db.close()
+            with db_conn() as db:
+                rows = fetchall(db,
+                    'SELECT olt_name, sn, port, model, version, seen_at FROM uncfg_cache '
+                    'WHERE seen_at >= ?',
+                    (cutoff,))
 
             by_olt: dict = {}
             for r in rows:
@@ -1673,8 +1678,8 @@ def _uncfg_cache_save(olt_name: str, onus: list) -> None:
         settings = load_settings()
         interval = settings.get('rogue_check_interval', 300)
         ttl_seconds = interval * 2
-        now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
-        cutoff = (datetime.datetime.utcnow()
+        now = utcnow().isoformat(sep=' ', timespec='seconds')
+        cutoff = (utcnow()
                   - datetime.timedelta(seconds=ttl_seconds)).isoformat(sep=' ', timespec='seconds')
         with db_conn() as conn:
             execute(conn,

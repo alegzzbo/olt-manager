@@ -1,5 +1,4 @@
 """Аварии: webhook Alertmanager (/webhook/alertmanager) и UI API (/api/incidents)."""
-import hmac
 import logging
 
 from flask import Blueprint, jsonify, request
@@ -7,6 +6,7 @@ from flask import Blueprint, jsonify, request
 import incidents as inc
 from auth import login_required
 from logger import audit, get_current_user
+from validators import const_eq
 
 log = logging.getLogger(__name__)
 incidents_bp = Blueprint('incidents', __name__)
@@ -21,7 +21,7 @@ def _webhook_auth_ok() -> bool:
         tok = h[7:].strip()
     if not tok:
         return False
-    return any(k.get('enabled', True) and hmac.compare_digest(k['key'], tok)
+    return any(k.get('enabled', True) and const_eq(k.get('key', ''), tok)
                for k in load_settings().get('api_keys', []))
 
 

@@ -4,6 +4,7 @@ import logging
 from os import PathLike
 import re
 from typing import BinaryIO
+from timeutil import utcnow
 
 log = logging.getLogger(__name__)
 
@@ -236,8 +237,7 @@ def save_address_book(db: dict) -> int:
     if not db:
         return 0
     from db import db_conn, executemany, upsert_sql
-    import datetime
-    now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+    now = utcnow().isoformat(sep=' ', timespec='seconds')
     sql = upsert_sql('address_book', ['sn', 'login', 'address', 'updated_at'], 'sn')
     rows = ((sn, login, address, now) for sn, (login, address) in db.items())
     with db_conn() as conn:
@@ -262,12 +262,11 @@ def lookup_address(sn: str) -> dict:
 def lookup_addresses(sns: list) -> dict:
     if not sns:
         return {}
-    from db import db_conn, fetchall
+    from db import db_conn, fetchall_in
     try:
-        placeholders = ','.join('?' * len(sns))
         with db_conn() as conn:
-            rows = fetchall(conn,
-                f'SELECT sn, login, address FROM address_book WHERE sn IN ({placeholders})',
+            rows = fetchall_in(conn,
+                'SELECT sn, login, address FROM address_book WHERE sn IN ({ph})',
                 [s.upper() for s in sns])
         return {r['sn']: {'login': r['login'], 'address': r['address']} for r in rows}
     except Exception:

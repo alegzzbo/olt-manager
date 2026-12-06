@@ -9,10 +9,10 @@ Oxidized integration — /api/oxidized/
 import re
 import hashlib
 import logging
-from datetime import datetime
 from flask import Blueprint, jsonify, request
 from auth import login_required, admin_required
-from db import load_settings, save_settings, invalidate_settings_cache, get_db, db_conn, execute, executemany, fetchall, upsert_sql
+from db import load_settings, save_settings, invalidate_settings_cache, db_conn, execute, executemany, fetchall, fetchall_in, upsert_sql
+from timeutil import utcnow
 
 log = logging.getLogger(__name__)
 
@@ -34,24 +34,9 @@ def _get_cfg() -> dict:
 
 
 def _validate_url(url: str) -> None:
-    """Block requests to localhost/link-local/metadata endpoints (SSRF prevention)."""
-    from urllib.parse import urlparse
-    import ipaddress
-    parsed = urlparse(url)
-    hostname = parsed.hostname or ''
-    if hostname.lower() in ('localhost', '127.0.0.1', '::1', '0.0.0.0'):
-        raise ValueError(f'SSRF blocked: {hostname}')
-    try:
-        addr = ipaddress.ip_address(hostname)
-        if addr.is_loopback or addr.is_link_local:
-            raise ValueError(f'SSRF blocked: {addr}')
-        # Block AWS/cloud metadata endpoint
-        if str(addr) == '169.254.169.254':
-            raise ValueError('SSRF blocked: metadata endpoint')
-    except ValueError as ve:
-        if 'SSRF' in str(ve):
-            raise
-        # hostname is not an IP — that's fine, it's a domain name
+    """SSRF: только http(s); loopback/link-local/metadata (в т.ч. через DNS и числовые формы) запрещены."""
+    from urlguard import validate_url
+    validate_url(url)
 
 
 def _oxidized_get(url: str, path: str, timeout: int = 30):
@@ -59,7 +44,9 @@ def _oxidized_get(url: str, path: str, timeout: int = 30):
     import requests
     full = url.rstrip('/') + path
     _validate_url(full)
-    r = requests.get(full, timeout=timeout)
+    r = requests.get(full, timeout=timeout, allow_redirects=False)
+    if 300 <= r.status_code < 400:      # редирект мог бы уйти на внутренний адрес
+        raise ValueError(f'Oxidized: редирект ({r.status_code}) заблокирован')
     r.raise_for_status()
     return r
 
@@ -71,7 +58,7 @@ def _parse_config(config_text: str, olt_name: str, olt_ip: str) -> list[dict]:
     """
     onus = []
     current_olt_port = None
-    now = datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+    now = utcnow().isoformat(sep=' ', timespec='seconds')
 
     from olt_driver import iface_to_c320
     for line in config_text.splitlines():
@@ -104,7 +91,7 @@ def _parse_config(config_text: str, olt_name: str, olt_ip: str) -> list[dict]:
 
 def _get_marker(text: str) -> str:
     """MD5 hash of config text — used when mtime is unavailable."""
-    return hashlib.md5(text.encode('utf-8')).hexdigest()
+    return hashlib.md5(text.encode('utf-8'), usedforsecurity=False).hexdigest()
 
 
 def _nn(s: str) -> str:
@@ -191,10 +178,9 @@ def sync():
         return jsonify({'error': f'Ошибка подключения к Oxidized: {e}'}), 500
 
     # Load existing sync markers
-    db = get_db()
-    sync_rows = fetchall(db, 'SELECT olt_name, marker FROM oxidized_sync')
-    markers = {r['olt_name']: r['marker'] for r in sync_rows}
-    db.close()
+    with db_conn() as db:
+        sync_rows = fetchall(db, 'SELECT olt_name, marker FROM oxidized_sync')
+        markers = {r['olt_name']: r['marker'] for r in sync_rows}
 
     updated = skipped = errors = 0
     details = []
@@ -228,7 +214,7 @@ def sync():
         if not should_update:
             skipped += 1
             # Still update synced_at so status shows current time
-            now_str = datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+            now_str = utcnow().isoformat(sep=' ', timespec='seconds')
             with db_conn() as conn:
                 execute(conn,
                     upsert_sql('oxidized_sync', ['olt_name', 'marker', 'synced_at'], 'olt_name'),
@@ -268,7 +254,7 @@ def sync():
                 with db_conn() as conn:
                     execute(conn,
                         upsert_sql('oxidized_sync', ['olt_name', 'marker', 'synced_at'], 'olt_name'),
-                        (name, new_marker, datetime.utcnow().isoformat(sep=' ', timespec='seconds')))
+                        (name, new_marker, utcnow().isoformat(sep=' ', timespec='seconds')))
                 continue
 
         # Parse and store ONUs
@@ -283,7 +269,7 @@ def sync():
                 log.info(f'  {name}: saved {len(profiles)} profiles to DB')
         except Exception as pe:
             log.warning(f'  {name}: profile parse error: {pe}')
-        now_str = datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+        now_str = utcnow().isoformat(sep=' ', timespec='seconds')
         try:
             with db_conn() as conn:
                 cnt = _update_cache_for_olt(conn, name, olt_ip, onus)
@@ -327,10 +313,9 @@ def _do_sync(force: bool = False) -> None:
         nodes_r.raise_for_status()
         nodes = nodes_r.json()
 
-        db = get_db()
-        markers = {r['olt_name']: r['marker']
-                   for r in fetchall(db, 'SELECT olt_name, marker FROM oxidized_sync')}
-        db.close()
+        with db_conn() as db:
+            markers = {r['olt_name']: r['marker']
+                       for r in fetchall(db, 'SELECT olt_name, marker FROM oxidized_sync')}
 
         for node in nodes:
             if node.get('model') not in models:
@@ -379,7 +364,7 @@ def _do_sync(force: bool = False) -> None:
                             upsert_sql('oxidized_node_names',
                                        ['oxd_name', 'hostname', 'ip', 'updated_at'], 'oxd_name'),
                             (name, hostname, node_ip,
-                             datetime.utcnow().isoformat(sep=' ', timespec='seconds')))
+                             utcnow().isoformat(sep=' ', timespec='seconds')))
                 except Exception as he:
                     log.debug(f'oxidized_node_names save {name}: {he}')
             # Parse and save profiles
@@ -390,7 +375,7 @@ def _do_sync(force: bool = False) -> None:
                     save_profiles_to_db(name, profiles)
             except Exception as pe:
                 log.warning(f'  {name}: profile parse error: {pe}')
-            now_str = datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+            now_str = utcnow().isoformat(sep=' ', timespec='seconds')
 
             with db_conn() as conn:
                 execute(conn, 'DELETE FROM oxidized_cache WHERE olt_name=?', (name,))
@@ -420,10 +405,9 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
     """
     try:
         # Load hostname→ip map from DB (populated during config fetch)
-        from db import fetchall as _fall, get_db as _gdb
-        _db = _gdb()
-        node_rows = _fall(_db, 'SELECT oxd_name, hostname, ip FROM oxidized_node_names')
-        _db.close()
+        from db import fetchall as _fall
+        with db_conn() as _db:
+            node_rows = _fall(_db, 'SELECT oxd_name, hostname, ip FROM oxidized_node_names')
         # oxd_name → {hostname, ip}
         node_info = {r['oxd_name']: {'hostname': r['hostname'], 'ip': r['ip']}
                      for r in node_rows}
@@ -541,11 +525,10 @@ def search():
     settings = load_settings()
 
     try:
-        db = get_db()
-        rows = fetchall(db,
-            'SELECT * FROM oxidized_cache WHERE sn LIKE ? ORDER BY olt_name, onu_iface',
-            (f'%{q}%',))
-        db.close()
+        with db_conn() as db:
+            rows = fetchall(db,
+                'SELECT * FROM oxidized_cache WHERE sn LIKE ? ORDER BY olt_name, onu_iface',
+                (f'%{q}%',))
 
         results = []
         for r in rows:
@@ -572,27 +555,24 @@ def duplicates():
     Returns: list of {sn, count, locations: [{olt_name, olt_ip, onu_iface}]}
     """
     try:
-        db = get_db()
-        # SNs that appear more than once (same or different OLT)
-        dup_sns = fetchall(db,
-            'SELECT sn, COUNT(DISTINCT olt_name) AS olt_count, COUNT(*) AS total '
-            'FROM oxidized_cache '
-            'GROUP BY sn '
-            'HAVING total > 1 '
-            'ORDER BY olt_count DESC, total DESC, sn')
+        with db_conn() as db:
+            # SNs that appear more than once (same or different OLT)
+            dup_sns = fetchall(db,
+                'SELECT sn, COUNT(DISTINCT olt_name) AS olt_count, COUNT(*) AS total '
+                'FROM oxidized_cache '
+                'GROUP BY sn '
+                'HAVING total > 1 '
+                'ORDER BY olt_count DESC, total DESC, sn')
 
-        if not dup_sns:
-            db.close()
-            return jsonify({'duplicates': [], 'total': 0})
+            if not dup_sns:
+                return jsonify({'duplicates': [], 'total': 0})
 
-        # Single query for all locations instead of N+1
-        dup_sn_set = tuple(r['sn'] for r in dup_sns)
-        placeholders = ','.join('?' * len(dup_sn_set))
-        all_locs = fetchall(db,
-            f'SELECT olt_name, olt_ip, onu_iface, onu_type, updated_at, sn '
-            f'FROM oxidized_cache WHERE sn IN ({placeholders}) ORDER BY sn, olt_name',
-            list(dup_sn_set))
-        db.close()
+            # Single query for all locations instead of N+1
+            dup_sn_set = tuple(r['sn'] for r in dup_sns)
+            all_locs = fetchall_in(db,
+                'SELECT olt_name, olt_ip, onu_iface, onu_type, updated_at, sn '
+                'FROM oxidized_cache WHERE sn IN ({ph}) ORDER BY sn, olt_name',
+                dup_sn_set)
 
         # Group locations by SN
         from collections import defaultdict
@@ -822,41 +802,40 @@ def olt_logins():
     if not olt_name:
         return jsonify({'error': 'olt required'}), 400
     try:
-        db   = get_db()
-        rows = fetchall(db,
-            'SELECT DISTINCT sn FROM oxidized_cache WHERE olt_name=? ORDER BY sn',
-            (olt_name,))
-        sns  = [r['sn'] for r in rows]
-        if not sns:
-            return jsonify({'logins': [], 'total': 0, 'found': 0, 'olt': olt_name})
+        with db_conn() as db:
+            rows = fetchall(db,
+                'SELECT DISTINCT sn FROM oxidized_cache WHERE olt_name=? ORDER BY sn',
+                (olt_name,))
+            sns  = [r['sn'] for r in rows]
+            if not sns:
+                return jsonify({'logins': [], 'total': 0, 'found': 0, 'olt': olt_name})
 
-        upper_sns = [s.upper() for s in sns]
-        # Split into chunks to avoid huge IN clauses (SQLite limit ~999)
-        def _chunks(lst, n):
-            for i in range(0, len(lst), n):
-                yield lst[i:i+n]
+            upper_sns = [s.upper() for s in sns]
+            # Split into chunks to avoid huge IN clauses (SQLite limit ~999)
+            def _chunks(lst, n):
+                for i in range(0, len(lst), n):
+                    yield lst[i:i+n]
 
-        # address_book and esb_cache — chunked to stay within SQLite IN limit
-        addr_map, esb_map = {}, {}
-        for chunk in _chunks(upper_sns, 200):
-            ph = ','.join('?' * len(chunk))
-            for r in fetchall(db,
-                    f'SELECT sn, login FROM address_book '
-                    f'WHERE UPPER(sn) IN ({ph}) AND login != ""', chunk):
-                addr_map[r['sn'].upper()] = r['login']
-            for r in fetchall(db,
-                    f'SELECT sn, login FROM esb_cache '
-                    f'WHERE UPPER(sn) IN ({ph}) AND sn IS NOT NULL', chunk):
-                if r['sn'] and r['login']:
-                    esb_map[r['sn'].upper()] = r['login']
+            # address_book and esb_cache — chunked to stay within SQLite IN limit
+            addr_map, esb_map = {}, {}
+            for chunk in _chunks(upper_sns, 200):
+                ph = ','.join('?' * len(chunk))
+                for r in fetchall(db,
+                        f'SELECT sn, login FROM address_book '
+                        f'WHERE UPPER(sn) IN ({ph}) AND login != ""', chunk):
+                    addr_map[r['sn'].upper()] = r['login']
+                for r in fetchall(db,
+                        f'SELECT sn, login FROM esb_cache '
+                        f'WHERE UPPER(sn) IN ({ph}) AND sn IS NOT NULL', chunk):
+                    if r['sn'] and r['login']:
+                        esb_map[r['sn'].upper()] = r['login']
 
-        logins = []
-        for sn in sns:
-            login = addr_map.get(sn.upper()) or esb_map.get(sn.upper())
-            if login:
-                logins.append(login)
+            logins = []
+            for sn in sns:
+                login = addr_map.get(sn.upper()) or esb_map.get(sn.upper())
+                if login:
+                    logins.append(login)
 
-        db.close()
         return jsonify({'logins': logins, 'total': len(sns),
                         'found': len(logins), 'olt': olt_name})
     except Exception as e:
@@ -1102,10 +1081,9 @@ def sync_ips_from_oxidized():
         return jsonify({'error': f'Ошибка подключения к Oxidized: {e}'}), 500
 
     # Build oxd_name→{hostname,ip} from DB
-    from db import get_db as _gdb, fetchall as _fall
-    _db = _gdb()
-    node_rows = _fall(_db, 'SELECT oxd_name, hostname, ip FROM oxidized_node_names')
-    _db.close()
+    from db import fetchall as _fall
+    with db_conn() as _db:
+        node_rows = _fall(_db, 'SELECT oxd_name, hostname, ip FROM oxidized_node_names')
     node_info = {r['oxd_name']: {'hostname': r['hostname'], 'ip': r['ip']} for r in node_rows}
 
     # Also use fresh IP from nodes.json
@@ -1163,19 +1141,18 @@ def status():
     """Return cache stats, last sync times, and per-OLT ONU counts."""
     try:
         from config import DB_PATH, DB_TYPE
-        db = get_db()
-        total = fetchall(db, 'SELECT COUNT(*) AS n FROM oxidized_cache')[0]['n']
-        olts  = fetchall(db, 'SELECT COUNT(DISTINCT olt_name) AS n FROM oxidized_cache')[0]['n']
-        dups  = fetchall(db,
-            'SELECT COUNT(*) AS n FROM ('
-            '  SELECT sn FROM oxidized_cache GROUP BY sn HAVING COUNT(DISTINCT olt_name)>1'
-            ') AS dup_sns')[0]['n']
-        syncs = fetchall(db,
-            'SELECT olt_name, synced_at FROM oxidized_sync ORDER BY synced_at DESC LIMIT 50')
-        olt_counts = fetchall(db,
-            'SELECT olt_name, COUNT(*) AS cnt FROM oxidized_cache '
-            'GROUP BY olt_name ORDER BY olt_name')
-        db.close()
+        with db_conn() as db:
+            total = fetchall(db, 'SELECT COUNT(*) AS n FROM oxidized_cache')[0]['n']
+            olts  = fetchall(db, 'SELECT COUNT(DISTINCT olt_name) AS n FROM oxidized_cache')[0]['n']
+            dups  = fetchall(db,
+                'SELECT COUNT(*) AS n FROM ('
+                '  SELECT sn FROM oxidized_cache GROUP BY sn HAVING COUNT(DISTINCT olt_name)>1'
+                ') AS dup_sns')[0]['n']
+            syncs = fetchall(db,
+                'SELECT olt_name, synced_at FROM oxidized_sync ORDER BY synced_at DESC LIMIT 50')
+            olt_counts = fetchall(db,
+                'SELECT olt_name, COUNT(*) AS cnt FROM oxidized_cache '
+                'GROUP BY olt_name ORDER BY olt_name')
         return jsonify({
             'total_onus': total, 'total_olts': olts, 'duplicates': dups,
             'last_syncs':  [dict(r) for r in syncs],

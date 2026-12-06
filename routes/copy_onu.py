@@ -397,7 +397,7 @@ def read():
 
         async def _run(commands, timeout=30):
             """Run olt_run in executor to avoid blocking the event loop."""
-            loop = _asyncio.get_event_loop()
+            loop = _asyncio.get_running_loop()
             return await loop.run_in_executor(
                 None, lambda: olt_run(olt_name, commands, timeout))
 
@@ -473,7 +473,7 @@ def read():
                     [(k, v) for k, v in sn_map.items() if k in allowed_ids], 1):
                 _emit(f'[{i}/{total}] {info["sn"]}...')
                 profile = prof_map.get(onu_id, 'line simple')
-                loop = _asyncio.get_event_loop()
+                loop = _asyncio.get_running_loop()
                 config = await loop.run_in_executor(
                     None, lambda oid=onu_id, inf=info, pr=profile:
                         _get_onu_full_config(olt_name, cfg, olt_port, oid,
@@ -660,7 +660,7 @@ def _start_copy(data, cfg, port_key, cleanup):
 
     async def _run_copy():
         import asyncio
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         async def _run_write(commands, timeout=30):
             return await loop.run_in_executor(

@@ -1,0 +1,404 @@
+import tests  # noqa: F401  (герметичная среда: tests/__init__.py)
+
+import datetime
+import http.server
+import os
+import threading
+import unittest
+import urllib.error
+import warnings
+from unittest.mock import patch
+
+from cryptography.fernet import Fernet
+from flask import Flask
+from werkzeug.security import generate_password_hash
+
+import auth
+import crypto
+import db
+import urlguard
+from cli_safe import UnsafeCommand, assert_safe_cmd, check_cli_line, check_cli_lines
+from timeutil import utcnow
+from validators import (ValidationError, const_eq, parse_copy_write,
+                        parse_reg_register)
+
+
+def _make_app(**env):
+    """Настоящий create_app() без фоновых потоков и БД."""
+    import app as appmod
+    with patch.dict(os.environ, env), \
+         patch('app._do_background_init'), patch('app.threading.Thread'):
+        return appmod.create_app()
+
+
+class CliSafeTests(unittest.TestCase):
+    def test_assert_safe_cmd_rejects_control_chars(self):
+        for bad in ('a\nreload', 'a\rb', 'a\x00', 'a\x1ab', 'a\tb', 'a\xffb', ('x\ny', '#')):
+            with self.assertRaises(UnsafeCommand, msg=repr(bad)):
+                assert_safe_cmd(bad)
+        assert_safe_cmd('show running-config')
+        assert_safe_cmd(('interface gpon-onu_1/1/1:1', '#'))
+
+    def test_denylist_blocks_device_management(self):
+        for bad in ('reload', 'no username admin', 'username x password y', 'exit', '!',
+                    'configure terminal', 'copy running-config tftp://x', 'snmp-server community x',
+                    'interface gpon-olt_1/1/1', 'write erase', 'end', 'enable password x'):
+            with self.assertRaises(UnsafeCommand, msg=bad):
+                check_cli_line(bad)
+
+    def test_default_ui_lines_are_allowed(self):
+        for ok in ('description Иванов', 'service-port 1 vport 1 user-vlan 100 vlan 100',
+                   'port-identification format PPPOE vport 1', 'pppoe-intermediate-agent enable vport 1',
+                   'service INET gemport 1 vlan 100', 'vlan port eth_0/1 mode hybrid def-vlan 100',
+                   'vlan-filter ethuni eth_0/1 pri 0 vlan 100', 'interface eth eth_0/1 speed auto',
+                   'onu-vlan ethuni eth_0/1 up-mode add up-pri 0 up-vlan 100 down-mode untag',
+                   'security-mgmt 1 state enable mode forward protocol web'):
+            self.assertEqual(check_cli_line(ok), ok)
+
+    def test_block_limits(self):
+        self.assertEqual(check_cli_lines('a b\n\n  c d  \r\n'), 'a b\nc d')
+        with self.assertRaises(UnsafeCommand):
+            check_cli_lines('\n'.join(['x'] * 201))
+        with self.assertRaises(UnsafeCommand):
+            check_cli_line('x' * 257)
+
+
+class ValidatorInjectionTests(unittest.TestCase):
+    BASE = {'olt': 'OLT1', 'olt_port': 'gpon-olt_1/1/1', 'sn': 'ZTEGC0000001', 'vlan': '100', 'lead': 1}
+
+    def reg(self, **extra):
+        return parse_reg_register({**self.BASE, **extra})
+
+    def test_good_payload(self):
+        out = self.reg(gem_services=[{'name': 'INET', 'vlan': 100}], eth_vlans={'eth1': '200'},
+                       interface_cmds='description x\nservice-port 1 vport 1 user-vlan 100 vlan 100',
+                       pon_mng_cmds='service INET gemport 1 vlan 100')
+        self.assertEqual(out['gem_services'], [{'name': 'INET', 'vlan': '100'}])
+        self.assertEqual(out['eth_vlans'], {'eth1': '200'})
+        self.assertIn('description x', out['interface_cmds'])
+
+    def test_gem_services_injection(self):
+        for gem in ([{'name': 'INET\nreload', 'vlan': 100}], [{'name': 'INET', 'vlan': '100\nreload'}],
+                    [{'name': 'a b', 'vlan': 100}], [{'name': 'INET', 'vlan': 5000}], 'x', [1]):
+            with self.assertRaises(ValidationError, msg=repr(gem)):
+                self.reg(gem_services=gem)
+
+    def test_eth_vlans_injection(self):
+        for eth in ({'eth1': '10\nreload'}, {'eth1; reload': '10'}, {'eth1': 9999}, [1]):
+            with self.assertRaises(ValidationError, msg=repr(eth)):
+                self.reg(eth_vlans=eth)
+
+    def test_free_form_blocks(self):
+        for field, bad in (('interface_cmds', 'description x\nreload'),
+                           ('pon_mng_cmds', 'username admin password x'),
+                           ('interface_extra', 'exit'), ('pon_mng_extra', 'x\x1ay')):
+            with self.assertRaises(ValidationError, msg=field):
+                self.reg(**{field: bad})
+
+    def test_copy_write_onus(self):
+        base = {'olt': 'OLT1', 'target_port': 'gpon-olt_1/1/1', 'operator': 'o', 'notes': ''}
+        good = {'sn': 'ZTEGC0000001', 'type': 'ZTEG-F660', 'profile': 'line simple',
+                'interface_lines': ['description a'], 'pon_mng_lines': ['service INET gemport 1 vlan 10']}
+        self.assertEqual(parse_copy_write({**base, 'onus': [good]})['onus'][0]['sn'], 'ZTEGC0000001')
+        for patch_ in ({'sn': 'bad sn'}, {'type': 'T\nreload'}, {'profile': 'p\nreload'},
+                       {'interface_lines': ['description a', 'reload']},
+                       {'pon_mng_lines': ['a\nb']}, {'vport_lines': 'x'}):
+            with self.assertRaises(ValidationError, msg=repr(patch_)):
+                parse_copy_write({**base, 'onus': [{**good, **patch_}]})
+
+    def test_connection_manager_rejects_before_connecting(self):
+        from connection_manager import cm
+        with self.assertRaises(UnsafeCommand):
+            cm.olt_run('192.0.2.1', 'u', 'p', ['show version', 'x\nreload'])
+
+    def test_const_eq(self):
+        self.assertTrue(const_eq('abc', 'abc'))
+        self.assertFalse(const_eq('abc', 'abd'))
+        self.assertFalse(const_eq('ключ', 'key'))      # не-ASCII не роняет сравнение
+        self.assertTrue(const_eq('ключ', 'ключ'))
+
+
+class AppSecurityTests(unittest.TestCase):
+    USERS = {'bob': {'password': generate_password_hash('secret123'), 'role': 'user', 'prefs': {}}}
+    XHR = {'X-Requested-With': 'XMLHttpRequest'}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _make_app()
+
+    def setUp(self):
+        auth._login_attempts.clear()
+        self.client = self.app.test_client()
+
+    def login(self, client=None, headers=None, **body):
+        return (client or self.client).post(
+            '/api/auth/login', json=body or {'username': 'bob', 'password': 'secret123'},
+            headers={**self.XHR, **(headers or {})})
+
+    def test_body_limit_before_auth(self):
+        r = self.client.post('/api/auth/login', data=b'x' * (3 * 1024 * 1024),
+                             content_type='application/json')
+        self.assertEqual(r.status_code, 413)
+
+    def test_deeply_nested_json_is_400_not_500(self):
+        r = self.client.post('/api/auth/login', data='[' * 5000 + ']' * 5000,
+                             content_type='application/json', headers=self.XHR)
+        self.assertEqual(r.status_code, 400)
+
+    def test_login_input_hardening(self):
+        with patch('auth.load_users', return_value=self.USERS):
+            self.assertEqual(self.login(username=123, password='x').status_code, 400)
+            self.assertEqual(self.login(username='bob', password=['x']).status_code, 400)
+            self.assertEqual(self.login(username='bob', password='x' * 5000).status_code, 401)
+            self.assertEqual(self.login(username='ghost', password='x').status_code, 401)
+            self.assertEqual(self.login().status_code, 200)
+
+    def test_spoofed_xff_does_not_bypass_login_limit(self):
+        with patch('auth.load_users', return_value=self.USERS):
+            codes = [self.login(username='bob', password='wrong',
+                                headers={'X-Forwarded-For': f'10.0.0.{i}'}).status_code
+                     for i in range(14)]
+        self.assertIn(429, codes)
+
+    def test_trusted_proxy_uses_forwarded_address(self):
+        app = _make_app(OLT_TRUSTED_PROXIES='1')
+        client = app.test_client()
+        with patch('auth.load_users', return_value=self.USERS):
+            codes = [self.login(client=client, username='bob', password='wrong',
+                                headers={'X-Forwarded-For': f'10.0.0.{i}'}).status_code
+                     for i in range(14)]
+        self.assertNotIn(429, codes)       # у каждого клиента за прокси свой счётчик
+
+    def test_deleted_user_loses_session_immediately(self):
+        with patch('auth.load_users', return_value=self.USERS):
+            self.assertEqual(self.login().status_code, 200)
+            self.assertEqual(self.client.get('/api/auth/me').status_code, 200)
+        with patch('auth.load_users', return_value={'other': self.USERS['bob']}):
+            self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+        with patch('auth.load_users', return_value=self.USERS):      # сессия очищена: нужен новый вход
+            self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+
+    def test_db_outage_does_not_wipe_session(self):
+        with patch('auth.load_users', return_value=self.USERS):
+            self.login()
+        with patch('auth.load_users', return_value={}):               # сбой БД: отказ, но без стирания
+            self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+        with patch('auth.load_users', return_value=self.USERS):
+            self.assertEqual(self.client.get('/api/auth/me').status_code, 200)
+
+    def test_role_change_applies_without_relogin(self):
+        with patch('auth.load_users', return_value=self.USERS):
+            self.login()
+        promoted = {'bob': {**self.USERS['bob'], 'role': 'installer'}}
+        with patch('auth.load_users', return_value=promoted):
+            self.client.get('/api/auth/me')
+            with self.client.session_transaction() as s:
+                self.assertEqual(s['role'], 'installer')
+
+    def test_installer_guard_sees_current_role(self):
+        installer = {'bob': {**self.USERS['bob'], 'role': 'installer'}}
+        with patch('auth.load_users', return_value=self.USERS):
+            self.login()
+        with patch('auth.load_users', return_value=installer):
+            self.assertEqual(self.client.get('/api/settings').status_code, 403)
+
+    def test_last_admin_cannot_be_demoted_or_deleted(self):
+        users = {'admin': {**self.USERS['bob'], 'role': 'admin'},
+                 'root2': {**self.USERS['bob'], 'role': 'admin'}}
+        saved = []
+        with patch('auth.load_users', side_effect=lambda: {k: dict(v) for k, v in users.items()}), \
+             patch('auth.save_users', side_effect=saved.append), \
+             patch('auth.audit', create=True):
+            self.login(username='admin', password='secret123')
+            post = lambda **b: self.client.post('/api/auth/users', json=b, headers=self.XHR)
+            self.assertEqual(post(action='delete', username='admin').status_code, 400)   # admin
+            self.assertEqual(post(action='delete', username='root2').status_code, 200)   # есть второй
+            users.pop('root2')
+            self.assertEqual(post(action='change_role', username='admin', role='user').status_code, 400)
+
+
+class ApiKeyTests(unittest.TestCase):
+    def setUp(self):
+        from routes.api_v1 import api_v1
+        app = Flask(__name__)
+        app.secret_key = 't'
+        app.register_blueprint(api_v1)
+        self.client = app.test_client()
+        with self.client.session_transaction() as s:
+            s['user'] = 'adm'
+        self.keys = []
+        self.saved = []
+        self.enterContext(patch('db.load_users', return_value={'adm': {'role': 'admin', 'password': ''}}))
+        self.enterContext(patch('routes.api_v1.load_settings', side_effect=lambda: {'api_keys': list(self.keys)}))
+        self.enterContext(patch('routes.api_v1.save_settings', side_effect=self.saved.append))
+
+    def revoke(self, prefix, **body):
+        return self.client.delete(f'/api/v1/keys/{prefix}', json=body)
+
+    def test_short_prefix_and_ambiguous_match_do_nothing(self):
+        self.keys[:] = [{'name': 'x', 'key': 'aaaaaaaa11'}, {'name': 'y', 'key': 'aaaaaaaa22'}]
+        self.assertEqual(self.revoke('a', action='delete').status_code, 404)
+        self.assertEqual(self.revoke('aaaaaaaa', action='delete').status_code, 409)
+        self.assertEqual(self.saved, [])
+
+    def test_unique_prefix_deletes_exactly_one(self):
+        self.keys[:] = [{'name': 'x', 'key': 'aaaaaaaa11'}, {'name': 'y', 'key': 'aaaaaaaa22'}]
+        self.assertEqual(self.revoke('aaaaaaaa11', action='delete').status_code, 200)
+        self.assertEqual([k['name'] for k in self.saved[-1]['api_keys']], ['y'])
+
+    def test_duplicate_names_and_bad_action(self):
+        self.keys[:] = [{'name': 'n', 'key': 'k1k1k1k1k1'}, {'name': 'n', 'key': 'k2k2k2k2k2'}]
+        self.assertEqual(self.revoke('n').status_code, 409)
+        self.keys[:] = [{'name': 'n', 'key': 'k1k1k1k1k1'}]
+        self.assertEqual(self.revoke('n', action='explode').status_code, 400)
+        self.assertEqual(self.saved, [])
+
+    def test_disable_enable(self):
+        self.keys[:] = [{'name': 'n', 'key': 'k1k1k1k1k1', 'enabled': True}]
+        self.revoke('n')
+        self.assertFalse(self.saved[-1]['api_keys'][0]['enabled'])
+        self.revoke('n', action='enable')
+        self.assertTrue(self.saved[-1]['api_keys'][0]['enabled'])
+
+    def test_create_rejects_duplicate_name(self):
+        self.keys[:] = [{'name': 'n', 'key': 'k1k1k1k1k1'}]
+        r = self.client.post('/api/v1/keys', json={'name': 'n'})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.client.post('/api/v1/keys', json={'name': 5}).status_code, 400)
+
+    def test_non_ascii_api_key_header_is_not_500(self):
+        self.keys[:] = [{'name': 'n', 'key': 'abc', 'role': 'user'}]
+        r = self.client.get('/api/v1/health', headers={'X-API-Key': 'ключ'.encode('utf-8')})
+        self.assertLess(r.status_code, 500)
+
+
+class UrlGuardTests(unittest.TestCase):
+    def test_blocked_targets(self):
+        for url in ('http://127.0.0.1/', 'http://localhost/', 'http://2130706433/', 'http://127.1/',
+                    'http://0.0.0.0/', 'http://[::1]/', 'http://[::ffff:127.0.0.1]/',
+                    'http://169.254.169.254/latest/meta-data', 'file:///etc/passwd', 'ftp://x/', 'http:///x'):
+            with self.assertRaises(ValueError, msg=url):
+                urlguard.validate_url(url)
+
+    def test_private_networks_allowed(self):
+        for url in ('http://10.0.0.5:8888/nodes.json', 'https://192.168.1.10/', 'http://172.16.0.1/'):
+            urlguard.validate_url(url)
+
+    def test_oxidized_helper_uses_guard(self):
+        from routes.oxidized import _oxidized_get
+        with self.assertRaises(ValueError):
+            _oxidized_get('http://127.0.0.1:8888', '/nodes.json')
+
+    def test_redirects_are_not_followed(self):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(302)
+                self.send_header('Location', 'http://169.254.169.254/')
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(('127.0.0.1', 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                urlguard._OPENER.open(f'http://127.0.0.1:{srv.server_port}/', timeout=3)
+            self.assertEqual(cm.exception.code, 302)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_esb_default_url_not_hardcoded(self):
+        from routes import esb
+        self.assertNotIn('webhook', esb._ESB_DEFAULT)
+
+
+class CryptoStrictTests(unittest.TestCase):
+    SETTINGS = {'olts': [{'name': 'o', 'password': 'pw'}], 'api_keys': [{'name': 'k', 'key': 'secretkey'}],
+                '_secret_key': 'sess'}
+
+    def test_fail_closed_without_cipher(self):
+        with patch('crypto._get_fernet', return_value=None):
+            with self.assertRaises(crypto.CryptoUnavailable):
+                crypto.encrypt_settings(self.SETTINGS, strict=True)
+            self.assertEqual(crypto.encrypt_settings(self.SETTINGS)['olts'][0]['password'], 'pw')
+            with patch.dict(os.environ, {'OLT_ALLOW_PLAINTEXT_SECRETS': '1'}):
+                crypto.encrypt_settings(self.SETTINGS, strict=True)
+
+    def test_save_settings_does_not_write_plaintext(self):
+        with patch('crypto._get_fernet', return_value=None), \
+             patch('db.db_conn', side_effect=AssertionError('БД не должна вызываться')):
+            with self.assertRaises(crypto.CryptoUnavailable):
+                db._save_settings_kv(dict(self.SETTINGS))
+
+    def test_api_keys_and_session_secret_are_encrypted(self):
+        with patch('crypto._get_fernet', return_value=Fernet(Fernet.generate_key())):
+            enc = crypto.encrypt_settings(self.SETTINGS, strict=True)
+            self.assertTrue(enc['api_keys'][0]['key'].startswith('enc:'))
+            self.assertTrue(enc['_secret_key'].startswith('enc:'))
+            self.assertEqual(crypto.decrypt_settings(enc), self.SETTINGS)
+
+    def test_invalid_env_key_has_no_db_fallback(self):
+        with patch.dict(os.environ, {'OLT_ENCRYPT_KEY': 'not-a-fernet-key'}), \
+             patch('db.get_db', side_effect=AssertionError('ключ из БД использоваться не должен')):
+            self.assertIsNone(crypto._get_fernet_uncached())
+
+
+class MiscTests(unittest.TestCase):
+    def test_fetchall_in_chunks(self):
+        calls = []
+
+        def fake(conn, sql, params=()):
+            calls.append((sql.count('?'), len(params)))
+            return [{'v': p} for p in params]
+
+        with patch('db.fetchall', side_effect=fake):
+            rows = db.fetchall_in(None, 'SELECT v FROM t WHERE v IN ({ph})', range(1201))
+        self.assertEqual(len(rows), 1201)
+        self.assertEqual(calls, [(500, 500), (500, 500), (201, 201)])
+        with patch('db.fetchall') as f:
+            self.assertEqual(db.fetchall_in(None, 'x {ph}', []), [])
+            f.assert_not_called()
+
+    def test_utcnow_is_naive_utc_without_deprecation(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            now = utcnow()
+        self.assertIsNone(now.tzinfo)
+        delta = abs(now - datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None))
+        self.assertLess(delta.total_seconds(), 5)
+
+    def test_users_cache_invalidated_on_save(self):
+        db._invalidate_users_cache()
+        with db._users_cache_lock:
+            db._users_cache = (db._time.monotonic(), {'ghost': {}})
+        self.assertIn('ghost', db.load_users())
+        db._invalidate_users_cache()
+        self.assertIsNone(db._users_cache)
+
+    def test_load_dotenv_reads_file_without_overwriting_env(self):
+        import tempfile
+        from envutil import load_dotenv
+        with tempfile.NamedTemporaryFile('w', suffix='.env', delete=False, encoding='utf-8') as f:
+            f.write('# comment\n'
+                    'OLT_TEST_DOTENV_A=from_file\n'
+                    'OLT_TEST_DOTENV_B="quoted value"\n'
+                    'export OLT_TEST_DOTENV_C=\'single\'\n'
+                    'OLT_TEST_DOTENV_EMPTY=\n'
+                    'OLT_TEST_DOTENV_EXIST=from_file\n')
+            env_path = f.name
+        try:
+            with patch.dict(os.environ, {'OLT_TEST_DOTENV_EXIST': 'already', 'OLT_SKIP_DOTENV': '0'}):
+                load_dotenv(env_path)
+                self.assertEqual(os.environ.get('OLT_TEST_DOTENV_A'), 'from_file')
+                self.assertEqual(os.environ.get('OLT_TEST_DOTENV_B'), 'quoted value')
+                self.assertEqual(os.environ.get('OLT_TEST_DOTENV_C'), 'single')
+                self.assertNotIn('OLT_TEST_DOTENV_EMPTY', os.environ)
+                self.assertEqual(os.environ.get('OLT_TEST_DOTENV_EXIST'), 'already')
+        finally:
+            os.unlink(env_path)
+
+
+if __name__ == '__main__':
+    unittest.main()

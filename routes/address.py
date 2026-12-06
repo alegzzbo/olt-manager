@@ -9,6 +9,7 @@ try:
 except ImportError:
     def safe_error(e): return str(e)
 from logger import audit, get_current_user
+from timeutil import utcnow
 
 log = logging.getLogger(__name__)
 address_bp = Blueprint('address', __name__, url_prefix='/api/address')
@@ -77,21 +78,18 @@ def autofix_sn():
     if not logins:
         return jsonify({'error': 'Список логинов пуст'}), 400
 
-    from db import db_conn, fetchall, executemany
+    from db import db_conn, fetchall_in, executemany
     from connection_manager import cm
     from routes.bras import enrich_session
     from db import load_settings
-    import datetime
 
     try:
         olts_cfg = load_settings().get('olts', [])
 
         # Lookup current SNs in address book for these logins
-        placeholders = ','.join('?' * len(logins))
         with db_conn() as conn:
-            rows = fetchall(conn,
-                f'SELECT sn, login, address FROM address_book WHERE login IN ({placeholders})',
-                logins)
+            rows = fetchall_in(conn,
+                'SELECT sn, login, address FROM address_book WHERE login IN ({ph})', logins)
         by_login = {r['login']: {'sn': r['sn'], 'address': r['address']} for r in rows}
 
         fixes  = []
@@ -133,7 +131,7 @@ def autofix_sn():
             })
 
         # Apply
-        now   = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+        now   = utcnow().isoformat(sep=' ', timespec='seconds')
         fixed = 0
         from db import upsert_sql
         with db_conn() as conn:
@@ -176,17 +174,14 @@ def autofix_progress():
             from routes.bras import enrich_session
         except ImportError:
             from bras import enrich_session
-        from db import load_settings, db_conn, fetchall, executemany
-        import datetime
+        from db import load_settings, db_conn, fetchall_in, executemany
 
         olts_cfg = load_settings().get('olts', [])
         by_login = {}
         try:
-            ph = ','.join(['?'] * len(logins))
             with db_conn() as conn:
-                rows = fetchall(conn,
-                    'SELECT sn,login,address FROM address_book WHERE login IN (' + ph + ')',
-                    logins)
+                rows = fetchall_in(conn,
+                    'SELECT sn,login,address FROM address_book WHERE login IN ({ph})', logins)
             by_login = {r['login']: {'sn': r['sn'], 'address': r['address']} for r in rows}
         except Exception as e:
             yield _sse({'error': str(e)})
@@ -217,7 +212,7 @@ def autofix_progress():
             yield _sse({'progress': i + 1, 'total': total, 'fixes': len(fixes)})
 
         if not dry_run:
-            now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+            now = utcnow().isoformat(sep=' ', timespec='seconds')
             fixed = 0
             from db import upsert_sql
             with db_conn() as conn:
@@ -272,9 +267,8 @@ def update():
     address = d.get('address', '').strip()
     if not sn:
         return jsonify({'error': 'sn required'}), 400
-    import datetime
     from db import db_conn, execute, upsert_sql
-    now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+    now = utcnow().isoformat(sep=' ', timespec='seconds')
     try:
         with db_conn() as conn:
             execute(conn,

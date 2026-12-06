@@ -15,11 +15,15 @@ import hashlib
 import os
 import threading
 
+from envutil import load_dotenv
+load_dotenv()
+
 from flask import Flask
 from flask_socketio import SocketIO
-from config import SECRET_KEY
+from config import SECRET_KEY as _CONFIG_SECRET
 
 socketio = SocketIO()
+log = __import__('logging').getLogger(__name__)
 
 
 _static_hashes: dict = {}  # cached at startup
@@ -77,7 +81,8 @@ def safe_error(e: Exception) -> str:
     import os
     try:
         from connection_manager import OltUnreachable
-        if isinstance(e, OltUnreachable):
+        from cli_safe import UnsafeCommand
+        if isinstance(e, (OltUnreachable, UnsafeCommand)):
             return str(e)          # понятное сообщение, не прячем
     except ImportError:
         pass
@@ -89,25 +94,30 @@ def safe_error(e: Exception) -> str:
     return 'Внутренняя ошибка сервера'
 
 
+# Значения-заглушки из старых config.py/примеров и env: ключом считаться не могут.
+_PLACEHOLDER_SECRETS = {'', 'olt-mgr-change-me', 'olt-mgr-v4-change-me', 'change-me', 'changeme'}
+
+
 def _get_or_create_secret() -> str:
-    """Load SECRET_KEY from DB or env, generating one if absent."""
+    """SECRET_KEY: env OLT_SECRET → config.SECRET_KEY → ключ в БД (создаётся при первом запуске)."""
     import os, secrets
-    # Env var takes priority (for Docker/production)
-    env_key = os.environ.get('OLT_SECRET', '')
-    if env_key and env_key != 'olt-mgr-v4-change-me':
-        return env_key
-    # Try DB
+    for src, key in (('OLT_SECRET', os.environ.get('OLT_SECRET', '').strip()),
+                     ('config.SECRET_KEY', (_CONFIG_SECRET or '').strip())):
+        if key and key.lower() not in _PLACEHOLDER_SECRETS:
+            return key
     try:
         from db import load_settings, save_settings
         s = load_settings()
         if s.get('_secret_key'):
             return s['_secret_key']
-        # Generate new key
         key = secrets.token_hex(32)
         s['_secret_key'] = key
         save_settings(s)
+        log.info('SECRET_KEY сгенерирован и сохранён в БД (для продакшена задайте OLT_SECRET)')
         return key
-    except Exception:
+    except Exception as e:
+        log.warning(f'SECRET_KEY не удалось сохранить в БД ({e!r}): ключ временный, '
+                    f'сессии сбросятся при перезапуске')
         return secrets.token_hex(32)
 
 
@@ -131,6 +141,21 @@ def create_app() -> Flask:
     # Auto-generate and persist SECRET_KEY so sessions survive restarts
     app.secret_key = _get_or_create_secret()
 
+    # Клиентский IP: X-Forwarded-For принимается только от доверенных прокси.
+    # OLT_TRUSTED_PROXIES = число прокси перед приложением (за nginx — 1; напрямую — 0).
+    # Иначе заголовок подделывается и снимает лимиты запросов и подбора пароля.
+    try:
+        _n_proxies = max(0, int(os.environ.get('OLT_TRUSTED_PROXIES', '0') or 0))
+    except ValueError:
+        _n_proxies = 0
+    if _n_proxies:
+        from werkzeug.middleware.proxy_fix import ProxyFix
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=_n_proxies, x_proto=_n_proxies,
+                                x_host=0, x_port=0, x_prefix=0)
+    if not os.environ.get('OLT_ENCRYPT_KEY', '').strip():
+        log.warning('OLT_ENCRYPT_KEY не задан: ключ шифрования паролей хранится в той же БД, '
+                    'что и шифртекст. Для продакшена задайте OLT_ENCRYPT_KEY.')
+
     app.config['SESSION_COOKIE_HTTPONLY'] = True
     app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
     app.config['TEMPLATES_AUTO_RELOAD'] = True    # index.html changes apply without restart
@@ -140,29 +165,54 @@ def create_app() -> Flask:
     # ZTE C620 naming (gpon_onu-1/1/1:1) → canonical (gpon-onu_1/1/1:1) for every
     # request: JSON body, query string and URL path args. Routes/validators then
     # only ever see the canonical form; conversion back happens at the OLT boundary.
+    # Лимит тела: 2 МБ для всех; импорт Telegram (multipart) — до 256 МБ, но только после входа.
+    # Вызывается первым: лимит должен действовать до любого чтения тела (в т.ч. get_json ниже).
+    _BIG_UPLOAD_PATHS = {'/api/address/import'}
+
+    @app.before_request
+    def _body_limit():
+        from flask import request, session
+        if request.path in _BIG_UPLOAD_PATHS and 'user' in session:
+            request.max_content_length = 256 * 1024 * 1024
+        else:
+            request.max_content_length = 2 * 1024 * 1024
+
+    @app.errorhandler(413)
+    def _too_large(e):
+        from flask import jsonify
+        return jsonify(error='Слишком большой запрос'), 413
+
+    # ZTE C620 naming (gpon_onu-1/1/1:1) → canonical (gpon-onu_1/1/1:1) for every
+    # request: JSON body, query string and URL path args. Routes/validators then
+    # only ever see the canonical form; conversion back happens at the OLT boundary.
     @app.before_request
     def _canon_iface_names():
-        from flask import request
+        from flask import request, jsonify
         from validators import canon_iface
 
-        def walk(o):
+        def walk(o, depth=0):
+            if depth > 64:
+                raise ValueError('json too deep')
             if isinstance(o, str):
                 return canon_iface(o)
             if isinstance(o, list):
                 for i, v in enumerate(o):
-                    o[i] = walk(v)
+                    o[i] = walk(v, depth + 1)
             elif isinstance(o, dict):
                 for k, v in list(o.items()):
-                    o[k] = walk(v)
+                    o[k] = walk(v, depth + 1)
             return o
 
         if request.view_args:
             for k, v in list(request.view_args.items()):
                 request.view_args[k] = canon_iface(v)
         if request.is_json:
-            body = request.get_json(silent=True)
-            if isinstance(body, (dict, list)):
-                walk(body)          # in place — get_json() result is cached
+            try:
+                body = request.get_json(silent=True)
+                if isinstance(body, (dict, list)):
+                    walk(body)          # in place — get_json() result is cached
+            except (RecursionError, ValueError):
+                return jsonify(error='Некорректный JSON'), 400
         if request.args:
             try:
                 args = request.args.copy()
@@ -176,6 +226,8 @@ def create_app() -> Flask:
     @app.before_request
     def _installer_role_guard():
         from flask import request, session, redirect, url_for, jsonify
+        from auth import refresh_session
+        refresh_session()           # удалённый пользователь / смена роли действуют сразу
         if session.get('role') != 'installer':
             return
         path = request.path
@@ -208,7 +260,7 @@ def create_app() -> Flask:
             # API key requests are exempt from rate limit and CSRF
             if _valid_api_key(request.headers.get('X-API-Key')):
                 return
-            ip = request.headers.get('X-Forwarded-For', request.remote_addr or '').split(',')[0].strip()
+            ip = request.remote_addr or ''
             if not check_api_rate_limit(ip):
                 return jsonify({'error': 'Слишком много запросов'}), 429
 
@@ -251,19 +303,7 @@ def create_app() -> Flask:
             response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
         return response
     app.config['PERMANENT_SESSION_LIFETIME'] = __import__('datetime').timedelta(hours=24)
-    app.config['MAX_CONTENT_LENGTH'] = 256 * 1024 * 1024  # 256MB for Telegram JSON import; restrict other endpoints in nginx
-
-    # Warn loudly if default SECRET_KEY is in use (production must set OLT_SECRET)
-    if SECRET_KEY == 'olt-mgr-v4-change-me':
-        import warnings
-        warnings.warn(
-            '\n' + '='*70 +
-            '\n  SECURITY: Default SECRET_KEY is in use!'
-            '\n  Set OLT_SECRET environment variable in production.'
-            '\n  Generate one with: python3 -c "import secrets; print(secrets.token_hex(32))"'
-            '\n' + '='*70,
-            RuntimeWarning, stacklevel=2
-        )
+    app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024    # по умолчанию 2 МБ; import Telegram — см. _body_limit
 
     cm._sio = socketio
 
@@ -379,8 +419,6 @@ def create_app() -> Flask:
 
 
 _init_done = threading.Event()
-
-log = __import__('logging').getLogger(__name__)
 
 def _do_background_init(cm, load_settings):
     """

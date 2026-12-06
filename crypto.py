@@ -18,6 +18,15 @@ log = logging.getLogger(__name__)
 _PREFIX = 'enc:'  # prefix to identify encrypted values
 
 
+class CryptoUnavailable(RuntimeError):
+    """Секреты нельзя сохранить в открытом виде, а шифрование недоступно."""
+
+
+def _allow_plaintext() -> bool:
+    """Только для разработки: OLT_ALLOW_PLAINTEXT_SECRETS=1 разрешает хранить секреты как есть."""
+    return os.environ.get('OLT_ALLOW_PLAINTEXT_SECRETS', '') == '1'
+
+
 _fernet_cache = None
 _fernet_lock = __import__('threading').Lock()
 
@@ -49,7 +58,10 @@ def _get_fernet_uncached():
         try:
             return Fernet(key_b64.encode() if isinstance(key_b64, str) else key_b64)
         except Exception as e:
-            log.error(f'OLT_ENCRYPT_KEY invalid: {e}')
+            # Без отката на ключ из БД: иначе секреты тихо зашифруются другим ключом
+            # и перестанут расшифровываться после исправления OLT_ENCRYPT_KEY.
+            log.error(f'OLT_ENCRYPT_KEY invalid ({e}); шифрование отключено до исправления ключа')
+            return None
 
     # 2. Try key from DB
     try:
@@ -105,34 +117,48 @@ def decrypt_value(value: str) -> str:
         return value
 
 
+def _secret_fields(s: dict):
+    """(контейнер, поле) для каждого секрета в настройках (s — уже копия)."""
+    def fields(container, names):
+        if isinstance(container, dict):
+            for name in names:
+                if container.get(name):
+                    yield container, name
+
+    yield from fields(s.get('olt_credentials'), ('password',))
+    for collection in ('olts', 'bras', 'api_keys'):
+        items = s.get(collection)
+        if isinstance(items, list):
+            for item in items:
+                yield from fields(item, ('key',) if collection == 'api_keys' else ('password',))
+    yield from fields(s.get('zabbix'), ('token', 'api_token'))
+    yield from fields(s.get('oxidized'), ('token',))
+    yield from fields(s.get('incidents'), ('telegram_token', 'vlogs_password'))
+    yield from fields(s, ('_secret_key',))
+
+
 def _transform_settings(s: dict, transform) -> dict:
     """Copy settings and transform all supported secret fields consistently."""
     import copy
     s = copy.deepcopy(s)
-
-    def transform_fields(container, fields):
-        if not isinstance(container, dict):
-            return
-        for field in fields:
-            value = container.get(field)
-            if value:
-                container[field] = transform(value)
-
-    transform_fields(s.get('olt_credentials'), ('password',))
-    for collection in ('olts', 'bras'):
-        items = s.get(collection)
-        if isinstance(items, list):
-            for item in items:
-                transform_fields(item, ('password',))
-    transform_fields(s.get('zabbix'), ('token', 'api_token'))
-    transform_fields(s.get('oxidized'), ('token',))
-    transform_fields(s.get('incidents'), ('telegram_token', 'vlogs_password'))
+    for container, field in list(_secret_fields(s)):
+        container[field] = transform(container[field])
     return s
 
 
-def encrypt_settings(s: dict) -> dict:
-    """Return a copy of settings with sensitive fields encrypted."""
-    return _transform_settings(s, encrypt_value)
+def encrypt_settings(s: dict, strict: bool = False) -> dict:
+    """Return a copy of settings with sensitive fields encrypted.
+
+    strict=True: если хотя бы один секрет остался открытым (нет ключа/библиотеки),
+    CryptoUnavailable — вместо тихой записи пароля в БД открытым текстом."""
+    out = _transform_settings(s, encrypt_value)
+    if strict and not _allow_plaintext():
+        bad = [f for c, f in _secret_fields(out) if not str(c[f]).startswith(_PREFIX)]
+        if bad:
+            raise CryptoUnavailable(
+                'Шифрование недоступно (проверьте OLT_ENCRYPT_KEY и пакет cryptography): '
+                'секреты не сохранены. Для разработки: OLT_ALLOW_PLAINTEXT_SECRETS=1')
+    return out
 
 
 def decrypt_settings(s: dict) -> dict:

@@ -14,6 +14,46 @@ import threading
 auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
 
 
+def client_ip() -> str:
+    """IP клиента. X-Forwarded-For учитывается только через ProxyFix (OLT_TRUSTED_PROXIES)."""
+    return request.remote_addr or ''
+
+
+def refresh_session():
+    """Сверить сессию с БД: удалённый пользователь теряет доступ сразу, смена роли действует
+    без перелогина. Возвращает запись пользователя или None.
+    Пустой ответ БД (сбой) сессию не стирает — запрос просто отклоняется."""
+    name = session.get('user')
+    if not name:
+        return None
+    users = load_users()
+    if not users:
+        return None
+    u = users.get(name)
+    if not u:
+        session.clear()
+        return None
+    if session.get('role') != u.get('role'):
+        session['role'] = u.get('role', 'user')
+    return u
+
+
+def _json_dict() -> dict | None:
+    d = request.get_json(silent=True)
+    return d if isinstance(d, dict) else None
+
+
+_DUMMY_HASH = None
+
+
+def _dummy_check(password: str) -> None:
+    """Выравнивает время ответа для несуществующего логина (защита от перебора имён)."""
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = generate_password_hash('dummy-password')
+    check_password_hash(_DUMMY_HASH, password)
+
+
 # ─── LOGIN RATE LIMITER ───────────────────────────────────────────────────────
 # In-memory: {ip: [timestamp, ...]}  — no Redis needed for a single-instance app
 
@@ -93,7 +133,7 @@ def csrf_protected(f):
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if 'user' not in session:
+        if refresh_session() is None:
             if request.is_json or request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
                 return jsonify({'error': 'Unauthorized', 'login_required': True}), 401
             if request.method == 'GET':
@@ -107,9 +147,9 @@ def login_required(f):
 def admin_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
-        if 'user' not in session:
+        u = refresh_session()
+        if u is None:
             return jsonify({'error': 'Unauthorized'}), 401
-        u = load_users().get(session['user'], {})
         if u.get('role') != 'admin':
             return jsonify({'error': 'Forbidden — требуются права администратора'}), 403
         return f(*args, **kwargs)
@@ -121,7 +161,7 @@ def admin_required(f):
 @auth_bp.post('/login')
 @csrf_protected
 def login():
-    ip = request.headers.get('X-Forwarded-For', request.remote_addr or '').split(',')[0].strip()
+    ip = client_ip()
 
     allowed, retry_after = _check_rate_limit(ip)
     if not allowed:
@@ -129,12 +169,21 @@ def login():
             'error': f'Слишком много попыток входа. Попробуйте через {retry_after} сек.'
         }), 429
 
-    d = request.json or {}
-    username = d.get('username', '').strip()
-    password = d.get('password', '')
+    d = _json_dict()
+    if d is None:
+        return jsonify({'error': 'Некорректный запрос'}), 400
+    username, password = d.get('username', ''), d.get('password', '')
+    if not isinstance(username, str) or not isinstance(password, str):
+        return jsonify({'error': 'Некорректный запрос'}), 400
+    username = username.strip()
+    if len(username) > 128 or len(password) > 1024:      # не хэшировать мегабайты
+        return jsonify({'error': 'Неверный логин или пароль'}), 401
     users = load_users()
     user = users.get(username)
-    if not user or not check_password_hash(user['password'], password):
+    if not user:
+        _dummy_check(password)
+        return jsonify({'error': 'Неверный логин или пароль'}), 401
+    if not check_password_hash(user['password'], password):
         return jsonify({'error': 'Неверный логин или пароль'}), 401
 
     # Successful login — prevent session fixation, clear rate limit
@@ -146,6 +195,10 @@ def login():
     redir = '/installer' if user['role'] == 'installer' else '/'
     return jsonify({'ok': True, 'user': username, 'role': user['role'], 'redirect': redir})
 
+def _admin_count(users: dict) -> int:
+    return sum(1 for u in users.values() if u.get('role') == 'admin')
+
+
 @auth_bp.post('/logout')
 def logout():
     session.clear()
@@ -154,7 +207,7 @@ def logout():
 
 @auth_bp.get('/me')
 def me():
-    if 'user' not in session:
+    if refresh_session() is None:
         return jsonify({'error': 'not logged in'}), 401
     return jsonify({'user': session['user'], 'role': session['role']})
 
@@ -175,13 +228,18 @@ def users_get():
 @admin_required
 @csrf_protected
 def users_post():
-    d = request.json or {}
+    d = _json_dict()
+    if d is None or not isinstance(d.get('username', ''), str):
+        return jsonify({'error': 'Некорректный запрос'}), 400
     action = d.get('action')
     target = d.get('username', '').strip()
-    if not target:
-        return jsonify({'error': 'Пустое имя пользователя'}), 400
+    if not target or len(target) > 128:
+        return jsonify({'error': 'Пустое или слишком длинное имя пользователя'}), 400
+    if not isinstance(d.get('password', ''), str):
+        return jsonify({'error': 'Некорректный пароль'}), 400
 
     users = load_users()
+    me_name = session.get('user')
 
     if action == 'add':
         if target in users:
@@ -189,8 +247,8 @@ def users_post():
         pw = d.get('password', '')
         if not pw:
             return jsonify({'error': 'Пароль обязателен'}), 400
-        if len(pw) < 6:
-            return jsonify({'error': 'Пароль минимум 6 символов'}), 400
+        if len(pw) < 6 or len(pw) > 1024:
+            return jsonify({'error': 'Пароль: от 6 до 1024 символов'}), 400
         users[target] = {
             'password': generate_password_hash(pw),
             #'role': d.get('role', 'user'),
@@ -201,8 +259,8 @@ def users_post():
         if target not in users:
             return jsonify({'error': 'Пользователь не найден'}), 404
         pw = d.get('password', '')
-        if len(pw) < 6:
-            return jsonify({'error': 'Пароль минимум 6 символов'}), 400
+        if len(pw) < 6 or len(pw) > 1024:
+            return jsonify({'error': 'Пароль: от 6 до 1024 символов'}), 400
         users[target]['password'] = generate_password_hash(pw)
 
     elif action == 'change_role':
@@ -213,11 +271,18 @@ def users_post():
         new_role = d.get('role', 'user')
         if new_role not in ('admin', 'user', 'installer'):
             return jsonify({'error': 'Недопустимая роль'}), 400
+        if (users[target].get('role') == 'admin' and new_role != 'admin'
+                and _admin_count(users) <= 1):
+            return jsonify({'error': 'Нельзя снять роль у последнего администратора'}), 400
         users[target]['role'] = new_role
 
     elif action == 'delete':
         if target == 'admin':
             return jsonify({'error': 'Нельзя удалить admin'}), 400
+        if target == me_name:
+            return jsonify({'error': 'Нельзя удалить самого себя'}), 400
+        if users.get(target, {}).get('role') == 'admin' and _admin_count(users) <= 1:
+            return jsonify({'error': 'Нельзя удалить последнего администратора'}), 400
         users.pop(target, None)
 
     else:

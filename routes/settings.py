@@ -6,7 +6,7 @@ try:
     from app import safe_error
 except ImportError:
     def safe_error(e): return str(e)
-from db import load_settings, save_settings, invalidate_settings_cache, get_db, fetchall, test_db_connection
+from db import load_settings, save_settings, invalidate_settings_cache, db_conn, fetchall, test_db_connection
 
 settings_bp = Blueprint('settings', __name__)
 
@@ -156,13 +156,12 @@ def audit_list():
     ws = ('WHERE ' + ' AND '.join(where)) if where else ''
 
     try:
-        db    = get_db()
-        total_row = fetchall(db, f'SELECT COUNT(*) AS n FROM audit_log {ws}', params)
-        total = total_row[0]['n'] if total_row else 0
-        rows  = fetchall(db,
-            f'SELECT * FROM audit_log {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
-            params + [per, (page - 1) * per])
-        db.close()
+        with db_conn() as db:
+            total_row = fetchall(db, f'SELECT COUNT(*) AS n FROM audit_log {ws}', params)
+            total = total_row[0]['n'] if total_row else 0
+            rows  = fetchall(db,
+                f'SELECT * FROM audit_log {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+                params + [per, (page - 1) * per])
         return jsonify({'total': total, 'page': page, 'per_page': per, 'items': rows})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500

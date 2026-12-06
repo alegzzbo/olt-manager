@@ -8,6 +8,8 @@ import urllib.error
 import urllib.parse
 import json
 
+from urlguard import safe_urlopen
+
 from flask import Blueprint, jsonify, request
 from auth import login_required, admin_required
 
@@ -21,6 +23,7 @@ MEM_TTL    = 600    # seconds: in-process cache in front of the DB
 
 import time as _time
 import threading as _threading
+from timeutil import utcnow
 _mem: dict = {}
 _mem_lock = _threading.Lock()
 
@@ -64,7 +67,7 @@ def _cache_get(q: str) -> dict | None:
         if not row:
             return None
         cached_at = (row['cached_at'] if isinstance(row['cached_at'], datetime.datetime) else datetime.datetime.fromisoformat(row['cached_at']))
-        if (datetime.datetime.utcnow() - cached_at).total_seconds() > CACHE_TTL:
+        if (utcnow() - cached_at).total_seconds() > CACHE_TTL:
             return None
         res = json.loads(row['result_json'])
         _mem_set('one', key, res)
@@ -108,13 +111,12 @@ def _cache_set(result: dict) -> None:
     """Store one row keyed by login (PRIMARY KEY); sn indexed separately."""
     try:
         from db import db_conn, execute
-        import datetime
         login = (result.get('User_Name') or '').strip().lower()
         sn    = (result.get('onusn') or '').strip().lower()
         if not login and not sn:
             return
         key = login or sn
-        now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+        now = utcnow().isoformat(sep=' ', timespec='seconds')
         for k in {login, sn}:
             if k:
                 _mem_set('one', k, result)
@@ -145,7 +147,7 @@ def _cache_list_get(q: str) -> list | None:
         if not row:
             return None
         cached_at = (row['cached_at'] if isinstance(row['cached_at'], datetime.datetime) else datetime.datetime.fromisoformat(row['cached_at']))
-        if (datetime.datetime.utcnow() - cached_at).total_seconds() > CACHE_TTL:
+        if (utcnow() - cached_at).total_seconds() > CACHE_TTL:
             return None
         res = json.loads(row['list_json'])
         _mem_set('list', key, res)
@@ -159,9 +161,8 @@ def _cache_list_set(q: str, results: list) -> None:
     """Store list of ESB records under lklogin key."""
     try:
         from db import db_conn, execute
-        import datetime
         key = q.strip().lower()
-        now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+        now = utcnow().isoformat(sep=' ', timespec='seconds')
         _mem_set('list', key, results)
         with db_conn() as conn:
             execute(conn,
@@ -194,11 +195,13 @@ def _get_esb_token() -> str:
         return ''
 
 
-_ESB_DEFAULT = 'https://esb.ccs.ru/webhook/d58bec74-706e-4c5c-9dfa-7923ec91529d'
+# URL webhook содержит секретный токен — в исходниках не хранится.
+# Задаётся в Настройки → ESB → URL или переменной окружения OLT_ESB_URL.
+_ESB_DEFAULT = __import__('os').environ.get('OLT_ESB_URL', '').strip()
 
 
 def _get_esb_base() -> str:
-    """Get ESB base URL from settings, fallback to default."""
+    """Get ESB base URL from settings, fallback to OLT_ESB_URL."""
     try:
         from db import load_settings
         return load_settings().get('esb', {}).get('url', '') or _ESB_DEFAULT
@@ -218,7 +221,7 @@ def _esb_get(path: str, token: str, timeout: int = 10) -> dict | None:
         'Accept': 'application/json',
     })
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with safe_urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
             # Normalize to list
             items = data if isinstance(data, list) else ([data] if data else [])
@@ -514,7 +517,7 @@ def cache_clear():
         with _mem_lock:
             _mem.clear()
         return jsonify({'deleted': True})
-    except Exception as e:
+    except Exception:
         return jsonify({'error': 'Ошибка очистки кэша'}), 500
 
 

@@ -5621,7 +5621,7 @@ async function oxdDeleteAllChecked() {
         `<div style="width:${Math.round((i+1)/oltList.length*100)}%;height:100%;background:var(--ok);border-radius:2px;transition:width .3s"></div></div>`;
     } catch(e) {
       totalFail += items.length;
-      progressEl.innerHTML += `<div style="color:var(--err)">${E(olt)}: ${e.message}</div>`;
+      progressEl.innerHTML += `<div style="color:var(--err)">${E(olt)}: ${E(e.message)}</div>`;
     }
     // Small pause to let UI update
     await new Promise(r => setTimeout(r, 100));
