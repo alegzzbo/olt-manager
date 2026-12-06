@@ -274,7 +274,7 @@ function nav(id, el) {
   document.getElementById('p-'+id)?.classList.add('act');
   el?.classList.add('act');
   if(id === 'users') usersLoad();
-  if(id === 'rogue' || id === 'inc' || id === 'mon') _syncNotifyChecks();
+  if(id === 'rogue' || id === 'inc' || id === 'mon' || id === 'reg') _syncNotifyChecks();
 }
 
 
@@ -5881,15 +5881,31 @@ function _notifyNewUncfg(results) {
 // BAD SIGNAL NOTIFICATION
 // ════════════════════════════════════
 
+function _badSignalNotifyOn() {
+  const v = localStorage.getItem('notify_bad_signal');
+  return v === 'true' || (v === null && _bnOk());
+}
+function _badSignalToastOn() {
+  return localStorage.getItem('notify_bad_signal') !== 'false';
+}
+
+async function badSignalNotifyToggle(cb) {
+  if(cb.checked && !(await _bnEnable())) { cb.checked = false; return; }
+  localStorage.setItem('notify_bad_signal', cb.checked ? 'true' : 'false');
+  toast('Уведомления о плохом сигнале: ' + (cb.checked ? 'включены' : 'выключены'), 'ok', 2500);
+  if(cb.checked) _bn('🔔 Уведомления включены', 'Плохой сигнал (>31 dB)', {tag: 'test-bad-signal'});
+}
+
 function _notifyBadSignal(d) {
+  if(!_badSignalToastOn()) return;
   const atten = d.atten?.toFixed(1) ?? '?';
   const sn    = d.sn ? ` | SN: ${d.sn}` : '';
 
-  // 1. In-app toast (always)
+  // 1. In-app toast
   toast(`⚠️ Плохой сигнал: ${d.olt} ${d.onu} затухание ↓${atten} dB${sn}`, 'err');
 
-  // 2. Системное уведомление через общий слой (HTTPS/разрешение/ошибки — внутри _bn)
-  _bn(`⚠️ Плохой сигнал — ${d.olt}`, `${d.onu}${sn}\nЗатухание ↓ (OLT→ONU): ${atten} dB`, {
+  // 2. Системное уведомление через общий слой (только если включено)
+  if(_badSignalNotifyOn()) _bn(`⚠️ Плохой сигнал — ${d.olt}`, `${d.onu}${sn}\nЗатухание ↓ (OLT→ONU): ${atten} dB`, {
     tag: `bad-signal-${d.onu}`, sticky: true,
     onclick: () => {
       nav('diag', document.querySelector('.ni[onclick*="diag"]'));
@@ -7020,4 +7036,5 @@ function _syncNotifyChecks() {
   set('rogue-notify', _uncfgNotifyOn() && ok);
   set('inc-notify', _incNotifyOn() && ok);
   set('mon-notify', localStorage.getItem('notify_mon') === 'true' && ok);
+  set('reg-bad-signal-notify', _badSignalNotifyOn() && ok);
 }

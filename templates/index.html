@@ -569,7 +569,9 @@
 
 <!-- ═══ REG ═══ -->
 <div class="panel" id="p-reg">
-  <div class="sh"><div class="st">Регистрация ONU</div></div>
+  <div class="sh"><div class="st">Регистрация ONU</div>
+    <label class="chk-row" style="margin-left:auto" title="Уведомления о плохом сигнале (&gt;31 dB) после регистрации (в этом браузере)"><input type="checkbox" id="reg-bad-signal-notify" onchange="badSignalNotifyToggle(this)"> 🔔 плохой сигнал</label>
+  </div>
   <div class="g2">
     <div>
       <div class="card">
