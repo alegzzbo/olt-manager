@@ -19,7 +19,7 @@ import secrets
 from flask import Blueprint, jsonify, request, session, g
 from functools import wraps
 
-from connection_manager import cm
+from connection_manager import cm, OltUnreachable
 from db import load_settings, save_settings, get_db
 from parsers import enrich_session, parse_signals, OltOutputError
 from validators import safe_bras_interface, safe_bras_name, canon_iface, safe_sn, ValidationError
@@ -470,7 +470,7 @@ def v1_onu_action(olt_name, onu_addr):
     ports  = [p.strip() for p in _param('ports').split(',') if p.strip()]
     if not action:
         return err('action query parameter required')
-    from routes.diag import _build_action_cmds, _onu_parts
+    from routes.diag import _build_action_cmds, _onu_parts, _raise_if_error
     from olt_driver import get_olt_config, olt_run_write
     onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
@@ -481,13 +481,18 @@ def v1_onu_action(olt_name, onu_addr):
         cmds = _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports)
         if cmds is None:
             return err(f'Unknown action: {action}')
-        outs = olt_run_write(olt_name, cmds, 30)
+        outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        _raise_if_error(outs)
         try:
             from logger import audit
             audit(getattr(g, 'api_user', 'api'), 'v1_onu_action', olt_name, f'{onu_addr} {action}')
         except Exception:
             pass
         return ok(result='\n'.join(o for o in outs if o))
+    except OltUnreachable as e:
+        return _safe_err(e)          # 503
+    except (OltOutputError, TimeoutError, ConnectionError) as e:
+        return err(f'OLT: {e}', 502)
     except Exception as e:
         return _safe_err(e)
 
@@ -1038,19 +1043,24 @@ def v1_port_action(olt_name):
         return err(f'Unknown action: {action!r}. Allowed: {", ".join(ALLOWED)}')
     try:
         from olt_driver import get_olt_config, olt_run_write
-        from routes.diag import _build_action_cmds
+        from routes.diag import _build_action_cmds, _raise_if_error
         cfg = get_olt_config(olt_name)
         # Port actions use olt_port directly (onu_addr = None, onu_id = None)
         cmds = _build_action_cmds(cfg, action, None, olt_port, None, [])
         if cmds is None:
             return err(f'Action {action!r} not supported for port')
-        outs = olt_run_write(olt_name, cmds, 30)
+        outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        _raise_if_error(outs)
         try:
             from logger import audit
             audit(getattr(g, 'api_user', 'api'), 'v1_port_action', olt_name, f'{olt_port} {action}')
         except Exception:
             pass
         return ok(result='\n'.join(o for o in outs if o))
+    except OltUnreachable as e:
+        return _safe_err(e)          # 503
+    except (OltOutputError, TimeoutError, ConnectionError) as e:
+        return err(f'OLT: {e}', 502)
     except Exception as e:
         return _safe_err(e)
 

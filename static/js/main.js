@@ -2,43 +2,62 @@
 // THEME
 // ════════════════════════════════════
 
+const THEMES = ['dark', 'marine', 'light'];
+
 function themeApply(t) {
-  const theme = t || localStorage.getItem('theme') || 'dark';
-  // Avoid writing to S before it's defined (called very early)
-  //S.theme = theme;
+  const theme = THEMES.includes(t) ? t : 'dark';
   document.documentElement.setAttribute('data-theme', theme);
-  localStorage.setItem('theme', theme);
-  const btn = document.getElementById('btn-theme');
-  if(btn) btn.textContent = theme === 'light' ? '☀️' : '🌙';
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if(meta) meta.content = theme === 'light' ? 'light' : 'dark';
+  try { localStorage.setItem('theme', theme); } catch(e) {}
+  if(typeof S !== 'undefined') S.theme = theme;
+  const el = document.getElementById('btn-theme');
+  if(el) {
+    if(el.tagName === 'SELECT') el.value = theme;
+    else el.textContent = theme === 'light' ? '☀️' : theme === 'marine' ? '🌊' : '🌙';
+  }
 }
 
 // Apply theme immediately from localStorage — before any network request
 // This prevents flash of wrong theme on page load
-(function(){ themeApply(localStorage.getItem('theme') || 'dark'); })();
+(function(){
+  let t = 'dark';
+  try { t = localStorage.getItem('theme') || 'dark'; } catch(e) {}
+  themeApply(t);
+})();
+
+function themeSelect(next) {
+  const theme = THEMES.includes(next) ? next : 'dark';
+  themeApply(theme);
+  POST('/auth/prefs', {key: 'theme', value: theme}).catch(()=>{});
+}
 
 async function themeToggle() {
-  const cur = localStorage.getItem('theme') || 'dark';
-  const next = cur === 'dark' ? 'light' : 'dark';
-  themeApply(next);
-  POST('/auth/prefs', {key: 'theme', value: next}).catch(()=>{});
+  let cur = 'dark';
+  try { cur = localStorage.getItem('theme') || 'dark'; } catch(e) {}
+  const idx = THEMES.indexOf(cur);
+  const next = THEMES[(idx + 1) % THEMES.length];
+  themeSelect(next);
 }
+
+window.addEventListener('storage', e => {
+  if(e.key === 'theme' && e.newValue) themeApply(e.newValue);
+});
 
 async function themeLoad() {
   // Already applied from localStorage — just sync from server in background
   try {
     const d = await GET('/auth/prefs');
-    const serverTheme = d.theme || 'dark';
-    if(serverTheme !== (localStorage.getItem('theme') || 'dark')) {
+    const serverTheme = THEMES.includes(d.theme) ? d.theme : 'dark';
+    let cur = 'dark';
+    try { cur = localStorage.getItem('theme') || 'dark'; } catch(e) {}
+    if(serverTheme !== cur) {
       themeApply(serverTheme);
     }
     // Merge all prefs into S.settings.user_prefs
     if(typeof S !== 'undefined') {
       if(!S.settings) S.settings = {};
       S.settings.user_prefs = d;
-      // Request notification permission if user enabled it
-      if(d.notify_uncfg && 'Notification' in window && Notification.permission === 'default') {
-        Notification.requestPermission();
-      }
       if(typeof _syncNotifyChecks === 'function') _syncNotifyChecks();
     }
   } catch(e) {
@@ -92,7 +111,7 @@ const S = {
     if(document.getElementById(id)) return;
     const el = document.createElement('div');
     el.id = id;
-    el.style.cssText = 'position:fixed;bottom:70px;right:16px;z-index:9999;background:var(--acc);color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.4)';
+    el.style.cssText = 'position:fixed;bottom:70px;right:16px;z-index:9999;background:var(--acc);color:var(--acc-txt, #fff);padding:10px 16px;border-radius:8px;font-size:13px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.4)';
     el.innerHTML = '🔄 Доступно обновление — нажмите для применения';
     el.onclick = () => location.reload();
     document.body.appendChild(el);
@@ -172,11 +191,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     window._sock = sock;
   } catch(e) {
     console.warn('SocketIO init failed:', e);
-  }
-
-  // Request browser notification permission early
-  if('Notification' in window && Notification.permission === 'default') {
-    Notification.requestPermission();
   }
 
   // Add default gem row
@@ -5874,39 +5888,18 @@ function _notifyBadSignal(d) {
   // 1. In-app toast (always)
   toast(`⚠️ Плохой сигнал: ${d.olt} ${d.onu} затухание ↓${atten} dB${sn}`, 'err');
 
-  // 2. Browser notification (if permitted and tab not focused)
-  if('Notification' in window) {
-    if(Notification.permission === 'granted') {
-      _sendBrowserNotification(d, atten, sn);
-    } else if(Notification.permission === 'default') {
-      Notification.requestPermission().then(perm => {
-        if(perm === 'granted') _sendBrowserNotification(d, atten, sn);
-      });
+  // 2. Системное уведомление через общий слой (HTTPS/разрешение/ошибки — внутри _bn)
+  _bn(`⚠️ Плохой сигнал — ${d.olt}`, `${d.onu}${sn}\nЗатухание ↓ (OLT→ONU): ${atten} dB`, {
+    tag: `bad-signal-${d.onu}`, sticky: true,
+    onclick: () => {
+      nav('diag', document.querySelector('.ni[onclick*="diag"]'));
+      document.getElementById('d-olt').value = d.olt;
+      gv2('d-olt-search', d.olt);
+      gv2('d-onu', d.onu);
+      S.diagOlt = d.olt; S.diagOnu = d.onu;
+      toast(`Диагностика: ${d.olt} / ${d.onu}`, 'ok');
     }
-    // 'denied' — only toast
-  }
-}
-
-function _sendBrowserNotification(d, atten, sn) {
-  const title = `⚠️ Плохой сигнал — ${d.olt}`;
-  const body  = `${d.onu}${sn}\nЗатухание ↓ (OLT→ONU): ${atten} dB`;
-  const n = new Notification(title, {
-    body,
-    icon: '/static/favicon.ico',
-    tag:  `bad-signal-${d.onu}`,  // same ONU replaces previous notification
-    requireInteraction: true,     // stays until dismissed
   });
-  // Click → open diag for this ONU
-  n.onclick = () => {
-    window.focus();
-    nav('diag', document.querySelector('.ni[onclick*="diag"]'));
-    document.getElementById('d-olt').value = d.olt;
-    gv2('d-olt-search', d.olt);
-    gv2('d-onu', d.onu);
-    S.diagOlt = d.olt; S.diagOnu = d.onu;
-    toast(`Диагностика: ${d.olt} / ${d.onu}`, 'ok');
-    n.close();
-  };
 }
 
 // ════════════════════════════════════
@@ -6649,7 +6642,12 @@ const _INC_TAG = {mass_dying_gasp:'⚡ Массовый DyingGasp', mass_los:'�
                   uplink_down:'🔌 Аплинк/коммутатор', power_outage:'⚡ Питание узла', olt_ports:'🧩 Много портов OLT', switch_ports:'🧩 Много интерфейсов коммутатора'};
 
 // по умолчанию включено; хранится в этом браузере
-function _incNotifyOn(){ return localStorage.getItem('notify_inc') !== 'false'; }
+// без явного выбора: включено, если разрешение уже выдано (галка и логика совпадают)
+function _incNotifyOn(){        // системное уведомление
+  const v = localStorage.getItem('notify_inc');
+  return v === 'true' || (v === null && _bnOk());
+}
+function _incToastOn(){ return localStorage.getItem('notify_inc') !== 'false'; }   // toast в приложении
 
 async function incNotifyToggle(cb){
   if(cb.checked && !(await _bnEnable())){ cb.checked = false; return; }
@@ -6659,30 +6657,25 @@ async function incNotifyToggle(cb){
 }
 
 async function _incStatusNotify(d){
-  if(!_incNotifyOn() || !d || (d.status !== 'recovered' && d.status !== 'partial')) return;
+  if(!_incToastOn() || !d || (d.status !== 'recovered' && d.status !== 'partial')) return;
   let title = '';
   try{ title = (await GET('/incidents/'+d.id)).title || ''; }catch(e){}
   const rec = d.status === 'recovered';
   const head = (rec ? '✅ Авария #' : '🟡 Авария #') + d.id + (rec ? ' восстановлена' : ' восстанавливается');
   toast(head + (title ? ' — ' + title : ''), rec ? 'ok' : 'warn', 10000);
-  _bn(head, title, {tag: 'incident-'+d.id+'-'+d.status,
+  if(_incNotifyOn()) _bn(head, title, {tag: 'incident-'+d.id+'-'+d.status,
        onclick: () => { nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); }});
 }
 
 function _incNotify(d){
   incLoad();
-  if(!_incNotifyOn()) return;
+  if(!_incToastOn()) return;
   // Браузерное уведомление — всем подключённым пользователям (socket.io broadcast)
   toast('🚨 '+d.text.replace(/\n/g,' · '), 'err', 20000);
-  _bn('🚨 Авария #'+d.id+' — '+(d.olt||'')+' '+(d.port||''), d.text,
+  if(_incNotifyOn()) _bn('🚨 Авария #'+d.id+' — '+(d.olt||'')+' '+(d.port||''), d.text,
       {tag: 'incident-'+d.id, sticky: true,
        onclick: () => { nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); }});
 }
-// разрешение на уведомления просим при первом клике (требование браузеров)
-document.addEventListener('click', function _r(){
-  if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
-  document.removeEventListener('click', _r);
-}, {once:true});
 
 function incTab(a){
   _incArchive = a;
@@ -6779,6 +6772,7 @@ const _INC_FIELDS = [
   ['telegram_token','Telegram bot token','','password'],
   ['telegram_chat_id','Telegram chat id','','text'],
   ['notify_url','Webhook-URL уведомлений','','text'],
+  ['notify_health','Telegram/webhook: недоступность OLT/BRAS (1=да, 0=нет)',0,'number'],
   ['VictoriaLogs', null],
   ['vlogs_url','URL (http://host:9428)','','text'],
   ['vlogs_user','Пользователь','','text'],

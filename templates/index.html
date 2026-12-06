@@ -3,6 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light dark">
+<script>
+(function(){try{var t=localStorage.getItem('theme');if(t!=='dark'&&t!=='light'&&t!=='marine')t='dark';document.documentElement.setAttribute('data-theme',t);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=t==='light'?'light':'dark';}catch(e){}})();
+</script>
 <title>OLT Manager</title>
 <link href="{{ url_for('static', filename='fonts/fonts.css') }}" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v={{ ver_css }}">
@@ -19,8 +23,12 @@
     <span id="bras-st" style="font-size:10px"></span>
     <span style="color:var(--b2)">|</span>
     <span id="cur-user" style="font-size:10px;color:var(--txt2)"></span>
-    <button class="btn bg bsm" id="btn-theme" onclick="themeToggle()"
-      title="Переключить тему" style="font-size:14px;padding:3px 8px">🌙</button>
+    <select class="fc theme-sel" id="btn-theme" onchange="themeSelect(this.value)"
+      aria-label="Тема оформления" title="Тема оформления">
+      <option value="dark">🌙 Тёмная</option>
+      <option value="marine">🌊 Океан</option>
+      <option value="light">☀️ Светлая</option>
+    </select>
     <button class="btn bg bsm" onclick="logout()">Выйти</button>
   </div>
 </header>
@@ -876,7 +884,7 @@
       <input class="fc" id="mon-q" placeholder="Фильтр по имени/IP" style="max-width:220px" oninput="monRender()">
       <label style="font-size:11px"><input type="checkbox" id="mon-bad" onchange="monRender()"> только проблемные</label>
       <label style="font-size:11px"><input type="checkbox" id="mon-auto" checked> авто 15с</label>
-      <label style="font-size:11px" title="Уведомление при падении/восстановлении OLT, пока открыта вкладка приложения"><input type="checkbox" id="mon-notify" onchange="monNotifyToggle(this)"> 🔔 уведомления</label>
+      <label style="font-size:11px" title="Браузерное уведомление — только пока открыта вкладка. Серверное (Telegram/webhook из настроек аварий) не зависит от вкладки; включается: Настройки → Аварии → notify_health=1"><input type="checkbox" id="mon-notify" onchange="monNotifyToggle(this)"> 🔔 уведомления</label>
       <span id="mon-ts" style="font-size:11px;color:var(--txt3)"></span>
       <button class="btn bw" id="btn-mon" onclick="monLoad()" style="margin-left:auto">🔄 Обновить</button>
     </div>

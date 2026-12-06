@@ -201,6 +201,7 @@ DEFAULTS = {
     # причина отключения (SNMP): массовый DyingGasp/LOS
     'mass_ratio': 0.6, 'mass_min': 5, 'window_min': 15,
     # общее
+    'notify_health': 0,     # 1 — слать в Telegram/webhook падение/восстановление OLT и BRAS
     'notify_delay_sec': 15, 'enrich_throttle_sec': 120, 'recheck_sec': 120,
     'enrich_before_min': 2, 'syslog_before_min': 10,
     'recovery_full_pct': 100,

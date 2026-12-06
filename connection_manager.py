@@ -19,7 +19,7 @@ import socket as _socket
 import errno
 
 import telnetlib3
-from parsers import check_write_reply
+from parsers import check_write_reply, OltOutputError
 
 log = logging.getLogger(__name__)
 
@@ -57,22 +57,25 @@ class OltUnreachable(ConnectionError):
 
 _PROBE_TIMEOUT = 3.0   # сек на TCP-проверку порта 23
 _DOWN_TTL      = 20.0  # сек: после отказа новые запросы к хосту падают мгновенно
-_down_hosts: dict = {}  # host -> (monotonic_until, reason)
+_down_hosts: dict = {}  # host -> (monotonic_until, reason, tcp)  tcp=False: TCP жив, сбой логина
 
 
-def host_is_down(host: str) -> str | None:
-    """Причина, если хост недавно признан недоступным, иначе None."""
+def host_is_down(host: str, tcp_only: bool = False) -> str | None:
+    """Причина, если хост недавно признан недоступным, иначе None.
+    tcp_only=True — учитывать только отказ TCP/23 (не сбой telnet-логина)."""
     v = _down_hosts.get(host)
     if not v:
         return None
     if _monotime.monotonic() >= v[0]:
         _down_hosts.pop(host, None)
         return None
+    if tcp_only and not v[2]:
+        return None
     return v[1]
 
 
-def _mark_down(host: str, reason: str) -> None:
-    _down_hosts[host] = (_monotime.monotonic() + _DOWN_TTL, reason)
+def _mark_down(host: str, reason: str, tcp: bool = True) -> None:
+    _down_hosts[host] = (_monotime.monotonic() + _DOWN_TTL, reason, tcp)
 
 
 def _mark_up(host: str) -> None:
@@ -85,6 +88,7 @@ async def _probe_tcp(host: str, port: int = 23, timeout: float = _PROBE_TIMEOUT)
         _r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
         try:
             w.close()
+            await asyncio.wait_for(w.wait_closed(), 1.0)   # не оставлять полуоткрытый сокет/VTY
         except Exception:
             pass
         return None
@@ -247,7 +251,6 @@ class BrasClient:
 
 
 # ─── PROMPT MATCHING ─────────────────────────────────────────────────────────
-_PROMPT_END = (b'#', b'>', b':', b']', b'?')
 
 
 def _prompt_hit(buf: bytes, prompt_b: bytes) -> bool:
@@ -265,7 +268,11 @@ def _prompt_hit(buf: bytes, prompt_b: bytes) -> bool:
     if prompt_b[-1:] in (b'#', b'>'):
         return False
     last = tail.rsplit(b'\n', 1)[-1].rstrip()
-    return prompt_b in last and last.endswith(_PROMPT_END)
+    # Вопрос подтверждения ([yes/no]:) заканчивается на : ? ]; приглашение режима — на # или >.
+    # Эхо команды, оборванное на ':' посреди чанка («pon-onu-mng gpon-onu_1/1/3:»), не считается.
+    if b'yes/no' in prompt_b.lower():
+        return prompt_b.lower() in last.lower() and last.endswith((b':', b'?', b']'))
+    return prompt_b in last and last.endswith((b'#', b'>'))
 
 
 # ─── OLT SESSION — one persistent Telnet connection ──────────────────────────
@@ -539,6 +546,13 @@ class OltSession:
     async def graceful_close(self):
         """Выйти из config-режима и разлогиниться перед закрытием сокета, чтобы OLT
         освободил VTY-линию (иначе после сбойной записи слот занят до таймаута OLT)."""
+        got = False
+        try:
+            # не писать в сокет параллельно с keepalive/send
+            await asyncio.wait_for(self._lock.acquire(), 2.0)
+            got = True
+        except asyncio.TimeoutError:
+            pass
         try:
             if self.writer and self._is_socket_alive():
                 self.writer.write(b'\r\nend\r\nexit\r\n')
@@ -546,7 +560,32 @@ class OltSession:
                 await asyncio.sleep(0.3)
         except Exception:
             pass
+        finally:
+            if got:
+                self._lock.release()
         await self._cleanup_connection()
+
+    async def soft_exit(self, shell_prompt: str):
+        """OLT отверг команду, соединение живо: выйти из config-режима, не рвя сессию."""
+        ok = got = False
+        exit_cmd = 'return' if shell_prompt == '>' else 'end'
+        try:
+            await asyncio.wait_for(self._lock.acquire(), 2.0)
+            got = True
+            if not (self.connected and self.writer and self._is_socket_alive()):
+                raise ConnectionError('socket dead')
+            self._w(exit_cmd + '\r\n')             # без send(): никаких реконнектов/ретраев
+            await asyncio.wait_for(self.writer.drain(), 1.0)
+            await self._read_until(shell_prompt, 3)
+            self._last_used = _monotime.monotonic()
+            ok = True
+        except Exception as e:
+            log.debug(f'OLT {self.host}[{self.index}] soft_exit failed: {e!r}')
+        finally:
+            if got:
+                self._lock.release()
+        if not ok:      # выход не подтверждён (таймаут, обрыв) — закрыть как раньше
+            await self.graceful_close()
 
     async def reconnect(self):
         async with self._reconnect_lock:
@@ -580,7 +619,7 @@ class OltSession:
                 await asyncio.sleep(1)
 
             log.warning(f'OLT {self.host}[{self.index}] all reconnect attempts failed')
-            _mark_down(self.host, 'не удалось войти по telnet')
+            _mark_down(self.host, 'не удалось войти по telnet', tcp=False)
             return False
 
     def _w(self, s: str) -> None:
@@ -810,10 +849,13 @@ class OltPool:
             async with sess.batch_lock:
                 try:
                     return await self._run_batch(sess, commands, shell_prompt, timeout, checked)
-                except (Exception, asyncio.CancelledError):
+                except (Exception, asyncio.CancelledError) as e:
                     if checked:
                         # The CLI may still be inside a configuration submode.
-                        await sess.graceful_close()
+                        if isinstance(e, OltOutputError):
+                            await sess.soft_exit(shell_prompt)   # сессия жива — только выйти из режима
+                        else:
+                            await sess.graceful_close()          # таймаут/обрыв — закрыть
                     raise
 
     async def _run_batch(self, sess, commands, shell_prompt, timeout, checked):
@@ -1105,11 +1147,11 @@ class ConnectionManager:
                 hosts = {}
                 for t in targets:
                     if t.get('host'):
-                        hosts.setdefault(t['host'], t)
+                        hosts.setdefault(t['host'], []).append(t)   # OLT и BRAS на одном IP — оба
                 if hosts:
                     res = await asyncio.gather(*[_probe_tcp(h) for h in hosts])
-                    for (h, t), r in zip(hosts.items(), res):
-                        await self._health_apply(h, t, r)
+                    for (h, ts), r in zip(hosts.items(), res):
+                        await self._health_apply(h, ts, r)
                 for h in [x for x in self._health if x not in hosts]:
                     self._health.pop(h, None)
                     _mark_up(h)
@@ -1119,15 +1161,31 @@ class ConnectionManager:
                 log.warning(f'health loop error: {e!r}')
             await asyncio.sleep(self.HEALTH_INTERVAL)
 
-    async def _health_apply(self, host: str, t: dict, err) -> None:
+    def _health_alert(self, text: str) -> None:
+        """Серверное уведомление (Telegram/webhook из настроек аварий) — не зависит от открытой вкладки."""
+        def _s():
+            try:
+                from incidents import _send, cfg
+                if not int(cfg().get('notify_health') or 0):
+                    return
+                _send(text)
+            except Exception as e:
+                log.debug(f'health alert: {e!r}')
+        try:
+            self._loop.run_in_executor(None, _s)
+        except Exception:
+            pass
+
+    async def _health_apply(self, host: str, ts: list, err) -> None:
         h = self._health.setdefault(host, {'dead': False, 'fails': 0, 'reason': None,
                                            'since': None, 'checked': 0.0})
         h['checked'] = _monotime.time()
-        label = f"{t.get('kind', 'olt')} {t.get('name') or host}"
+        label = ' + '.join(f"{x.get('kind', 'olt')} {x.get('name') or host}" for x in ts)
         if err is None:
             if h['dead']:
-                log.warning(f'HEALTH {label} ({host}) RECOVERED after '
-                            f"{int(_monotime.time() - (h['since'] or _monotime.time()))}s")
+                _dur = int(_monotime.time() - (h['since'] or _monotime.time()))
+                log.warning(f'HEALTH {label} ({host}) RECOVERED after {_dur}s')
+                self._health_alert(f'🟢 {label} ({host}) восстановлен, простой {_dur} с')
             h.update(dead=False, fails=0, reason=None, since=None)
             _mark_up(host)
             return
@@ -1136,21 +1194,23 @@ class ConnectionManager:
         if h['fails'] < self.HEALTH_FAILS:
             return
         # dead: быстрые отказы на все операции + разрыв зависших сессий
-        _down_hosts[host] = (_monotime.monotonic() + self.HEALTH_INTERVAL * 3, f'dead: {err}')
+        _down_hosts[host] = (_monotime.monotonic() + self.HEALTH_INTERVAL * 3, f'dead: {err}', True)
         if not h['dead']:
             h.update(dead=True, since=_monotime.time())
             log.warning(f'HEALTH {label} ({host}) DEAD: {err}')
-            try:
-                if t.get('kind') == 'bras':
-                    c = self._bras.get(t.get('name'))
-                    if c and c.connected:
-                        await asyncio.wait_for(c.disconnect(), 5)
-                else:
-                    pool = self._olt_pools.pop(host, None)
-                    if pool:
-                        await asyncio.wait_for(pool.stop(), 5)
-            except Exception as e:
-                log.debug(f'HEALTH drop sessions {host}: {e!r}')
+            self._health_alert(f'🔴 {label} ({host}) недоступен: {err}')
+            for x in ts:
+                try:
+                    if x.get('kind') == 'bras':
+                        c = self._bras.get(x.get('name'))
+                        if c and c.connected:
+                            await asyncio.wait_for(c.disconnect(), 5)
+                    else:
+                        pool = self._olt_pools.pop(host, None)
+                        if pool:
+                            await asyncio.wait_for(pool.stop(), 5)
+                except Exception as e:
+                    log.debug(f'HEALTH drop sessions {host}: {e!r}')
 
     def reset_olt_pool(self, host: str) -> None:
         async def _reset():

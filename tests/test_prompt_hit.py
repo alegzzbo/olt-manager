@@ -18,9 +18,11 @@ class PromptHitTests(unittest.TestCase):
 
     def test_echo_only_is_not_a_prompt(self):
         self.assertFalse(_prompt_hit(b'pon-onu-mng gpon-onu_1/1/3:21', b'pon-onu-mng'))
+        self.assertFalse(_prompt_hit(b'pon-onu-mng gpon-onu_1/1/3:', b'pon-onu-mng'))
 
     def test_confirm_prompt(self):
         self.assertTrue(_prompt_hit(b'reboot\r\nConfirm to reboot? [yes/no]:', b'yes/no'))
+        self.assertTrue(_prompt_hit(b'Confirm? [Yes/No]:', b'yes/no'))
 
     def test_generic_prompt_not_loosened(self):
         self.assertFalse(_prompt_hit(b'OLT(config)#  trailing text', b'(config)#'))

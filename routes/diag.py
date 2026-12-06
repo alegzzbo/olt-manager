@@ -21,6 +21,7 @@ try:
 except ImportError:
     def safe_error(e): return str(e)
 from olt_driver import olt_run, olt_run_write, get_olt_config, cmd as vcmd, onu_to_vport
+from connection_manager import OltUnreachable
 from parsers import (
     parse_onu_detail_info, parse_signals, parse_mac_table,
     parse_eth_interfaces, parse_onu_state, parse_port_signals, _mac_vendor,
@@ -38,15 +39,16 @@ def _fast_fail_dead_olt():
     if request.method != 'POST' or '/snmp/' in request.path:
         return None
     d = request.get_json(silent=True)
-    if not isinstance(d, dict):
-        return None
-    olt_name = (d.get('olt') or '').strip() if isinstance(d.get('olt'), str) else ''
+    olt_name = d.get('olt') if isinstance(d, dict) else None
+    if not isinstance(olt_name, str) or not olt_name.strip():
+        olt_name = request.args.get('olt') or request.form.get('olt') or ''
+    olt_name = olt_name.strip()
     if not olt_name:
         return None
     try:
         from connection_manager import host_is_down
         cfg = get_olt_config(olt_name)
-        reason = host_is_down(cfg['host'])
+        reason = host_is_down(cfg['host'], tcp_only=True)   # сбой логина ≠ dead
     except Exception:
         return None
     if reason:
@@ -54,6 +56,13 @@ def _fast_fail_dead_olt():
     return None
 _RE_ONU     = re.compile(r'gpon-onu_(\d+/\d+/\d+):(\d+)')
 _RE_OLT_PORT = re.compile(r'^gpon-olt_\d+/\d+/\d+$')
+
+
+def _raise_if_error(outs):
+    """'ERROR:' от транспорта (OLT недоступна, обрыв) → OltOutputError."""
+    bad = next((o for o in outs or [] if isinstance(o, str) and o.startswith('ERROR:')), None)
+    if bad:
+        raise OltOutputError(bad)
 
 
 def _onu_parts(onu_addr: str):
@@ -212,7 +221,8 @@ def port_delete_onu():
                 + [('!', p), ('exit', p)]
             )
 
-        outs = olt_run_write(olt_name, cmds, 30)
+        outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        _raise_if_error(outs)
         raw  = '\n'.join(outs)
 
         from logger import get_current_user, audit
@@ -225,6 +235,11 @@ def port_delete_onu():
         else:
             result = f'Удалено {len(onu_nums)} ONU с порта {olt_port}: {", ".join(onu_nums)}'
         return jsonify({'ok': True, 'result': result, 'raw': raw})
+    except OltUnreachable as e:
+        return jsonify({'error': str(e)}), 503
+    except (OltOutputError, TimeoutError, ConnectionError) as e:
+        log.warning(f'delete_onu {olt_name} failed: {e!r}')
+        return jsonify({'error': f'OLT: {e}'}), 502
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 
@@ -360,12 +375,14 @@ def port_action():
         log.info(f'port_action {action} {olt_name} onu={onu_addr!r} cmds={[c[0] if isinstance(c, (tuple, list)) else c for c in cmds]}')
         outs = olt_run_write(olt_name, cmds, 30, checked=True)
         log.info(f'port_action {action} {olt_name} result={[str(o)[:120] for o in outs]}')
-        bad = next((o for o in outs if isinstance(o, str) and o.startswith('ERROR:')), None)
-        if bad:
-            raise OltOutputError(bad)
+        _raise_if_error(outs)
         audit(user, f'port_action:{action}', olt_name,
               f'onu={onu_addr}' + (f' ports={ports}' if ports else ''))
         return jsonify({'result': '\n'.join(o for o in outs if o)})
+    except OltUnreachable as e:
+        audit(user, f'port_action:{action}', olt_name,
+              f'onu={onu_addr}', result=f'error: {e}')
+        return jsonify({'error': str(e)}), 503
     except (OltOutputError, TimeoutError, ConnectionError) as e:
         log.warning(f'port_action {action} {olt_name} onu={onu_addr!r} failed: {e!r}')
         audit(user, f'port_action:{action}', olt_name,
@@ -447,11 +464,20 @@ def _flap_ports(olt_name: str, cfg: dict, onu_addr: str, ports: list,
     unlock_cmds += [('!', p), ('exit', p)]
 
     log.info(f'flap {onu_addr} ports={ports}: locking...')
-    out1 = olt_run_write(olt_name, lock_cmds, 30)
+    out1, lock_err = [], None
+    try:
+        out1 = olt_run_write(olt_name, lock_cmds, 30, checked=True)
+        _raise_if_error(out1)
+    except (OltOutputError, TimeoutError, ConnectionError) as e:
+        lock_err = e        # lock мог примениться частично — unlock выполняем всё равно
+        log.warning(f'flap {onu_addr} lock failed: {e!r}')
     log.info(f'flap {onu_addr} lock result: {str(out1)[:200]}')
     _time.sleep(1)
-    out2 = olt_run_write(olt_name, unlock_cmds, 30)
+    out2 = olt_run_write(olt_name, unlock_cmds, 30, checked=True)
+    _raise_if_error(out2)
     log.info(f'flap {onu_addr} unlock result: {str(out2)[:200]}')
+    if lock_err:
+        raise lock_err
     return '\n'.join(o for o in (out1 or []) + (out2 or []) if o)
 
 
