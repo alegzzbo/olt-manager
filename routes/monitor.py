@@ -1,5 +1,5 @@
 """Connection monitoring: OLT Telnet pools + BRAS sessions."""
-from flask import Blueprint, jsonify, request, session, render_template, redirect, url_for
+from flask import Blueprint, jsonify, request, session, redirect, url_for
 from auth import login_required, admin_required, csrf_protected
 from db import load_settings
 from connection_manager import cm
@@ -12,7 +12,7 @@ monitor_bp = Blueprint('monitor', __name__)
 def monitor_page():
     if session.get('role') == 'installer':
         return redirect(url_for('pages.installer'))
-    return render_template('monitor.html')
+    return redirect('/?module=mon')
 
 
 @monitor_bp.get('/api/monitor/connections')

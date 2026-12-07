@@ -399,6 +399,22 @@ class MiscTests(unittest.TestCase):
         finally:
             os.unlink(env_path)
 
+    def test_monitor_route_redirects_and_tab_has_bras_probe_and_default_bad(self):
+        with patch('auth.load_users', return_value={'u': {'password': '', 'role': 'user', 'prefs': {}}}):
+            client = _make_app().test_client()
+            with client.session_transaction() as s:
+                s['user'] = 'u'
+                s['role'] = 'user'
+            r = client.get('/monitor')
+            self.assertEqual(r.status_code, 302)
+            self.assertTrue(r.headers['Location'].endswith('/?module=mon'))
+            idx = client.get('/')
+            self.assertEqual(idx.status_code, 200)
+            html = idx.get_data(as_text=True)
+            self.assertIn('id="mon-bad" checked', html)
+            self.assertIn('id="mon-probe"', html)
+            self.assertIn('id="mon-bras-tbody"', html)
+
 
 if __name__ == '__main__':
     unittest.main()

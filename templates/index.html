@@ -878,13 +878,14 @@
   <div id="inc-card"></div>
 </div>
 
-<!-- ═══ MON (статус всех OLT) ═══ -->
+<!-- ═══ MON (статус всех OLT и BRAS) ═══ -->
 <div class="panel" id="p-mon">
-  <div class="sh"><div class="st">Статус OLT</div></div>
+  <div class="sh"><div class="st">Статус OLT и BRAS</div></div>
   <div class="card">
     <div class="fr" style="align-items:center;gap:10px;flex-wrap:wrap">
       <input class="fc" id="mon-q" placeholder="Фильтр по имени/IP" style="max-width:220px" oninput="monRender()">
-      <label style="font-size:11px"><input type="checkbox" id="mon-bad" onchange="monRender()"> только проблемные</label>
+      <label style="font-size:11px"><input type="checkbox" id="mon-bad" checked onchange="monRender()"> только проблемные</label>
+      <label style="font-size:11px"><input type="checkbox" id="mon-probe" onchange="monLoad()"> TCP/23 проверка</label>
       <label style="font-size:11px"><input type="checkbox" id="mon-auto" checked> авто 15с</label>
       <label style="font-size:11px" title="Браузерное уведомление — только пока открыта вкладка. Серверное (Telegram/webhook из настроек аварий) не зависит от вкладки; включается: Настройки → Аварии → notify_health=1"><input type="checkbox" id="mon-notify" onchange="monNotifyToggle(this)"> 🔔 уведомления</label>
       <span id="mon-ts" style="font-size:11px;color:var(--txt3)"></span>
@@ -893,8 +894,12 @@
   </div>
   <div id="mon-sum" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;font-size:11px"></div>
   <div class="card"><div class="tw"><table><thead><tr>
-    <th>Статус</th><th>OLT</th><th>Host</th><th>Vendor</th><th>Сессии</th><th>Ошибка</th><th></th>
-  </tr></thead><tbody id="mon-tbody"><tr><td colspan="7" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
+    <th>Статус</th><th>OLT</th><th>Host</th><th>Vendor</th><th>Сессии</th><th>Простой</th><th>Последний вход</th><th>Ошибка</th><th></th>
+  </tr></thead><tbody id="mon-tbody"><tr><td colspan="9" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
+  <div class="sh" style="margin-top:16px"><div class="st">BRAS</div></div>
+  <div class="card"><div class="tw"><table><thead><tr>
+    <th>Статус</th><th>BRAS</th><th>Host</th><th>Простой</th><th>Последний вход</th><th>Ошибка</th>
+  </tr></thead><tbody id="mon-bras-tbody"><tr><td colspan="6" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
 </div>
 
 <!-- ═══ ROGUE ═══ -->

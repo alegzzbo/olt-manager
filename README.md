@@ -20,7 +20,7 @@
 - **Unconfigured ONU** — список ONU, которые подключили к сети, но ещё не зарегистрировали (по всем OLT).
 - **Перенос ONU** с порта на порт, **журнал** всех регистраций и переносов.
 - **Мобильная страница монтажника** (`/installer`) — упрощённая регистрация обнаруженных ONU и замер сигнала с телефона для роли `installer`.
-- **Мониторинг соединений** (`/monitor`) — живой статус Telnet-пулов OLT и сессий BRAS, TCP/23 heartbeat и сброс пулов OLT.
+- **Мониторинг соединений** (вкладка **«Статус OLT»**, `/monitor` перенаправляет на `/?module=mon`) — живой статус Telnet-пулов OLT и сессий BRAS, TCP/23 heartbeat и сброс пулов OLT.
 - **Аварии** из Alertmanager, **Rogue ONU**, **Oxidized**, адресная книга.
 - **REST API** для автоматизации и интеграций (например, с NetBox): поиск OLT по IP управления, список физических GPON-портов, состояния портов и ONU с меткой `X-Observed-At`, диагностика и регистрация одним полем (`sn`). Подробности — в [API.md](API.md).
 
@@ -47,6 +47,6 @@ olt_driver.py           # команды для каждого вендора, �
 snmp.py, snmp_first.py  # быстрый опрос OLT по SNMP (с Telnet fallback)
 parsers.py, validators.py, olt_profiles.py
 routes/                 # страницы и API (diag, reg, copy_onu, api_v1, bras, monitor, ...)
-templates/, static/     # внешний вид (index.html, installer.html, monitor.html)
+templates/, static/     # внешний вид (index.html, installer.html, login.html)
 docs/                   # документация
 ```

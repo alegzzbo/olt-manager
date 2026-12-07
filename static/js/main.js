@@ -262,6 +262,9 @@ function _handleUrlParams() {
       const q = p.get('q') || p.get('sn') || '';
       if(q) { gv2('rf-sn', q); regHistLoad(1); }
     }
+    else if(mod === 'mon') {
+      await monLoad();
+    }
   }, 400);
 }
 
@@ -6847,9 +6850,10 @@ function _incCfgCollect(s){
 // ════════════════════════════════════
 let _monData = null, _monTimer = null;
 
+const _monDur = s => s == null ? '—' : s < 60 ? s + 'с' : s < 3600 ? Math.floor(s / 60) + 'м' : Math.floor(s / 3600) + 'ч ' + Math.floor(s % 3600 / 60) + 'м';
+
 function _monState(o) {
-  const dur = s => s == null ? '' : s < 60 ? s+'с' : s < 3600 ? Math.floor(s/60)+'м' : Math.floor(s/3600)+'ч';
-  if(o.health?.dead) return ['err', 'DEAD ' + dur(o.health.dead_s)];
+  if(o.health?.dead) return ['err', 'DEAD ' + _monDur(o.health.dead_s)];
   if(o.tcp_error)    return ['err', 'TCP недоступен'];
   if(o.down_reason)  return ['err', 'Недоступен'];
   const pool = o.pool || [];
@@ -6859,6 +6863,13 @@ function _monState(o) {
   if(ok === pool.length) return ['ok', 'OK'];
   if(ok > 0) return ['warn', `Частично ${ok}/${pool.length}`];
   return ['err', 'Нет соединения'];
+}
+
+function _brasState(b) {
+  if(b.health?.dead) return ['err', 'DEAD ' + _monDur(b.health.dead_s)];
+  if(b.tcp_error)    return ['err', 'TCP недоступен'];
+  if(!b.client)      return ['na', 'Не инициализирован'];
+  return b.client.connected ? ['ok', 'OK'] : ['err', 'Нет соединения'];
 }
 
 let _monPrev = null;   // host -> true (down) / false (up) — предыдущее состояние
@@ -6922,11 +6933,16 @@ function _monNotify(olts) {
 async function monLoad(silent) {
   if(silent !== true) { _monEnsureTimer(); setBtnLoad('btn-mon', true, '🔄 Обновить'); }
   try {
-    _monData = await GET('/monitor/connections');
+    const probe = silent !== true && document.getElementById('mon-probe')?.checked ? '?probe=1' : '';
+    _monData = await GET('/monitor/connections' + probe);
     _monNotify(_monData.olts || []);
     monRender();
   } catch(e) {
-    if(silent !== true) document.getElementById('mon-tbody').innerHTML = `<tr><td colspan="7" style="color:var(--err)">❌ ${E(e.message)}</td></tr>`;
+    if(silent !== true) {
+      document.getElementById('mon-tbody').innerHTML = `<tr><td colspan="9" style="color:var(--err)">❌ ${E(e.message)}</td></tr>`;
+      const bt = document.getElementById('mon-bras-tbody');
+      if(bt) bt.innerHTML = `<tr><td colspan="6" style="color:var(--err)">❌ ${E(e.message)}</td></tr>`;
+    }
   } finally { if(silent !== true) setBtnLoad('btn-mon', false, '🔄 Обновить'); }
 }
 
@@ -6935,22 +6951,52 @@ function monRender() {
   const q = (document.getElementById('mon-q')?.value || '').toLowerCase();
   const onlyBad = document.getElementById('mon-bad')?.checked;
   const cnt = {ok:0, warn:0, err:0, na:0};
+  const emptyMsg = onlyBad ? 'Проблемных узлов нет (снимите галку «только проблемные» для просмотра всех)' : '—';
   let rows = '';
   for(const o of _monData.olts || []) {
     const [c, t] = _monState(o); cnt[c]++;
     if(q && !((o.name||'') + ' ' + o.host).toLowerCase().includes(q)) continue;
     if(onlyBad && c !== 'err' && c !== 'warn') continue;
-    const errs = [...new Set([o.tcp_error, o.health?.reason, o.down_reason, ...(o.pool||[]).map(x => x.error)].filter(Boolean))];
+    const pool = o.pool || [];
+    const idleVals = pool.map(x => x.idle_s).filter(x => x != null);
+    const lastVals = pool.map(x => x.last_ok_s).filter(x => x != null);
+    const idleStr = idleVals.length ? _monDur(Math.min(...idleVals)) : '—';
+    const lastStr = lastVals.length ? _monDur(Math.min(...lastVals)) + ' назад' : '—';
+    const errs = [...new Set([o.tcp_error, o.health?.reason, o.down_reason, ...pool.map(x => x.error)].filter(Boolean))];
     const cls = c === 'ok' ? 'bok2' : c === 'err' ? 'berr2' : c === 'warn' ? 'bwarn2' : '';
     rows += `<tr style="cursor:pointer" title="Открыть диагностику" onclick="monOpenDiag('${EA(o.name || o.host)}')">
       <td><span class="badge ${cls}">${E(t)}</span></td>
       <td>${E(o.name||'')}</td><td class="mono" style="font-size:11px">${E(o.host)}</td><td>${E(o.vendor||'')}</td>
-      <td>${(o.pool||[]).map(x => x.connected ? (x.busy ? '🟡' : '🟢') : '🔴').join(' ') || '—'}</td>
+      <td>${pool.map(x => x.connected ? (x.busy ? '🟡' : '🟢') : '🔴').join(' ') || '—'}</td>
+      <td class="mono" style="font-size:11px">${E(idleStr)}</td>
+      <td class="mono" style="font-size:11px">${E(lastStr)}</td>
       <td style="font-size:11px;color:var(--txt3);white-space:normal">${E(errs.join('; '))}</td>
       <td>${S.role === 'admin' ? `<button class="btn bg bsm" onclick="event.stopPropagation();monReset('${EA(o.host)}')">Сброс</button>` : ''}</td>
     </tr>`;
   }
-  document.getElementById('mon-tbody').innerHTML = rows || '<tr><td colspan="7" style="color:var(--txt3)">—</td></tr>';
+  document.getElementById('mon-tbody').innerHTML = rows || `<tr><td colspan="9" style="color:var(--txt3)">${emptyMsg}</td></tr>`;
+
+  let brasRows = '';
+  for(const b of _monData.bras || []) {
+    const [c, t] = _brasState(b); cnt[c]++;
+    if(q && !((b.name||'') + ' ' + (b.host||'')).toLowerCase().includes(q)) continue;
+    if(onlyBad && c !== 'err' && c !== 'warn') continue;
+    const x = b.client || {};
+    const idleStr = _monDur(x.idle_s);
+    const lastStr = x.last_ok_s != null ? _monDur(x.last_ok_s) + ' назад' : '—';
+    const errs = [...new Set([b.tcp_error, b.health?.reason, x.error].filter(Boolean))];
+    const cls = c === 'ok' ? 'bok2' : c === 'err' ? 'berr2' : c === 'warn' ? 'bwarn2' : '';
+    brasRows += `<tr>
+      <td><span class="badge ${cls}">${E(t)}</span></td>
+      <td>${E(b.name||'')}</td><td class="mono" style="font-size:11px">${E(b.host||'')}</td>
+      <td class="mono" style="font-size:11px">${E(idleStr)}</td>
+      <td class="mono" style="font-size:11px">${E(lastStr)}</td>
+      <td style="font-size:11px;color:var(--txt3);white-space:normal">${E(errs.join('; '))}</td>
+    </tr>`;
+  }
+  const brasBody = document.getElementById('mon-bras-tbody');
+  if(brasBody) brasBody.innerHTML = brasRows || `<tr><td colspan="6" style="color:var(--txt3)">${emptyMsg}</td></tr>`;
+
   document.getElementById('mon-sum').innerHTML =
     `<span class="badge bok2">✅ OK: ${cnt.ok}</span>` +
     (cnt.warn ? `<span class="badge bwarn2">⚠️ Частично: ${cnt.warn}</span>` : '') +
