@@ -712,25 +712,27 @@ def duplicates_delete():
 
     def _delete_on_olt(olt_name, ifaces):
         try:
+            from parsers import OltOutputError
+            from validators import canon_iface
             cfg = get_olt_config(olt_name)
             p   = cfg['prompt']
 
+            _re_dup_onu = re.compile(r'^(gpon|epon)-onu_(\d+/\d+/\d+):(\d+)$', re.I)
             by_port = defaultdict(list)
             bad = []
             for iface in ifaces:
-                colon  = iface.rfind(':')
-                uscore = iface.find('_')
-                if colon < 0 or uscore < 0:
+                canon = canon_iface(iface)
+                m = _re_dup_onu.fullmatch(canon)
+                if not m:
                     bad.append({'onu_iface': iface, 'error': 'bad format'})
                     continue
-                port   = iface[uscore+1:colon]
-                onu_id = iface[colon+1:]
-                if not onu_id.isdigit():
-                    bad.append({'onu_iface': iface, 'error': 'bad onu_id'})
-                    continue
-                # Preserve the original iface prefix to determine olt port type
-                is_epon = iface.lower().startswith('epon')
+                is_epon = m.group(1).lower() == 'epon'
+                port    = m.group(2)
+                onu_id  = m.group(3)
                 by_port[(port, is_epon)].append((onu_id, iface))
+
+            if not by_port:
+                return bad
 
             conf    = vcmd(cfg, 'conf_t')
             cmds    = [(conf, p)]
@@ -747,13 +749,19 @@ def duplicates_delete():
             # Run delete commands and write separately so write gets its own
             # timeout and we can log each step independently.
             log.info(f'duplicates_delete: {olt_name} running {len(cmds)} delete cmds for {deleted}')
-            del_outs = olt_run_write(olt_name, cmds, timeout=30)
+            del_outs = olt_run_write(olt_name, cmds, timeout=30, checked=True)
             log.info(f'duplicates_delete: {olt_name} delete cmds done, outputs: {del_outs}')
+            bad_del = next((o for o in del_outs or [] if isinstance(o, str) and o.startswith('ERROR:')), None)
+            if bad_del:
+                raise OltOutputError(bad_del)
 
             write_cmd = vcmd(cfg, 'write')
             log.info(f'duplicates_delete: {olt_name} running write ({write_cmd!r})')
-            write_outs = olt_run_write(olt_name, [(write_cmd, p)], timeout=90)
+            write_outs = olt_run_write(olt_name, [(write_cmd, p)], timeout=90, checked=True)
             log.info(f'duplicates_delete: {olt_name} write done: {write_outs}')
+            bad_wr = next((o for o in write_outs or [] if isinstance(o, str) and o.startswith('ERROR:')), None)
+            if bad_wr:
+                raise OltOutputError(bad_wr)
 
             # Remove the deleted ONUs from the local Oxidized cache so they
             # don't reappear in the duplicates list until the next full sync.

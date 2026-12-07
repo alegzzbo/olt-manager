@@ -209,12 +209,16 @@ def _get_esb_base() -> str:
         return _ESB_DEFAULT
 
 
-def _esb_get(path: str, token: str, timeout: int = 10) -> dict | None:
-    """Perform ESB API GET request. Returns parsed JSON or None on error."""
+class EsbUnavailable(RuntimeError):
+    """Сбой обращения к ESB (не пустой результат поиска)."""
+
+
+def _esb_get(path: str, token: str, timeout: int = 10) -> list:
+    """Perform ESB API GET request. Returns list (possibly empty) or raises EsbUnavailable."""
     base = _get_esb_base()
     if not base:
         log.warning('ESB base URL not configured (Настройки → ESB → URL)')
-        return None
+        raise EsbUnavailable('ESB URL не настроен')
     url = f'{base}{path}'
     req = urllib.request.Request(url, headers={
         'Authorization': f'Bearer {token}',
@@ -230,10 +234,12 @@ def _esb_get(path: str, token: str, timeout: int = 10) -> dict | None:
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors='replace')[:200]
         log.warning(f'ESB {url}: HTTP {e.code}: {body}')
-        return None
+        if e.code == 404:
+            return []
+        raise EsbUnavailable(f'ESB вернула HTTP {e.code}') from e
     except Exception as e:
         log.warning(f'ESB {url}: {e}')
-        return None
+        raise EsbUnavailable(f'ESB недоступна: {e}') from e
 
 
 def _best(items: list) -> dict | None:
@@ -381,17 +387,20 @@ def esb_search():
     result = None
     source = None
 
-    if mode == 'sn':
-        result = _search_by_sn(q, token)
-        source = 'sn'
-        if not result:
-            result = _search_by_login(q, token)
-            source = 'login_fallback'
-        results_all = [result] if result else []
-    else:
-        results_all = _search_by_login_all(q, token)
-        result = _best(results_all)
-        source = 'login'
+    try:
+        if mode == 'sn':
+            result = _search_by_sn(q, token)
+            source = 'sn'
+            if not result:
+                result = _search_by_login(q, token)
+                source = 'login_fallback'
+            results_all = [result] if result else []
+        else:
+            results_all = _search_by_login_all(q, token)
+            result = _best(results_all)
+            source = 'login'
+    except EsbUnavailable as e:
+        return jsonify({'error': str(e)}), 502
 
     if not result:
         _mem_set('neg', cache_key, True, NEG_TTL)
@@ -487,7 +496,10 @@ def esb_batch():
 
     def _fetch(t):
         i, raw, norm = t
-        result = _search_by_sn(norm, token)
+        try:
+            result = _search_by_sn(norm, token)
+        except EsbUnavailable as e:
+            return i, {'mac': raw, 'login': '', 'found': False, 'error': str(e)}
         if not result:
             _mem_set('neg', norm, True, NEG_TTL)
             return i, {'mac': raw, 'login': '', 'found': False}

@@ -128,7 +128,13 @@ def parse_telegram(path: str | PathLike[str] | BinaryIO, since_id: int = 0) -> t
         data = json.load(path)
 
     messages = data.get('messages', [])
-    max_id = max((m['id'] for m in messages), default=0)
+    batch_max = max((m['id'] for m in messages), default=None)
+    if batch_max is None:
+        max_id = since_id
+    elif since_id == 0:
+        max_id = batch_max
+    else:
+        max_id = max(since_id, batch_max)
     log.info(f'telegram_parser: {len(messages)} messages, max_id={max_id}, since_id={since_id}')
 
     sn_db        = {}

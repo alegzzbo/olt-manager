@@ -208,10 +208,13 @@ def run_rca() -> list[int]:
         cur = sw
         if not (counts[cur] - {o for o in ent if set(ent[o]['ids']) & claimed}):
             continue
+        visited = {cur}
         while True:
             par = (sw_t.get(cur) or {}).get('parent')
-            if par and par in counts and (len(counts[par]) > len(counts[cur]) or
-                                          (down.get(par) and down.get(cur))):
+            if par and par in counts and par not in visited and (
+                len(counts[par]) > len(counts[cur]) or (down.get(par) and down.get(cur))
+            ):
+                visited.add(par)
                 cur = par
             else:
                 break

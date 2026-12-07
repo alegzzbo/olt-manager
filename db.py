@@ -840,16 +840,18 @@ def _deep_merge(base: dict, override: dict) -> dict:
 # In-process settings cache — avoids DB hit on every request
 import threading as _threading
 _settings_cache: dict | None = None
-_settings_lock = _threading.Lock()
+_settings_lock = _threading.RLock()
 _settings_version = 0
 
 
-def _load_settings_from_db() -> dict:
+def _load_settings_from_db(status: dict | None = None) -> dict:
     """Load settings from key/value rows. Migrates from legacy 'main' blob if needed."""
     raw = {}
+    db_ok = False
     try:
         with db_conn() as conn:
             rows = fetchall(conn, "SELECT `key`, `value` FROM app_settings")
+        db_ok = True
         if rows:
             # Check if still in legacy format (single 'main' key)
             keys = {r['key'] for r in rows}
@@ -873,6 +875,8 @@ def _load_settings_from_db() -> dict:
                         raw[r['key']] = r['value'] or ''
     except Exception as e:
         log.warning(f'load_settings DB error: {e}')
+    if status is not None:
+        status['db_ok'] = db_ok
 
     if not raw:
         try:
@@ -919,7 +923,12 @@ def load_settings_with_version() -> tuple[dict, int]:
     global _settings_cache, _settings_version
     with _settings_lock:
         if _settings_cache is None:
-            _settings_cache = _load_settings_from_db()
+            st: dict = {}
+            snapshot = _load_settings_from_db(status=st)
+            if not st.get('db_ok'):
+                # Не закрепляем DEFAULT_SETTINGS в кэше при сбое БД: следующий вызов перечитает БД.
+                return copy.deepcopy(snapshot), _settings_version
+            _settings_cache = snapshot
             _settings_version += 1
         return copy.deepcopy(_settings_cache), _settings_version
 
@@ -947,6 +956,21 @@ def save_settings(s: dict) -> None:
     with _settings_lock:
         _save_settings_kv(s)
         _settings_cache = json.loads(json.dumps(s))  # deep copy
+        _settings_version += 1
+
+
+def save_setting_key(key: str, value) -> None:
+    """Атомарно обновить один ключ настроек, не затрагивая остальные ключи."""
+    global _settings_version
+    if key in ('db', 'main', '_enc_key'):
+        raise ValueError(f'Forbidden setting key: {key!r}')
+    encoded = json.dumps(value, ensure_ascii=False)
+    with _settings_lock:
+        with db_conn() as conn:
+            execute(conn, upsert_sql('app_settings', ['key', 'value'], 'key'),
+                    (key, encoded))
+        if _settings_cache is not None:
+            _settings_cache[key] = copy.deepcopy(value)
         _settings_version += 1
 
 

@@ -20,7 +20,7 @@ from flask import Blueprint, jsonify, request, session, g
 from functools import wraps
 
 from connection_manager import cm, OltUnreachable
-from db import load_settings, save_settings, db_conn
+from db import load_settings, save_settings, db_conn, _settings_lock
 from parsers import enrich_session, parse_signals, OltOutputError
 from validators import safe_bras_interface, safe_bras_name, canon_iface, safe_sn, ValidationError
 
@@ -227,8 +227,6 @@ def create_key():
         return err('name: максимум 64 символа')
     if role not in ('user', 'admin'):
         return err('role must be user or admin')
-    if any(k.get('name') == name for k in load_settings().get('api_keys', [])):
-        return err('Ключ с таким именем уже существует', 409)
 
     new_key = secrets.token_hex(20)  # 40-char hex
     record = {
@@ -239,9 +237,12 @@ def create_key():
         'enabled':    True,
     }
     try:
-        s = load_settings()
-        s.setdefault('api_keys', []).append(record)
-        save_settings(s)
+        with _settings_lock:
+            s = load_settings()
+            if any(k.get('name') == name for k in s.get('api_keys', [])):
+                return err('Ключ с таким именем уже существует', 409)
+            s.setdefault('api_keys', []).append(record)
+            save_settings(s)
         return ok(data=record)  # full key returned only on creation
     except Exception as e:
         return _safe_err(e)
@@ -260,24 +261,25 @@ def revoke_key(key_prefix):
     action = d.get('action', 'disable')
     if action not in ('disable', 'enable', 'delete'):
         return err("action: 'disable' | 'enable' | 'delete'")
-    s    = load_settings()
-    keys = s.get('api_keys', [])
-    hits = [i for i, k in enumerate(keys)
-            if k.get('name') == key_prefix
-            or (len(key_prefix) >= 8 and str(k.get('key', '')).startswith(key_prefix))]
-    if not hits:
-        return err('Key not found', 404)
-    if len(hits) > 1:
-        return err(f'Неоднозначно: подходит {len(hits)} ключей — укажите префикс ключа '
-                   f'(не короче 8 символов) или уникальное имя', 409)
-    i = hits[0]
-    if action == 'delete':
-        keys = keys[:i] + keys[i + 1:]
-    else:
-        keys = [({**k, 'enabled': action == 'enable'} if j == i else k) for j, k in enumerate(keys)]
     try:
-        s['api_keys'] = keys
-        save_settings(s)
+        with _settings_lock:
+            s    = load_settings()
+            keys = s.get('api_keys', [])
+            hits = [i for i, k in enumerate(keys)
+                    if k.get('name') == key_prefix
+                    or (len(key_prefix) >= 8 and str(k.get('key', '')).startswith(key_prefix))]
+            if not hits:
+                return err('Key not found', 404)
+            if len(hits) > 1:
+                return err(f'Неоднозначно: подходит {len(hits)} ключей — укажите префикс ключа '
+                           f'(не короче 8 символов) или уникальное имя', 409)
+            i = hits[0]
+            if action == 'delete':
+                keys = keys[:i] + keys[i + 1:]
+            else:
+                keys = [({**k, 'enabled': action == 'enable'} if j == i else k) for j, k in enumerate(keys)]
+            s['api_keys'] = keys
+            save_settings(s)
         return ok(action=action)
     except Exception as e:
         return _safe_err(e)

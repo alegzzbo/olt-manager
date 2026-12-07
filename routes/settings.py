@@ -16,8 +16,7 @@ settings_bp = Blueprint('settings', __name__)
 def settings_get():
     from flask import session
     from db import load_users
-    import json as _j
-    s = _j.loads(_j.dumps(load_settings()))  # deep copy — avoid mutating cache
+    s = load_settings()  # load_settings() already returns an isolated deep copy
     # Never expose secret key to anyone
     s.pop('_secret_key', None)
     # Non-admins get masked passwords and no SNMP community
@@ -34,8 +33,10 @@ def settings_get():
             if b.get('password'): b['password'] = '***'
         for integration in ('zabbix', 'oxidized', 'esb'):
             block = s.get(integration)
-            if isinstance(block, dict) and block.get('token'):
-                block['token'] = '***'
+            if isinstance(block, dict):
+                for field in ('token', 'api_token'):
+                    if block.get(field):
+                        block[field] = '***'
         if s.get('incidents'):
             s['incidents'] = dict(s['incidents'])
             for k in ('telegram_token', 'vlogs_password'):

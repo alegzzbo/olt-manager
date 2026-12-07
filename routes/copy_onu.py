@@ -382,13 +382,15 @@ def read():
         return jsonify({'error': 'olt required'}), 400
 
     from connection_manager import cm
+    user = get_current_user()
+    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {}
 
     def _emit(msg, done=False, error='', onus=None, errors=None):
         payload = {'task_id': task_id, 'msg': msg, 'done': done, 'error': error}
         if onus is not None: payload['onus'] = onus
         if errors is not None: payload['errors'] = errors
         try:
-            cm._sio.emit('copy_read_progress', payload)
+            cm._sio.emit('copy_read_progress', payload, **sio_kw)
         except Exception:
             pass
 
@@ -648,13 +650,14 @@ def _start_copy(data, cfg, port_key, cleanup):
 
     # Return task_id immediately — execution streams via Socket.IO
     from connection_manager import cm
+    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {}
 
     def _emit(msg: str, done: bool = False, error: str = ''):
         try:
             from connection_manager import cm as _cm
             _cm._sio.emit('copy_progress', {
                 'task_id': task_id, 'msg': msg, 'done': done, 'error': error
-            })
+            }, **sio_kw)
         except Exception:
             pass
 

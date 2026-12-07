@@ -379,6 +379,20 @@ def create_app() -> Flask:
         async_mode='threading',   # must match gunicorn worker: gthread
     )
 
+    @socketio.on('connect')
+    def _sio_connect(auth_data=None):
+        from auth import refresh_session
+        u = refresh_session()
+        if u is None:
+            return False
+        from flask import session as _sess
+        from flask_socketio import join_room
+        uname = _sess.get('user')
+        if uname:
+            join_room(f'user:{uname}')
+        if u.get('role', 'user') in ('admin', 'user'):
+            join_room('operators')
+
     # Warm OLT Telnet pools after (re)start so reload doesn't slow the first request.
     # Disable with OLT_WARMUP=0.
     if os.environ.get('OLT_WARMUP', '1') != '0':

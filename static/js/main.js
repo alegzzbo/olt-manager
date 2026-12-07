@@ -318,7 +318,8 @@ async function api(method, path, body) {
   })();
   if(method === 'GET') {
     _pendingGets.set(path, promise);
-    promise.finally(() => _pendingGets.delete(path));
+    const _clearPending = () => { _pendingGets.delete(path); };
+    promise.then(_clearPending, _clearPending);
   }
   return promise;
 }
@@ -3071,7 +3072,7 @@ function renderCopyTable(){
 }
 
 function extractVlan(o){
-  const lines=[...(o.pon_mng_lines||[]),...(o.interface_lines||[])];
+  const lines=[...(o.pon_mng_lines||[]),...(o.interface_lines||[]),...(o.vport_lines||[])];
   for(const l of lines){
     const m=l.match(/vlan\s+(\d+)/i)||l.match(/def-vlan\s+(\d+)/i)||l.match(/user-vlan\s+(\d+)/i);
     if(m)return m[1];
@@ -3085,16 +3086,9 @@ function cpAllGlobVlan(){openModal('gvlan-modal');}
 function gvlanApply(){
   const nv=gv('gvlan-val').trim();
   if(!nv){toast('Введите VLAN','warn');return;}
+  if(!/^\d{1,4}$/.test(nv)||+nv<1||+nv>4094){toast('VLAN должен быть от 1 до 4094','warn');return;}
   S.copyOnus.forEach((o,i)=>{
     if(!o.checked)return;
-    // replace vlan numbers in lines
-    const replVlan=line=>line.replace(/\b\d{2,4}\b/g, m=>{
-      // Only replace if it looks like a VLAN (100-4094 range ish)
-      const n=parseInt(m);
-      if(n>=1&&n<=4094&&m.length>=2)return nv;
-      return m;
-    });
-    // Actually safer: replace specific patterns
     const rep=line=>line
       .replace(/(vlan\s+)\d+/gi,`$1${nv}`)
       .replace(/(def-vlan\s+)\d+/gi,`$1${nv}`)
@@ -3102,6 +3096,7 @@ function gvlanApply(){
       .replace(/(up-vlan\s+)\d+/gi,`$1${nv}`);
     S.copyOnus[i].interface_lines=(o.interface_lines||[]).map(rep);
     S.copyOnus[i].pon_mng_lines=(o.pon_mng_lines||[]).map(rep);
+    S.copyOnus[i].vport_lines=(o.vport_lines||[]).map(rep);
   });
   closeModal('gvlan-modal');
   renderCopyTable();
@@ -6485,6 +6480,16 @@ function esbBatchCopy() {
 let _esbMultiRecords = [];
 let _esbMultiSort    = {col: 'User_Name', asc: true};
 
+function _esbMkBtn(text, onClick, compact) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'btn bg bsm';
+  if(compact) b.style.cssText = 'padding:1px 5px;font-size:10px';
+  b.textContent = text;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
 function esbMultiRender() {
   const {col, asc} = _esbMultiSort;
   const colKey = {login:'User_Name', sn:'onusn', olt:'_olt_real', onu:'_iface'}[col] || col;
@@ -6499,38 +6504,48 @@ function esbMultiRender() {
     return `<th style="padding:2px 6px;text-align:left;cursor:pointer;user-select:none;${active?'color:var(--acc)':''}"
       onclick="esbMultiSortBy('${EA(key)}')">${E(label)}${active?' '+arrow:''}</th>`;
   };
-  const rows = sorted.map(r => {
+  const rows = sorted.map((r, idx) => {
     const rOlt   = r._olt_real || r.olt || '';
     const rIface = r._iface || '';
     const rLogin = r.User_Name || '';
     const rSn    = r.onusn || '';
-    let btns = '';
-    if(rIface && rOlt)
-      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="nav('diag',document.querySelector('.ni[onclick*=diag]'));
-        setTimeout(()=>{ diagOltSelect('${E(rOlt)}','${E(rOlt)}'); gv2('d-onu','${E(rIface)}'); setTimeout(diagRun,300); },200)">🔍</button>`;
-    if(rLogin)
-      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${EA(rLogin)}');brasSearch()">🌐</button>`;
-    if(rSn)
-      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="cpText('${EA(rSn)}')">📋SN</button>`;
-    if(rIface)
-      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="cpText('${EA(rIface)}')">📋ONU</button>`;
     return `<tr style="border-top:1px solid var(--brd)">
       <td style="padding:3px 6px">${E(rLogin||'—')}</td>
       <td style="padding:3px 6px">${E(rSn||'—')}</td>
       <td style="padding:3px 6px">${E(rOlt||'—')}</td>
       <td style="padding:3px 6px">${E(rIface||'—')}</td>
-      <td style="padding:3px 4px;white-space:nowrap">${btns}</td>
+      <td class="esb-m-acts" data-idx="${idx}" style="padding:3px 4px;white-space:nowrap"></td>
     </tr>`;
   }).join('');
-  document.getElementById('esb-result-grid').innerHTML =
+  const grid = document.getElementById('esb-result-grid');
+  grid.innerHTML =
     `<div class="dk" style="grid-column:1/-1;color:var(--acc);margin-bottom:4px">Найдено записей: ${_esbMultiRecords.length}</div>` +
     `<div style="grid-column:1/-1"><table style="font-size:11px;border-collapse:collapse;width:100%">` +
     `<tr style="color:var(--txt3)">${th('login','ЛОГИН')}${th('sn','SN')}${th('olt','OLT')}${th('onu','ONU')}<th></th></tr>` +
     rows + `</table></div>`;
+  grid.querySelectorAll('td.esb-m-acts').forEach(td => {
+    const r = sorted[Number(td.dataset.idx)];
+    if(!r) return;
+    const rOlt   = r._olt_real || r.olt || '';
+    const rIface = r._iface || '';
+    const rLogin = r.User_Name || '';
+    const rSn    = r.onusn || '';
+    if(rIface && rOlt) {
+      td.append(_esbMkBtn('🔍', () => {
+        nav('diag', document.querySelector('.ni[onclick*=diag]'));
+        setTimeout(() => { diagOltSelect(rOlt, rOlt); gv2('d-onu', rIface); setTimeout(diagRun, 300); }, 200);
+      }, true));
+    }
+    if(rLogin) {
+      td.append(_esbMkBtn('🌐', () => {
+        nav('bras', document.querySelector('.ni[onclick*=bras]'));
+        gv2('bq', rLogin);
+        brasSearch();
+      }, true));
+    }
+    if(rSn) td.append(_esbMkBtn('📋SN', () => cpText(rSn), true));
+    if(rIface) td.append(_esbMkBtn('📋ONU', () => cpText(rIface), true));
+  });
 }
 
 function esbMultiSortBy(col) {
@@ -6595,8 +6610,8 @@ async function esbSearch(force=false) {
     // BRAS block hidden — use BRAS button to look up session
     hide('esb-bras-wrap');
 
-    // Action buttons — only for single record mode
-    let actions = '';
+    // Action buttons — only for single record mode (DOM listeners, no inline JS string interpolation)
+    const actionBtns = [];
     if(!(d.count > 1 && d.all)) {
       const sn      = data.onusn || '';
       const login   = data.User_Name || '';
@@ -6604,23 +6619,27 @@ async function esbSearch(force=false) {
       const llid    = data.llid || '';
       const onuAddr = (data.port && llid) ? `gpon-onu_${data.port}:${llid}` : '';
       if(onuAddr && olt) {
-        actions += `<button class="btn bg bsm"
-          onclick="nav('diag',document.querySelector('.ni[onclick*=diag]'));
-          setTimeout(()=>{ diagOltSelect('${E(olt)}','${E(olt)}'); gv2('d-onu','${E(onuAddr)}'); setTimeout(diagRun, 300); }, 200)">
-          🔍 Диагностика</button>`;
+        actionBtns.push(_esbMkBtn('🔍 Диагностика', () => {
+          nav('diag', document.querySelector('.ni[onclick*=diag]'));
+          setTimeout(() => { diagOltSelect(olt, olt); gv2('d-onu', onuAddr); setTimeout(diagRun, 300); }, 200);
+        }));
       } else if(sn) {
-        actions += `<button class="btn bg bsm"
-          onclick="nav('diag',document.querySelector('.ni[onclick*=diag]'));
-          setTimeout(()=>{ gv2('d-sn','${E(sn)}'); document.getElementById('d-sn').dispatchEvent(new Event('input')); }, 150)">
-          🔍 Диагностика</button>`;
+        actionBtns.push(_esbMkBtn('🔍 Диагностика', () => {
+          nav('diag', document.querySelector('.ni[onclick*=diag]'));
+          setTimeout(() => { gv2('d-sn', sn); document.getElementById('d-sn').dispatchEvent(new Event('input')); }, 150);
+        }));
       }
-      if(login) actions += `<button class="btn bg bsm"
-        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${EA(login)}');brasSearch()">
-        🌐 BRAS</button>`;
-      if(sn) actions += `<button class="btn bg bsm" onclick="cpText('${EA(sn)}')">📋 SN</button>`;
-      if(onuIface !== '—') actions += `<button class="btn bg bsm" onclick="cpText('${EA(onuIface)}')">📋 ONU</button>`;
+      if(login) {
+        actionBtns.push(_esbMkBtn('🌐 BRAS', () => {
+          nav('bras', document.querySelector('.ni[onclick*=bras]'));
+          gv2('bq', login);
+          brasSearch();
+        }));
+      }
+      if(sn) actionBtns.push(_esbMkBtn('📋 SN', () => cpText(sn)));
+      if(onuIface !== '—') actionBtns.push(_esbMkBtn('📋 ONU', () => cpText(onuIface)));
     }
-    document.getElementById('esb-actions').innerHTML = actions;
+    document.getElementById('esb-actions').replaceChildren(...actionBtns);
 
     show('esb-result-card');
   } catch(e) {

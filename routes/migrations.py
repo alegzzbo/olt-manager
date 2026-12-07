@@ -1,7 +1,7 @@
 """Migration log routes — /api/migrations/"""
 from flask import Blueprint, jsonify, request
 from auth import login_required
-from db import db_conn, fetchall, execute
+from db import db_conn, fetchall, fetchall_in, execute
 
 mig_bp = Blueprint('migrations', __name__, url_prefix='/api/migrations')
 
@@ -190,37 +190,42 @@ def reverse_lookup():
                       {r['sn'] for r in tgt_sns}
 
             results = []
-            for sn in sorted(all_sns):
-                # Full history for this SN from both tables
-                regs = fetchall(db,
-                    'SELECT timestamp, olt, onu_iface AS port, '
-                    '       onu_type, vlan, operator, \'registration\' AS event_type '
-                    'FROM registrations WHERE sn=? ORDER BY timestamp DESC',
-                    (sn,))
-                migs = fetchall(db,
-                    'SELECT timestamp, target_olt AS olt, target_port AS port, '
-                    '       source_olt, source_port, operator, notes, '
-                    '       \'migration\' AS event_type '
-                    'FROM migrations WHERE sn=? ORDER BY timestamp DESC',
-                    (sn,))
+            if all_sns:
+                from collections import defaultdict
+                by_sn: dict[str, list[dict]] = defaultdict(list)
+                serials = sorted(all_sns)
+                for r in fetchall_in(db,
+                        'SELECT sn, timestamp, olt, onu_iface AS port, '
+                        '       onu_type, vlan, operator, \'registration\' AS event_type '
+                        'FROM registrations WHERE sn IN ({ph})',
+                        serials, chunk=400):
+                    d = dict(r)
+                    sn = d.pop('sn')
+                    by_sn[sn].append(d)
+                for m in fetchall_in(db,
+                        'SELECT sn, timestamp, target_olt AS olt, target_port AS port, '
+                        '       source_olt, source_port, operator, notes, '
+                        '       \'migration\' AS event_type '
+                        'FROM migrations WHERE sn IN ({ph})',
+                        serials, chunk=400):
+                    d = dict(m)
+                    sn = d.pop('sn')
+                    by_sn[sn].append(d)
 
-                history = sorted(
-                    [dict(r) for r in regs] + [dict(m) for m in migs],
-                    key=lambda e: e['timestamp'], reverse=True
-                )
-
-                if not history:
-                    continue
-
-                latest = history[0]
-                results.append({
-                    'sn':         sn,
-                    'last_olt':   latest['olt'],
-                    'last_port':  latest['port'],
-                    'last_event': latest['event_type'],
-                    'last_ts':    latest['timestamp'],
-                    'history':    history,
-                })
+                for sn in serials:
+                    history = by_sn.get(sn)
+                    if not history:
+                        continue
+                    history.sort(key=lambda e: e['timestamp'], reverse=True)
+                    latest = history[0]
+                    results.append({
+                        'sn':         sn,
+                        'last_olt':   latest['olt'],
+                        'last_port':  latest['port'],
+                        'last_event': latest['event_type'],
+                        'last_ts':    latest['timestamp'],
+                        'history':    history,
+                    })
 
 
         # Sort by last event time descending

@@ -416,5 +416,171 @@ class MiscTests(unittest.TestCase):
             self.assertIn('id="mon-bras-tbody"', html)
 
 
+class AuditFixesTests(unittest.TestCase):
+    def test_settings_masks_zabbix_api_token_and_esb_token_for_user(self):
+        from routes.settings import settings_bp
+        app = Flask(__name__)
+        app.secret_key = 't'
+        app.register_blueprint(settings_bp)
+        client = app.test_client()
+        with client.session_transaction() as s:
+            s['user'] = 'bob'
+        fake_settings = {
+            'olts': [], 'bras': [], 'olt_credentials': {}, 'api_keys': [{'name': 'k', 'key': 'secret'}],
+            'esb': {'token': 'esb-secret'},
+            'zabbix': {'token': 'z-tok', 'api_token': 'z-api-tok'},
+        }
+        with patch('routes.settings.load_settings', return_value=fake_settings), \
+             patch('db.load_users', return_value={'bob': {'role': 'user', 'password': ''}}):
+            r = client.get('/api/settings')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json['esb']['token'], '***')
+        self.assertEqual(r.json['zabbix']['token'], '***')
+        self.assertEqual(r.json['zabbix']['api_token'], '***')
+        self.assertNotIn('api_keys', r.json)
+
+    def test_socketio_requires_authenticated_session(self):
+        import app as appmod
+        with patch('auth.load_users', return_value={'bob': {'role': 'user', 'password': '', 'prefs': {}}}):
+            flask_app = _make_app()
+            sio_client_unauth = appmod.socketio.test_client(flask_app)
+            self.assertFalse(sio_client_unauth.is_connected())
+
+            http_client = flask_app.test_client()
+            with http_client.session_transaction() as s:
+                s['user'] = 'bob'
+                s['role'] = 'user'
+            sio_client_auth = appmod.socketio.test_client(flask_app, flask_test_client=http_client)
+            self.assertTrue(sio_client_auth.is_connected())
+            sio_client_auth.disconnect()
+
+    def test_duplicates_delete_validates_iface_and_checks_olt_errors(self):
+        from routes.oxidized import oxidized_bp
+        from parsers import OltOutputError
+        app = Flask(__name__)
+        app.secret_key = 't'
+        app.register_blueprint(oxidized_bp)
+        client = app.test_client()
+        with client.session_transaction() as s:
+            s['user'] = 'adm'
+        cfg = {'name': 'OLT1', 'host': '192.0.2.10', 'vendor': 'zte', 'prompt': '#',
+               'cmds': {'conf_t': 'conf t', 'write': 'write'}}
+
+        with patch('olt_driver.get_olt_config', return_value=cfg), \
+             patch('olt_driver.olt_run_write') as wr:
+            r_bad = client.post('/api/oxidized/duplicates/delete', json={
+                'items': [{'olt_name': 'OLT1', 'onu_iface': 'gpon-onu_1/1/1\nreload:1'}]
+            })
+        self.assertEqual(r_bad.status_code, 200)
+        self.assertEqual(r_bad.json['ok'], 0)
+        self.assertEqual(r_bad.json['results'][0]['error'], 'bad format')
+        wr.assert_not_called()
+
+        with patch('olt_driver.get_olt_config', return_value=cfg), \
+             patch('olt_driver.olt_run_write', side_effect=OltOutputError('%Error bad')), \
+             patch('db.execute') as db_exec:
+            r_fail = client.post('/api/oxidized/duplicates/delete', json={
+                'items': [{'olt_name': 'OLT1', 'onu_iface': 'gpon-onu_1/1/1:5'}]
+            })
+        self.assertEqual(r_fail.status_code, 200)
+        self.assertEqual(r_fail.json['ok'], 0)
+        self.assertEqual(r_fail.json['failed'], 1)
+        db_exec.assert_not_called()
+
+    def test_telegram_empty_export_preserves_since_id(self):
+        import io
+        from telegram_parser import parse_telegram
+        buf = io.StringIO('{"messages": []}')
+        result, max_id = parse_telegram(buf, since_id=37)
+        self.assertEqual(result, {})
+        self.assertEqual(max_id, 37)
+
+    def test_esb_failure_returns_502_and_does_not_negative_cache(self):
+        from routes.esb import esb_bp, _mem, _mem_lock
+        app = Flask(__name__)
+        app.secret_key = 't'
+        app.register_blueprint(esb_bp)
+        client = app.test_client()
+        with client.session_transaction() as s:
+            s['user'] = 'bob'
+        with _mem_lock:
+            _mem.clear()
+        with patch('routes.esb._get_esb_token', return_value='tok'), \
+             patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
+             patch('routes.esb.safe_urlopen', side_effect=TimeoutError('esb down')):
+            r = client.get('/api/esb/search?q=abon1')
+        self.assertEqual(r.status_code, 502)
+        with _mem_lock:
+            self.assertNotIn(('neg', 'abon1'), _mem)
+
+    def test_load_settings_does_not_cache_defaults_on_db_error(self):
+        db.invalidate_settings_cache()
+        with patch('db.db_conn', side_effect=RuntimeError('db down')):
+            snap, ver = db.load_settings_with_version()
+        self.assertIn('olts', snap)
+        self.assertIsNone(db._settings_cache)
+
+    def test_save_setting_key_updates_only_one_key(self):
+        db.init_db()
+        db.save_settings({'olts': [{'name': 'OLT1'}], 'tg_last_msg_id': 10})
+        db.save_setting_key('tg_last_msg_id', 42)
+        loaded = db.load_settings()
+        self.assertEqual(loaded['tg_last_msg_id'], 42)
+        self.assertEqual(loaded['olts'], [{'name': 'OLT1'}])
+
+    def test_incident_rca_handles_cyclic_topology(self):
+        import incident_rca
+        topo = {
+            'olts': {'OLT1': {'uplink': 'SW1'}, 'OLT2': {'uplink': 'SW1'}},
+            'switches': {
+                'SW1': {'ip': '192.0.2.1', 'parent': 'SW2'},
+                'SW2': {'ip': '192.0.2.2', 'parent': 'SW1'},
+            },
+        }
+        cfg = {'rca_window_min': 15, 'rca_port_min': 3, 'rca_olt_min': 2, 'topology': topo}
+        roots = [
+            {'id': 1, 'olt': 'OLT1', 'port': '', 'scope': 'olt', 'cause_tag': 'olt_unreachable', 'olt_reach': 'down'},
+            {'id': 2, 'olt': 'OLT2', 'port': '', 'scope': 'olt', 'cause_tag': 'olt_unreachable', 'olt_reach': 'down'},
+        ]
+        applied = []
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('incident_rca.db_conn', return_value=unittest.mock.MagicMock()), \
+             patch('incident_rca.fetchall', return_value=roots), \
+             patch('incident_rca._recheck_switch_masters', return_value=[]), \
+             patch('incident_rca._alive', return_value=False), \
+             patch('incident_rca._switch_evidence', return_value={}), \
+             patch('incident_rca._apply', side_effect=lambda plan, *a: applied.append(plan) or [10]):
+            res = incident_rca.run_rca()
+        self.assertEqual(res, [10])
+        self.assertEqual(len(applied[0]), 1)
+        self.assertEqual(set(applied[0][0]['members']), {1, 2})
+
+    def test_migrations_reverse_lookup_batches_queries(self):
+        from routes.migrations import mig_bp
+        app = Flask(__name__)
+        app.secret_key = 't'
+        app.register_blueprint(mig_bp)
+        client = app.test_client()
+        with client.session_transaction() as s:
+            s['user'] = 'bob'
+        db.init_db()
+        with db.db_conn() as conn:
+            db.execute(conn, 'DELETE FROM registrations')
+            db.execute(conn, 'DELETE FROM migrations')
+            db.execute(conn,
+                "INSERT INTO registrations (timestamp, sn, olt, onu_iface, onu_type, vlan, operator) "
+                "VALUES ('2026-12-01 10:00:00', 'ZTEG11111111', 'OLT1', 'gpon-onu_1/1/1:1', 'F660', '100', 'op')")
+            db.execute(conn,
+                "INSERT INTO migrations (timestamp, sn, source_olt, source_port, target_olt, target_port, operator, notes) "
+                "VALUES ('2026-12-02 10:00:00', 'ZTEG11111111', 'OLT1', 'gpon-onu_1/1/1:1', 'OLT2', 'gpon-onu_1/1/2:3', 'op', '')")
+        r = client.get('/api/migrations/reverse?olt=OLT1&port=gpon-olt_1/1/1')
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json['found'], 1)
+        res0 = r.json['results'][0]
+        self.assertEqual(res0['sn'], 'ZTEG11111111')
+        self.assertEqual(res0['last_event'], 'migration')
+        self.assertEqual(len(res0['history']), 2)
+
+
 if __name__ == '__main__':
     unittest.main()

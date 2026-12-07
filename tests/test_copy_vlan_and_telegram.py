@@ -255,21 +255,21 @@ class TelegramImportTests(unittest.TestCase):
         ]}
         with (
             patch('db.load_settings', return_value={'tg_last_msg_id': 1}),
-            patch('db.save_settings') as save_settings,
+            patch('db.save_setting_key') as save_setting_key,
             patch('telegram_parser.save_address_book', return_value=1) as save_book,
             patch('routes.address.audit'),
         ):
             failed = client.post('/api/address/import', data={'file': (io.BytesIO(b'{'), 'export.json')})
             self.assertEqual(failed.status_code, 500)
             save_book.assert_not_called()
-            save_settings.assert_not_called()
+            save_setting_key.assert_not_called()
 
             encoded = json.dumps(export, ensure_ascii=False).encode('utf-8-sig')
             response = client.post('/api/address/import', data={'file': (io.BytesIO(encoded), 'export.json')})
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json['max_id'], 2)
             save_book.assert_called_once_with({'ZTEGC1234567': ('', 'ул. Ленина, 12')})
-            save_settings.assert_called_once_with({'tg_last_msg_id': 2})
+            save_setting_key.assert_called_once_with('tg_last_msg_id', 2)
 
     def test_second_import_gets_conflict(self):
         client = _authenticated_client(address_bp)

@@ -23,21 +23,21 @@ def import_telegram():
     Full import (force_full=True) is admin-only."""
     from flask import session
     _role = session.get('role', '') or ''
-    force_full = request.form.get('full', '') == '1'
-    # Non-admins can only do incremental import
-    if force_full and _role != 'admin':
-        return jsonify({'error': 'Полный сброс доступен только администратору'}), 403
-    if 'file' not in request.files:
-        return jsonify({'error': 'file required'}), 400
-    f = request.files['file']
-    if not f.filename.endswith('.json'):
-        return jsonify({'error': 'json file required'}), 400
-
     if not _telegram_import_lock.acquire(blocking=False):
         return jsonify({'error': 'Импорт Telegram уже выполняется'}), 409
     try:
+        force_full = request.form.get('full', '') == '1'
+        # Non-admins can only do incremental import
+        if force_full and _role != 'admin':
+            return jsonify({'error': 'Полный сброс доступен только администратору'}), 403
+        if 'file' not in request.files:
+            return jsonify({'error': 'file required'}), 400
+        f = request.files['file']
+        if not f.filename.endswith('.json'):
+            return jsonify({'error': 'json file required'}), 400
+
         from telegram_parser import parse_telegram, save_address_book
-        from db import load_settings, save_settings
+        from db import load_settings, save_setting_key
 
         # Get last imported message_id
         s = load_settings()
@@ -46,9 +46,8 @@ def import_telegram():
         db, max_id = parse_telegram(f.stream, since_id=since_id)
         count = save_address_book(db)
 
-        # Save new max_id
-        s['tg_last_msg_id'] = max_id
-        save_settings(s)
+        # Save only tg_last_msg_id so concurrent settings/API-key edits are never overwritten
+        save_setting_key('tg_last_msg_id', max_id)
 
         user = get_current_user()
         audit(user, 'address_import', '',
