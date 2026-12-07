@@ -316,7 +316,7 @@ class UrlGuardTests(unittest.TestCase):
 
 class CryptoStrictTests(unittest.TestCase):
     SETTINGS = {'olts': [{'name': 'o', 'password': 'pw'}], 'api_keys': [{'name': 'k', 'key': 'secretkey'}],
-                '_secret_key': 'sess'}
+                'esb': {'token': 'esbtok'}, '_secret_key': 'sess'}
 
     def test_fail_closed_without_cipher(self):
         with patch('crypto._get_fernet', return_value=None):
@@ -336,6 +336,7 @@ class CryptoStrictTests(unittest.TestCase):
         with patch('crypto._get_fernet', return_value=Fernet(Fernet.generate_key())):
             enc = crypto.encrypt_settings(self.SETTINGS, strict=True)
             self.assertTrue(enc['api_keys'][0]['key'].startswith('enc:'))
+            self.assertTrue(enc['esb']['token'].startswith('enc:'))
             self.assertTrue(enc['_secret_key'].startswith('enc:'))
             self.assertEqual(crypto.decrypt_settings(enc), self.SETTINGS)
 
