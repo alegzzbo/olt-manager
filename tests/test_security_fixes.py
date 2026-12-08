@@ -448,10 +448,6 @@ class AuditFixesTests(unittest.TestCase):
         from routes import esb
         with patch('db.load_settings', return_value={'esb': {'url': 'https://esb.example.com/hook/'}}):
             self.assertEqual(esb._get_esb_base(), 'https://esb.example.com/hook')
-        with patch('db.load_settings', return_value={'esb': {'url': 'https://esb.example.com/hook/cpe/'}}):
-            self.assertEqual(esb._get_esb_base(), 'https://esb.example.com/hook')
-        with patch('db.load_settings', return_value={'esb': {'url': 'https://esb.example.com/hook/loginbycpe'}}):
-            self.assertEqual(esb._get_esb_base(), 'https://esb.example.com/hook')
         with patch('db.load_settings', return_value={'esb': {'url': ''}}), \
              patch.object(esb, '_ESB_DEFAULT', 'https://env.example.com/hook/'):
             self.assertEqual(esb._get_esb_base(), 'https://env.example.com/hook')
@@ -533,6 +529,81 @@ class AuditFixesTests(unittest.TestCase):
         self.assertEqual(r.status_code, 502)
         with _mem_lock:
             self.assertNotIn(('neg', 'abon1'), _mem)
+
+    def test_esb_empty_200_body_and_invalid_json_handling(self):
+        from routes.esb import esb_bp, _mem, _mem_lock
+        app = Flask(__name__)
+        app.secret_key = 't'
+        app.register_blueprint(esb_bp)
+        client = app.test_client()
+        with client.session_transaction() as s:
+            s['user'] = 'bob'
+
+        class _Resp:
+            def __init__(self, payload):
+                self._payload = payload
+            def read(self):
+                return self._payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        def fake_empty_then_pppoe(req, timeout=10):
+            if 'lklogin=' in req.full_url:
+                return _Resp(b'')
+            return _Resp(b'[{"onusn":"ZTEG12345678","olt":"OLT1","User_Name":"abon_pppoe"}]')
+
+        db.init_db()
+        with _mem_lock:
+            _mem.clear()
+        with patch('routes.esb._get_esb_token', return_value='tok'), \
+             patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
+             patch('routes.esb.safe_urlopen', side_effect=fake_empty_then_pppoe):
+            r = client.get('/api/esb/search?q=abon_pppoe&force=1')
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json['found'])
+        self.assertEqual(r.json['data']['onusn'], 'ZTEG12345678')
+        self.assertEqual(r.json['data']['_search_type'], 'pppoelogin')
+
+        with _mem_lock:
+            _mem.clear()
+        with patch('routes.esb._get_esb_token', return_value='tok'), \
+             patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
+             patch('routes.esb.safe_urlopen', side_effect=lambda req, timeout=10: _Resp(b' \r\n\t ')):
+            r_miss = client.get('/api/esb/search?q=missing_user&force=1')
+        self.assertEqual(r_miss.status_code, 200)
+        self.assertFalse(r_miss.json['found'])
+
+        with _mem_lock:
+            _mem.clear()
+        with patch('routes.esb._get_esb_token', return_value='tok'), \
+             patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
+             patch('routes.esb.safe_urlopen', side_effect=lambda req, timeout=10: _Resp(b'<html>Bad Gateway</html>')):
+            r_bad = client.get('/api/esb/search?q=bad_json_user&force=1')
+        self.assertEqual(r_bad.status_code, 502)
+        self.assertIn('Bad Gateway', r_bad.json['error'])
+        with _mem_lock:
+            self.assertNotIn(('neg', 'bad_json_user'), _mem)
+
+        # Numeric lklogin differing from User_Name (PPPoE) works and populates list cache
+        with _mem_lock:
+            _mem.clear()
+        with patch('routes.esb._get_esb_token', return_value='tok'), \
+             patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
+             patch('routes.esb.safe_urlopen', side_effect=lambda req, timeout=10: _Resp(
+                 b'[{"account_id":99990001,"uid":11112222,"User_Name":"33334444","port":"1/2/1","olt":"OLT1","llid":"18","onusn":"ZTEG00001111"}]'
+             )):
+            r_lk = client.get('/api/esb/search?q=11112222&force=1')
+        self.assertEqual(r_lk.status_code, 200)
+        self.assertTrue(r_lk.json['found'])
+        self.assertEqual(r_lk.json['data']['User_Name'], '33334444')
+        with patch('routes.esb._get_esb_token', return_value='tok'), \
+             patch('routes.esb.safe_urlopen', side_effect=AssertionError('should hit cache')):
+            r_cached = client.get('/api/esb/search?q=11112222')
+        self.assertEqual(r_cached.status_code, 200)
+        self.assertTrue(r_cached.json['found'])
+        self.assertTrue(r_cached.json['cached'])
 
     def test_load_settings_does_not_cache_defaults_on_db_error(self):
         db.invalidate_settings_cache()

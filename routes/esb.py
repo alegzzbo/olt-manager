@@ -205,14 +205,13 @@ _ESB_DEFAULT = __import__('os').environ.get('OLT_ESB_URL', '').strip()
 
 def _get_esb_base() -> str:
     """Get ESB base URL from settings, fallback to OLT_ESB_URL."""
-    import os, re
+    import os
     try:
         from db import load_settings
         cfg_url = load_settings().get('esb', {}).get('url', '')
     except Exception:
         cfg_url = ''
     base = (cfg_url or os.environ.get('OLT_ESB_URL', '') or _ESB_DEFAULT).strip().rstrip('/')
-    base = re.sub(r'/(?:cpe|loginbycpe)$', '', base, flags=re.I)
     if base.startswith('enc:'):
         log.warning('ESB URL could not be decrypted — check OLT_ENCRYPT_KEY or re-save URL in Настройки → ESB')
     return base
@@ -235,11 +234,33 @@ def _esb_get(path: str, token: str, timeout: int = 10) -> list:
     })
     try:
         with safe_urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read())
-            # Normalize to list
-            items = data if isinstance(data, list) else ([data] if data else [])
+            raw = resp.read()
+            if isinstance(raw, (bytes, bytearray)):
+                text = raw.decode('utf-8-sig', errors='replace').strip()
+            elif raw is None:
+                text = ''
+            else:
+                text = str(raw).lstrip('\ufeff').strip()
+            if not text:
+                log.debug(f'ESB {path}: empty response body')
+                return []
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError as e:
+                snippet = ' '.join(text.split())[:100]
+                log.warning(f'ESB {url}: invalid JSON ({e}): {text[:200]}')
+                raise EsbUnavailable(f'ESB вернула некорректный JSON: {snippet}') from e
+            # Normalize to list of dicts
+            if isinstance(data, list):
+                items = [r for r in data if isinstance(r, dict)]
+            elif isinstance(data, dict) and data:
+                items = [data]
+            else:
+                items = []
             log.debug(f'ESB {path}: {len(items)} record(s)')
             return items
+    except EsbUnavailable:
+        raise
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors='replace')[:200]
         log.warning(f'ESB {url}: HTTP {e.code}: {body}')
