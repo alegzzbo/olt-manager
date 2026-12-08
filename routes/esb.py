@@ -205,13 +205,14 @@ _ESB_DEFAULT = __import__('os').environ.get('OLT_ESB_URL', '').strip()
 
 def _get_esb_base() -> str:
     """Get ESB base URL from settings, fallback to OLT_ESB_URL."""
-    import os
+    import os, re
     try:
         from db import load_settings
         cfg_url = load_settings().get('esb', {}).get('url', '')
     except Exception:
         cfg_url = ''
     base = (cfg_url or os.environ.get('OLT_ESB_URL', '') or _ESB_DEFAULT).strip().rstrip('/')
+    base = re.sub(r'/(?:cpe|loginbycpe)$', '', base, flags=re.I)
     if base.startswith('enc:'):
         log.warning('ESB URL could not be decrypted — check OLT_ENCRYPT_KEY or re-save URL in Настройки → ESB')
     return base

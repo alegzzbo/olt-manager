@@ -448,6 +448,10 @@ class AuditFixesTests(unittest.TestCase):
         from routes import esb
         with patch('db.load_settings', return_value={'esb': {'url': 'https://esb.example.com/hook/'}}):
             self.assertEqual(esb._get_esb_base(), 'https://esb.example.com/hook')
+        with patch('db.load_settings', return_value={'esb': {'url': 'https://esb.example.com/hook/cpe/'}}):
+            self.assertEqual(esb._get_esb_base(), 'https://esb.example.com/hook')
+        with patch('db.load_settings', return_value={'esb': {'url': 'https://esb.example.com/hook/loginbycpe'}}):
+            self.assertEqual(esb._get_esb_base(), 'https://esb.example.com/hook')
         with patch('db.load_settings', return_value={'esb': {'url': ''}}), \
              patch.object(esb, '_ESB_DEFAULT', 'https://env.example.com/hook/'):
             self.assertEqual(esb._get_esb_base(), 'https://env.example.com/hook')
