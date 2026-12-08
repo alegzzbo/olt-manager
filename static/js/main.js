@@ -4,6 +4,21 @@
 
 const THEMES = ['dark', 'marine', 'light'];
 
+// ════════════════════════════════════
+// STATE
+// ════════════════════════════════════
+const S = {
+  settings: null, role: 'user', user: '',
+  selSess: null,
+  diagOlt: null, diagOnu: null, diagMacs: [], diagInfoData: {}, diagSigData: {},
+  copyOnus: [], editIdx: null,
+  migPage: 1,
+  regPollTimer: null, regOnuIface: null, regOlt: null,
+  theme: 'dark',
+  pwTarget: null,
+  gemRowCount: 0,
+};
+
 function themeApply(t) {
   const theme = THEMES.includes(t) ? t : 'dark';
   document.documentElement.setAttribute('data-theme', theme);
@@ -64,21 +79,6 @@ async function themeLoad() {
     // 401 or network error — keep localStorage value, already applied
   }
 }
-
-// ════════════════════════════════════
-// STATE
-// ════════════════════════════════════
-const S = {
-  settings: null, role: 'user', user: '',
-  selSess: null,
-  diagOlt: null, diagOnu: null, diagMacs: [], diagInfoData: {}, diagSigData: {},
-  copyOnus: [], editIdx: null,
-  migPage: 1,
-  regPollTimer: null, regOnuIface: null, regOlt: null,
-  theme: localStorage.getItem('theme') || 'dark',
-  pwTarget: null,
-  gemRowCount: 0,
-};
 
 // ════════════════════════════════════
 // Hot-reload: poll /api/version every 30s

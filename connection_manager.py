@@ -1428,9 +1428,9 @@ class ConnectionManager:
                         log.warning(f'uncfg SNMP failed for {t["name"]}, falling back to telnet: {snmp_err}')
                         rows = []
 
-                # C620: a successful empty SNMP answer is trusted (no Telnet session).
-                # Other ZTE: an empty answer is double-checked over Telnet.
-                if not rows and t.get('uncfg_cmd') and not (snmp_ok and vendor == 'zte_c620'):
+                # Successful empty SNMP answer is trusted for ZTE (no Telnet session).
+                # Fall back to Telnet only when SNMP was unavailable or failed.
+                if not rows and not snmp_ok and t.get('uncfg_cmd'):
                     source = 'telnet'
                     outs = await self._olt_run_async(
                         t['host'], t['username'], t['password'],
@@ -1488,7 +1488,7 @@ class ConnectionManager:
                 self._rogue[t['name']] = {
                     'rogues':     onus,
                     'checked_at': utcnow().isoformat(),
-                    'source':     'snmp',
+                    'source':     source,
                     'host':       host,
                 }
             _uncfg_cache_save(t['name'], onus)

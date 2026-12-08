@@ -186,6 +186,41 @@ class ConnectionManagerFixTests(unittest.TestCase):
             cm_real._health_alert('allowed when enabled')
         self.assertEqual(sent, ['allowed when enabled'])
 
+    def test_uncfg_trusts_empty_snmp_for_c320_and_falls_back_on_error(self):
+        async def run():
+            cm = ConnectionManager.__new__(ConnectionManager)
+            cm._rogue = {}
+            cm._rogue_lock = __import__('threading').Lock()
+            cm._sio = None
+            cm._olt_run_async = AsyncMock(return_value=[''])
+            task = {
+                'name': 'OLT-C320', 'host': '192.0.2.60', 'community': 'public',
+                'vendor': 'zte', 'username': 'u', 'password': 'p', 'prompt': '#',
+                'username_prompt': 'Username:', 'password_prompt': 'Password:',
+                'uncfg_cmd': 'sh pon onu uncfg',
+            }
+
+            with patch('db.load_settings', return_value={'onu_model_map': []}), \
+                 patch('connection_manager._uncfg_cache_save'), \
+                 patch('snmp.get_uncfg_onus_snmp', AsyncMock(return_value=[])):
+                await cm._uncfg_tasks_async([task])
+            cm._olt_run_async.assert_not_awaited()
+            self.assertEqual(cm.get_rogue()['OLT-C320']['source'], 'snmp')
+            self.assertEqual(cm.get_rogue()['OLT-C320']['rogues'], [])
+
+            cm._olt_run_async = AsyncMock(return_value=[
+                'gpon-olt_1/1/1      F660       ZTEGC1111111       1234567890'
+            ])
+            with patch('db.load_settings', return_value={'onu_model_map': []}), \
+                 patch('connection_manager._uncfg_cache_save'), \
+                 patch('snmp.get_uncfg_onus_snmp', AsyncMock(side_effect=TimeoutError('snmp timeout'))):
+                await cm._uncfg_tasks_async([task])
+            cm._olt_run_async.assert_awaited_once()
+            self.assertEqual(cm.get_rogue()['OLT-C320']['source'], 'telnet')
+            self.assertEqual(len(cm.get_rogue()['OLT-C320']['rogues']), 1)
+
+        asyncio.run(run())
+
 
 class DiagAndApiActionTests(unittest.TestCase):
     def setUp(self):
