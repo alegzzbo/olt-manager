@@ -307,6 +307,7 @@ class OltSession:
         self._last_ok = 0.0          # wall-clock
         self._fail_count = 0
         self._ka_retry_at = 0.0
+        self._ka_ping_fails = 0
 
     def _get_raw_socket(self):
         """Get the actual underlying socket.socket object from telnetlib3 transport."""
@@ -352,8 +353,19 @@ class OltSession:
 
     def _force_close_socket(self):
         """Forcefully close underlying socket to prevent connection leaks."""
+        transport = self._get_transport()
         sock = self._get_raw_socket()
-        if sock is not None:
+        if transport is not None:
+            # Abort asyncio transport first so epoll/selector removes the fd before closing it.
+            try:
+                if hasattr(transport, 'abort'):
+                    transport.abort()
+                    log.info(f'OLT {self.host}[{self.index}] transport aborted')
+                elif hasattr(transport, 'close'):
+                    transport.close()
+            except Exception as e:
+                log.debug(f'OLT {self.host}[{self.index}] transport abort error: {e}')
+        elif sock is not None:
             try:
                 fd = sock.fileno() if hasattr(sock, 'fileno') else -1
                 log.info(f'OLT {self.host}[{self.index}] force-closing socket fd={fd}')
@@ -367,18 +379,6 @@ class OltSession:
                     log.debug(f'OLT {self.host}[{self.index}] close error: {e}')
             except Exception as e:
                 log.debug(f'OLT {self.host}[{self.index}] force close error: {e}')
-
-        # Also abort asyncio transport directly
-        transport = self._get_transport()
-        if transport is not None:
-            try:
-                if hasattr(transport, 'abort'):
-                    transport.abort()
-                    log.info(f'OLT {self.host}[{self.index}] transport aborted')
-                elif hasattr(transport, 'close'):
-                    transport.close()
-            except Exception as e:
-                log.debug(f'OLT {self.host}[{self.index}] transport abort error: {e}')
 
         self._transport = None
 
@@ -442,10 +442,16 @@ class OltSession:
             return await asyncio.wait_for(self._connect_inner(), timeout=40)
         except asyncio.TimeoutError:
             log.warning(f'OLT {self.host}[{self.index}] connect overall timeout (40s)')
-            self.connected = False
+            await self._cleanup_connection()
             self._last_error = 'таймаут логина (40с): нет промпта Username/Password/shell'
             self._fail_count += 1
             return False
+        except asyncio.CancelledError:
+            self._force_close_socket()
+            self.connected = False
+            self.reader = None
+            self.writer = None
+            raise
 
     async def _connect_inner(self):
         import traceback as _tb
@@ -503,18 +509,55 @@ class OltSession:
             return True
         except ConnectionRefusedError:
             log.warning(f'OLT {self.host}[{self.index}] connection refused')
+            self._force_close_socket()
+            self.reader = None
+            self.writer = None
             self.connected = False
             self._last_error = 'соединение отклонено (TCP/23)'
             self._fail_count += 1
             raise
+        except asyncio.CancelledError:
+            self._force_close_socket()
+            self.reader = None
+            self.writer = None
+            self.connected = False
+            raise
         except Exception as e:
             log.warning(f'OLT {self.host}[{self.index}] connect failed: {e}')
-            self.connected = False
+            await self._cleanup_connection()
             self._last_error = f'{type(e).__name__}: {e}'[:200]
             self._fail_count += 1
             return False
 
-    async def _cleanup_connection(self):
+    async def _logout_live_socket(self) -> None:
+        """Send exit/quit on a still-live socket so the OLT frees its VTY slot
+        immediately instead of keeping it in `who` until VTY idle timeout."""
+        if not self.writer or not self._is_socket_alive():
+            return
+        is_hw = self.shell_prompt == '>'
+        cmd = b'\r\nreturn\r\nquit\r\n' if is_hw else b'\r\nend\r\nexit\r\n'
+        try:
+            self.writer.write(cmd)
+            await asyncio.wait_for(self.writer.drain(), 0.4)
+            # Wait briefly for OLT EOF so SO_LINGER(1,0) on abort won't discard exit.
+            if self.reader is not None:
+                deadline = asyncio.get_running_loop().time() + 0.4
+                confirm_sent = False
+                while True:
+                    rem = deadline - asyncio.get_running_loop().time()
+                    if rem <= 0:
+                        break
+                    chunk = await asyncio.wait_for(self.reader.read(256), rem)
+                    if not chunk:
+                        break
+                    if is_hw and not confirm_sent and (b'y/n' in chunk.lower() or b'[n]' in chunk.lower()):
+                        confirm_sent = True
+                        self.writer.write(b'y\r\n')
+                        await asyncio.wait_for(self.writer.drain(), 0.2)
+        except Exception:
+            pass
+
+    async def _cleanup_connection(self, *, logout: bool = True):
         """Thoroughly clean up any existing connection."""
         self.connected = False
         cur = asyncio.current_task()
@@ -526,10 +569,13 @@ class OltSession:
                 pass
             self._ka_task = None
 
-        # Force close at socket level first
+        if logout and not self._lock.locked():
+            await self._logout_live_socket()
+
+        # Force close at socket/transport level
         self._force_close_socket()
 
-        # Then clean up writer/reader references
+        # Clean up writer/reader references
         if self.writer:
             try:
                 self.writer.close()
@@ -557,16 +603,11 @@ class OltSession:
         except asyncio.TimeoutError:
             pass
         try:
-            if self.writer and self._is_socket_alive():
-                self.writer.write(b'\r\nend\r\nexit\r\n')
-                await asyncio.wait_for(self.writer.drain(), 1.0)
-                await asyncio.sleep(0.3)
-        except Exception:
-            pass
+            await self._logout_live_socket()
         finally:
             if got:
                 self._lock.release()
-        await self._cleanup_connection()
+        await self._cleanup_connection(logout=False)
 
     async def soft_exit(self, shell_prompt: str):
         """OLT отверг команду, соединение живо: выйти из config-режима, не рвя сессию."""
@@ -683,6 +724,7 @@ class OltSession:
                     lines.pop()
                 result = '\n'.join(lines).strip()
                 self._last_used = _monotime.monotonic()
+                self._ka_ping_fails = 0
 
                 if any(w in cmd.lower() for w in ('write', 'save', 'commit')):
                     try:
@@ -740,6 +782,11 @@ class OltSession:
     async def _handle_ka_failure(self, log_reason: str, err_text: str) -> None:
         self.connected = False
         self._last_error = err_text[:200]
+        if log_reason == 'ping timeout':
+            self._ka_ping_fails += 1
+            if self._ka_ping_fails == 2:
+                log.warning(f'OLT {self.host}[{self.index}] keepalive ping keeps timing out — '
+                            f'backing off ping interval to avoid VTY churn')
         if _keepalive_reconnect_enabled():
             log.info(f'OLT {self.host}[{self.index}] keepalive {log_reason} — reconnecting')
             if not await self.reconnect():
@@ -749,9 +796,10 @@ class OltSession:
             await self._cleanup_connection()
 
     async def _ka_ping(self) -> bool:
-        """Send CR keepalive ping; tolerate a single slow stall before dropping."""
+        """Send CR+LF keepalive ping; tolerate a single slow stall before dropping."""
         for attempt in range(2):
-            self.writer.write(b'\r')
+            # Telnet NVT (RFC 854) requires CR+LF or CR+NUL; bare CR can be ignored/buffered by OLTs.
+            self.writer.write(b'\r\n')
             await self.writer.drain()
             try:
                 chunk = await asyncio.wait_for(self.reader.read(256), 5.0)
@@ -768,7 +816,8 @@ class OltSession:
                 while True:
                     extra = await asyncio.wait_for(self.reader.read(256), 0.1)
                     if not extra:
-                        break
+                        await self._handle_ka_failure('EOF', 'keepalive: соединение закрыто OLT (EOF)')
+                        return False
             except asyncio.TimeoutError:
                 pass
             return True
@@ -795,7 +844,8 @@ class OltSession:
                         continue
                     idle    = _monotime.monotonic() - self._last_used
                     ka_idle = _monotime.monotonic() - self._last_ka
-                    if idle < 45 and ka_idle < 25 * 60:
+                    ping_interval = 45 * min(8, 2 ** self._ka_ping_fails)
+                    if idle < ping_interval and ka_idle < 25 * 60:
                         continue
 
                     if not self._is_socket_alive():
@@ -808,6 +858,7 @@ class OltSession:
                             now_m = _monotime.monotonic()
                             self._last_used = now_m
                             self._last_ka   = now_m
+                            self._ka_ping_fails = 0
                     except asyncio.TimeoutError:
                         await self._handle_ka_failure('write timeout', 'keepalive: таймаут записи')
                     except (OSError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as e:
