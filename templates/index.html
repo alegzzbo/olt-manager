@@ -1188,7 +1188,15 @@
       <div class="ct">ESB — биллинговая интеграция</div>
       <div style="font-size:10px;color:var(--txt3);margin-bottom:10px">
         Внешний API для поиска абонентов по логину и серийному номеру ONU.
-        Токен доступен только администраторам.
+        Настройки доступны только администраторам.
+      </div>
+      <div class="fg" style="margin-bottom:9px">
+        <label class="fl">URL webhook</label>
+        <input class="fc" id="c-esb-url" placeholder="https://esb.example.com/webhook/..."
+               autocomplete="off">
+        <div style="font-size:10px;color:var(--txt3);margin-top:3px">
+          Если не задан — используется переменная окружения <code>OLT_ESB_URL</code>.
+        </div>
       </div>
       <div class="fg">
         <label class="fl">Bearer токен</label>

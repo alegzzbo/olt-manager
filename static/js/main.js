@@ -6650,20 +6650,22 @@ async function esbSearch(force=false) {
   }
 }
 
-// ESB settings — load/save token
+// ESB settings — load/save url & token
 function _esbRenderCfg(s) {
+  const url = s?.esb?.url || '';
+  gv2('c-esb-url', url.startsWith('***') ? '' : url);
   const token = s?.esb?.token || '';
   // Show placeholder if token exists but masked
   gv2('c-esb-token', token.startsWith('***') ? '' : token);
-  if(token) {
-    const inp = document.getElementById('c-esb-token');
-    if(inp) inp.placeholder = '(сохранён)';
-  }
+  const inp = document.getElementById('c-esb-token');
+  if(inp) inp.placeholder = token ? '(сохранён)' : 'Bearer токен ESB API';
 }
 
 function _esbCollectCfg(s) {
+  const url = gv('c-esb-url').trim().replace(/\/+$/, '');
   const token = gv('c-esb-token').trim();
   if(!s.esb) s.esb = {};
+  s.esb.url = url;
   if(token) s.esb.token = token;
   // If empty — keep existing token (don't overwrite with empty)
 }

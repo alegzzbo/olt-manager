@@ -133,7 +133,7 @@ def _secret_fields(s: dict):
                 yield from fields(item, ('key',) if collection == 'api_keys' else ('password',))
     yield from fields(s.get('zabbix'), ('token', 'api_token'))
     yield from fields(s.get('oxidized'), ('token',))
-    yield from fields(s.get('esb'), ('token',))
+    yield from fields(s.get('esb'), ('token', 'url'))
     yield from fields(s.get('incidents'), ('telegram_token', 'vlogs_password'))
     yield from fields(s, ('_secret_key',))
 

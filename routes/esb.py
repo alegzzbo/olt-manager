@@ -204,9 +204,9 @@ def _get_esb_base() -> str:
     """Get ESB base URL from settings, fallback to OLT_ESB_URL."""
     try:
         from db import load_settings
-        return load_settings().get('esb', {}).get('url', '') or _ESB_DEFAULT
+        return (load_settings().get('esb', {}).get('url', '') or _ESB_DEFAULT).strip().rstrip('/')
     except Exception:
-        return _ESB_DEFAULT
+        return _ESB_DEFAULT.strip().rstrip('/')
 
 
 class EsbUnavailable(RuntimeError):

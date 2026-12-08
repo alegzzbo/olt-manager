@@ -316,7 +316,7 @@ class UrlGuardTests(unittest.TestCase):
 
 class CryptoStrictTests(unittest.TestCase):
     SETTINGS = {'olts': [{'name': 'o', 'password': 'pw'}], 'api_keys': [{'name': 'k', 'key': 'secretkey'}],
-                'esb': {'token': 'esbtok'}, '_secret_key': 'sess'}
+                'esb': {'token': 'esbtok', 'url': 'https://esb.example.com/webhook/abc'}, '_secret_key': 'sess'}
 
     def test_fail_closed_without_cipher(self):
         with patch('crypto._get_fernet', return_value=None):
@@ -337,8 +337,11 @@ class CryptoStrictTests(unittest.TestCase):
             enc = crypto.encrypt_settings(self.SETTINGS, strict=True)
             self.assertTrue(enc['api_keys'][0]['key'].startswith('enc:'))
             self.assertTrue(enc['esb']['token'].startswith('enc:'))
+            self.assertTrue(enc['esb']['url'].startswith('enc:'))
             self.assertTrue(enc['_secret_key'].startswith('enc:'))
             self.assertEqual(crypto.decrypt_settings(enc), self.SETTINGS)
+            empty_esb = {'esb': {'token': 'esbtok', 'url': ''}}
+            self.assertEqual(crypto.decrypt_settings(crypto.encrypt_settings(empty_esb, strict=True)), empty_esb)
 
     def test_invalid_env_key_has_no_db_fallback(self):
         with patch.dict(os.environ, {'OLT_ENCRYPT_KEY': 'not-a-fernet-key'}), \
@@ -428,7 +431,7 @@ class AuditFixesTests(unittest.TestCase):
             s['user'] = 'bob'
         fake_settings = {
             'olts': [], 'bras': [], 'olt_credentials': {}, 'api_keys': [{'name': 'k', 'key': 'secret'}],
-            'esb': {'token': 'esb-secret'},
+            'esb': {'token': 'esb-secret', 'url': 'https://esb.example.com/webhook/secret'},
             'zabbix': {'token': 'z-tok', 'api_token': 'z-api-tok'},
         }
         with patch('routes.settings.load_settings', return_value=fake_settings), \
@@ -436,9 +439,21 @@ class AuditFixesTests(unittest.TestCase):
             r = client.get('/api/settings')
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json['esb']['token'], '***')
+        self.assertEqual(r.json['esb']['url'], '***')
         self.assertEqual(r.json['zabbix']['token'], '***')
         self.assertEqual(r.json['zabbix']['api_token'], '***')
         self.assertNotIn('api_keys', r.json)
+
+    def test_esb_base_url_from_settings_and_ui_field(self):
+        from routes import esb
+        with patch('db.load_settings', return_value={'esb': {'url': 'https://esb.example.com/hook/'}}):
+            self.assertEqual(esb._get_esb_base(), 'https://esb.example.com/hook')
+        with patch('db.load_settings', return_value={'esb': {'url': ''}}), \
+             patch.object(esb, '_ESB_DEFAULT', 'https://env.example.com/hook/'):
+            self.assertEqual(esb._get_esb_base(), 'https://env.example.com/hook')
+        html = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), 'templates', 'index.html'),
+                    encoding='utf-8').read()
+        self.assertIn('id="c-esb-url"', html)
 
     def test_socketio_requires_authenticated_session(self):
         import app as appmod

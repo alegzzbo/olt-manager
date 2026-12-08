@@ -34,7 +34,8 @@ def settings_get():
         for integration in ('zabbix', 'oxidized', 'esb'):
             block = s.get(integration)
             if isinstance(block, dict):
-                for field in ('token', 'api_token'):
+                fields = ('token', 'api_token', 'url') if integration == 'esb' else ('token', 'api_token')
+                for field in fields:
                     if block.get(field):
                         block[field] = '***'
         if s.get('incidents'):
