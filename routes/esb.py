@@ -266,7 +266,14 @@ def _esb_get(path: str, token: str, timeout: int = 10) -> list:
         log.warning(f'ESB {url}: HTTP {e.code}: {body}')
         if e.code == 404:
             return []
-        raise EsbUnavailable(f'ESB вернула HTTP {e.code}') from e
+        detail = ''
+        try:
+            err_json = json.loads(body)
+            if isinstance(err_json, dict) and err_json.get('message'):
+                detail = f': {str(err_json["message"])[:100]}'
+        except Exception:
+            pass
+        raise EsbUnavailable(f'ESB вернула HTTP {e.code}{detail}') from e
     except Exception as e:
         log.warning(f'ESB {url}: {e}')
         raise EsbUnavailable(f'ESB недоступна: {e}') from e
@@ -279,37 +286,49 @@ def _best(items: list) -> dict | None:
     return max(items, key=lambda x: x.get('last_update_date') or x.get('recv_date') or '')
 
 
+def _fetch_login_items(login: str, token: str) -> tuple[list, str]:
+    """Query ESB by lklogin first, then pppoelogin.
+
+    If lklogin fails with an upstream HTTPError (e.g. n8n 500 Workflow execution failed),
+    still try pppoelogin before failing so PPPoE logins stay searchable.
+    """
+    q_login = urllib.parse.quote(login.strip())
+    lk_err = None
+    try:
+        items = _esb_get(f'/cpe?lklogin={q_login}', token) or []
+        valid = [r for r in items if r.get('onusn')]
+        if valid:
+            return valid, 'lklogin'
+    except EsbUnavailable as e:
+        if not isinstance(e.__cause__, urllib.error.HTTPError):
+            raise
+        lk_err = e
+
+    items = _esb_get(f'/cpe?pppoelogin={q_login}', token) or []
+    valid = [r for r in items if r.get('onusn')]
+    if valid:
+        return valid, 'pppoelogin'
+    if lk_err is not None:
+        raise lk_err
+    return [], 'pppoelogin'
+
+
 def _search_by_login(login: str, token: str) -> dict | None:
     """Search by login (single result): try lklogin first, then pppoelogin."""
-    login = login.strip()
-
-    # 1. Try LK login — may return multiple, pick best
-    items = _esb_get(f'/cpe?lklogin={urllib.parse.quote(login)}', token) or []
-    result = _best([r for r in items if r.get('onusn')])
+    items, stype = _fetch_login_items(login, token)
+    result = _best(items)
     if result:
-        result['_search_type'] = 'lklogin'
+        result['_search_type'] = stype
         return result
-
-    # 2. Try PPPoE login
-    items = _esb_get(f'/cpe?pppoelogin={urllib.parse.quote(login)}', token) or []
-    result = _best([r for r in items if r.get('onusn')])
-    if result:
-        result['_search_type'] = 'pppoelogin'
-        return result
-
     return None
 
 
 def _search_by_login_all(login: str, token: str) -> list:
-    """Return ALL records for a lklogin (for batch/multi display)."""
-    login = login.strip()
-    items = _esb_get(f'/cpe?lklogin={urllib.parse.quote(login)}', token) or []
-    if items:
-        for r in items: r['_search_type'] = 'lklogin'
-        return [r for r in items if r.get('onusn')]
-    items = _esb_get(f'/cpe?pppoelogin={urllib.parse.quote(login)}', token) or []
-    for r in items: r['_search_type'] = 'pppoelogin'
-    return [r for r in items if r.get('onusn')]
+    """Return ALL records for a login (lklogin fallback pppoelogin)."""
+    items, stype = _fetch_login_items(login, token)
+    for r in items:
+        r['_search_type'] = stype
+    return items
 
 
 def _search_by_sn(sn: str, token: str) -> dict | None:

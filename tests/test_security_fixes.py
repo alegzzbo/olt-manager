@@ -512,7 +512,8 @@ class AuditFixesTests(unittest.TestCase):
         self.assertEqual(result, {})
         self.assertEqual(max_id, 37)
 
-    def test_esb_failure_returns_502_and_does_not_negative_cache(self):
+    @staticmethod
+    def _esb_client():
         from routes.esb import esb_bp, _mem, _mem_lock
         app = Flask(__name__)
         app.secret_key = 't'
@@ -522,6 +523,21 @@ class AuditFixesTests(unittest.TestCase):
             s['user'] = 'bob'
         with _mem_lock:
             _mem.clear()
+        return client, _mem, _mem_lock
+
+    @staticmethod
+    def _esb_resp(payload: bytes):
+        class _Resp:
+            def read(self):
+                return payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+        return _Resp()
+
+    def test_esb_failure_returns_502_and_does_not_negative_cache(self):
+        client, _mem, _mem_lock = self._esb_client()
         with patch('routes.esb._get_esb_token', return_value='tok'), \
              patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
              patch('routes.esb.safe_urlopen', side_effect=TimeoutError('esb down')):
@@ -531,32 +547,14 @@ class AuditFixesTests(unittest.TestCase):
             self.assertNotIn(('neg', 'abon1'), _mem)
 
     def test_esb_empty_200_body_and_invalid_json_handling(self):
-        from routes.esb import esb_bp, _mem, _mem_lock
-        app = Flask(__name__)
-        app.secret_key = 't'
-        app.register_blueprint(esb_bp)
-        client = app.test_client()
-        with client.session_transaction() as s:
-            s['user'] = 'bob'
-
-        class _Resp:
-            def __init__(self, payload):
-                self._payload = payload
-            def read(self):
-                return self._payload
-            def __enter__(self):
-                return self
-            def __exit__(self, *args):
-                return False
+        db.init_db()
+        client, _mem, _mem_lock = self._esb_client()
 
         def fake_empty_then_pppoe(req, timeout=10):
             if 'lklogin=' in req.full_url:
-                return _Resp(b'')
-            return _Resp(b'[{"onusn":"ZTEG12345678","olt":"OLT1","User_Name":"abon_pppoe"}]')
+                return self._esb_resp(b'')
+            return self._esb_resp(b'[{"onusn":"ZTEG12345678","olt":"OLT1","User_Name":"abon_pppoe"}]')
 
-        db.init_db()
-        with _mem_lock:
-            _mem.clear()
         with patch('routes.esb._get_esb_token', return_value='tok'), \
              patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
              patch('routes.esb.safe_urlopen', side_effect=fake_empty_then_pppoe):
@@ -566,20 +564,16 @@ class AuditFixesTests(unittest.TestCase):
         self.assertEqual(r.json['data']['onusn'], 'ZTEG12345678')
         self.assertEqual(r.json['data']['_search_type'], 'pppoelogin')
 
-        with _mem_lock:
-            _mem.clear()
         with patch('routes.esb._get_esb_token', return_value='tok'), \
              patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
-             patch('routes.esb.safe_urlopen', side_effect=lambda req, timeout=10: _Resp(b' \r\n\t ')):
+             patch('routes.esb.safe_urlopen', side_effect=lambda req, timeout=10: self._esb_resp(b' \r\n\t ')):
             r_miss = client.get('/api/esb/search?q=missing_user&force=1')
         self.assertEqual(r_miss.status_code, 200)
         self.assertFalse(r_miss.json['found'])
 
-        with _mem_lock:
-            _mem.clear()
         with patch('routes.esb._get_esb_token', return_value='tok'), \
              patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
-             patch('routes.esb.safe_urlopen', side_effect=lambda req, timeout=10: _Resp(b'<html>Bad Gateway</html>')):
+             patch('routes.esb.safe_urlopen', side_effect=lambda req, timeout=10: self._esb_resp(b'<html>Bad Gateway</html>')):
             r_bad = client.get('/api/esb/search?q=bad_json_user&force=1')
         self.assertEqual(r_bad.status_code, 502)
         self.assertIn('Bad Gateway', r_bad.json['error'])
@@ -587,11 +581,9 @@ class AuditFixesTests(unittest.TestCase):
             self.assertNotIn(('neg', 'bad_json_user'), _mem)
 
         # Numeric lklogin differing from User_Name (PPPoE) works and populates list cache
-        with _mem_lock:
-            _mem.clear()
         with patch('routes.esb._get_esb_token', return_value='tok'), \
              patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
-             patch('routes.esb.safe_urlopen', side_effect=lambda req, timeout=10: _Resp(
+             patch('routes.esb.safe_urlopen', side_effect=lambda req, timeout=10: self._esb_resp(
                  b'[{"account_id":99990001,"uid":11112222,"User_Name":"33334444","port":"1/2/1","olt":"OLT1","llid":"18","onusn":"ZTEG00001111"}]'
              )):
             r_lk = client.get('/api/esb/search?q=11112222&force=1')
@@ -604,6 +596,42 @@ class AuditFixesTests(unittest.TestCase):
         self.assertEqual(r_cached.status_code, 200)
         self.assertTrue(r_cached.json['found'])
         self.assertTrue(r_cached.json['cached'])
+
+    def test_esb_http_500_on_lklogin_falls_back_to_pppoelogin(self):
+        import io
+        db.init_db()
+        client, _mem, _mem_lock = self._esb_client()
+
+        def http500_then(payload: bytes):
+            def _open(req, timeout=10):
+                if 'lklogin=' in req.full_url:
+                    raise urllib.error.HTTPError(
+                        req.full_url, 500, 'Internal Server Error', {},
+                        io.BytesIO(b'{"message":"Workflow execution failed"}')
+                    )
+                return self._esb_resp(payload)
+            return _open
+
+        with patch('routes.esb._get_esb_token', return_value='tok'), \
+             patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
+             patch('routes.esb.safe_urlopen', side_effect=http500_then(
+                 b'[{"onusn":"ZTEG00002222","olt":"OLT1","User_Name":"pppoe_fallback"}]'
+             )):
+            r = client.get('/api/esb/search?q=pppoe_fallback&force=1')
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json['found'])
+        self.assertEqual(r.json['data']['_search_type'], 'pppoelogin')
+
+        with _mem_lock:
+            _mem.clear()
+        with patch('routes.esb._get_esb_token', return_value='tok'), \
+             patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
+             patch('routes.esb.safe_urlopen', side_effect=http500_then(b'')):
+            r_err = client.get('/api/esb/search?q=missing_after_500&force=1')
+        self.assertEqual(r_err.status_code, 502)
+        self.assertIn('Workflow execution failed', r_err.json['error'])
+        with _mem_lock:
+            self.assertNotIn(('neg', 'missing_after_500'), _mem)
 
     def test_load_settings_does_not_cache_defaults_on_db_error(self):
         db.invalidate_settings_cache()
