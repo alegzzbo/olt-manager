@@ -73,6 +73,13 @@ def settings_post():
         d['api_keys'] = old.get('api_keys', [])  # keep originals from DB
     save_settings(d)
     invalidate_settings_cache()
+    if d.get('esb') != old.get('esb'):
+        try:
+            from routes.esb import _mem, _mem_lock
+            with _mem_lock:
+                _mem.clear()
+        except Exception:
+            pass
 
     # Reset pools for OLTs whose credentials changed
     old_creds_global = old.get('olt_credentials', {})

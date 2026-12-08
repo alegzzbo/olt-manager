@@ -190,7 +190,10 @@ def _get_esb_token() -> str:
     """Get ESB Bearer token from settings."""
     try:
         from db import load_settings
-        return load_settings().get('esb', {}).get('token', '')
+        tok = load_settings().get('esb', {}).get('token', '')
+        if isinstance(tok, str) and tok.startswith('enc:'):
+            log.warning('ESB token could not be decrypted — check OLT_ENCRYPT_KEY or re-save token in Настройки → ESB')
+        return tok
     except Exception:
         return ''
 
@@ -202,11 +205,16 @@ _ESB_DEFAULT = __import__('os').environ.get('OLT_ESB_URL', '').strip()
 
 def _get_esb_base() -> str:
     """Get ESB base URL from settings, fallback to OLT_ESB_URL."""
+    import os
     try:
         from db import load_settings
-        return (load_settings().get('esb', {}).get('url', '') or _ESB_DEFAULT).strip().rstrip('/')
+        cfg_url = load_settings().get('esb', {}).get('url', '')
     except Exception:
-        return _ESB_DEFAULT.strip().rstrip('/')
+        cfg_url = ''
+    base = (cfg_url or os.environ.get('OLT_ESB_URL', '') or _ESB_DEFAULT).strip().rstrip('/')
+    if base.startswith('enc:'):
+        log.warning('ESB URL could not be decrypted — check OLT_ENCRYPT_KEY or re-save URL in Настройки → ESB')
+    return base
 
 
 class EsbUnavailable(RuntimeError):

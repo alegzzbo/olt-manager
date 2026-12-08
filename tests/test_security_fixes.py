@@ -451,8 +451,9 @@ class AuditFixesTests(unittest.TestCase):
         with patch('db.load_settings', return_value={'esb': {'url': ''}}), \
              patch.object(esb, '_ESB_DEFAULT', 'https://env.example.com/hook/'):
             self.assertEqual(esb._get_esb_base(), 'https://env.example.com/hook')
-        html = open(os.path.join(os.path.dirname(os.path.dirname(__file__)), 'templates', 'index.html'),
-                    encoding='utf-8').read()
+        with open(os.path.join(os.path.dirname(os.path.dirname(__file__)), 'templates', 'index.html'),
+                  encoding='utf-8') as f:
+            html = f.read()
         self.assertIn('id="c-esb-url"', html)
 
     def test_socketio_requires_authenticated_session(self):
