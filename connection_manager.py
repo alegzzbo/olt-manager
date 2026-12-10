@@ -635,6 +635,8 @@ class OltSession:
         async with self._reconnect_lock:
             if self.connected and self._is_socket_alive():
                 return True
+            if not self.connected and self.writer is not None:
+                await self._cleanup_connection(logout=False)
             if host_is_down(self.host):
                 return False
 
@@ -678,6 +680,7 @@ class OltSession:
         if self.connected and not self._is_socket_alive():
             log.warning(f'OLT {self.host}[{self.index}] socket dead before send')
             self.connected = False
+            self._force_close_socket()
 
         if not self.connected:
             if not await self.reconnect():
@@ -687,6 +690,7 @@ class OltSession:
         if self.reader and self.reader.at_eof():
             log.warning(f'OLT {self.host}[{self.index}] reader at EOF before send')
             self.connected = False
+            self._force_close_socket()
             if not await self.reconnect():
                 return _unreachable_msg(self.host, host_is_down(self.host) or 'не удалось подключиться')
 
@@ -745,12 +749,14 @@ class OltSession:
             except asyncio.TimeoutError:
                 # хвост вывода может прийти позже и испортить следующую команду -> чистый реконнект
                 self.connected = False
+                self._force_close_socket()
                 if checked:
                     raise TimeoutError('OLT не подтвердил запись; проверьте состояние порта')
                 return ''
             except Exception as e:
                 log.warning(f'OLT {self.host}[{self.index}] send error on {cmd!r}: {e}')
                 self.connected = False
+                self._force_close_socket()
                 if checked:
                     raise ConnectionError('Связь с OLT прервана; проверьте состояние порта') from e
                 _err = e
@@ -832,6 +838,9 @@ class OltSession:
                 async with self.batch_lock:
                     if not self.connected or not self.writer:
                         now_m = _monotime.monotonic()
+                        if self.writer is not None and not self._lock.locked():
+                            log.info(f'OLT {self.host}[{self.index}] keepalive: stale socket, closing')
+                            await self._cleanup_connection(logout=False)
                         if (not self.connected and not self._lock.locked()
                                 and _keepalive_reconnect_enabled()
                                 and not host_is_down(self.host)
