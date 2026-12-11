@@ -33,6 +33,12 @@ DEDUP = ACTIVE + ('merged',)        # merged = дочерняя авария в�
 _lock = threading.RLock()           # один воркер — достаточно process-lock
 _pool = ThreadPoolExecutor(6, thread_name_prefix='inc')
 _RE_PORT = re.compile(r'(\d+/\d+/\d+)')
+_RECOVERY_ALERTS = {
+    'RadiusRecovered': 'RadiusMassDisconnects',
+    'RadiusRecoveredOlt': 'RadiusMassDisconnectsOlt',
+    'GponMassLosiRecovered': 'GponMassLosi',
+    'GponMassLosiOltRecovered': 'GponMassLosiOlt',
+}
 
 _DDL_SQLITE = '''
 CREATE TABLE IF NOT EXISTS incidents (
@@ -52,6 +58,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     alerts_count   INTEGER NOT NULL DEFAULT 1,
     started_at     TEXT NOT NULL,
     last_signal_at TEXT NOT NULL,
+    timeout_sec    INTEGER NOT NULL DEFAULT 0,
     analyzed_at    TEXT NOT NULL DEFAULT '',
     closed_at      TEXT NOT NULL DEFAULT '',
     closed_by      TEXT NOT NULL DEFAULT '',
@@ -114,6 +121,7 @@ _DDL_MARIADB = [
     alerts_count   INT NOT NULL DEFAULT 1,
     started_at     VARCHAR(19) NOT NULL,
     last_signal_at VARCHAR(19) NOT NULL,
+    timeout_sec    INT NOT NULL DEFAULT 0,
     analyzed_at    VARCHAR(19) NOT NULL DEFAULT '',
     closed_at      VARCHAR(19) NOT NULL DEFAULT '',
     closed_by      VARCHAR(64) NOT NULL DEFAULT '',
@@ -168,6 +176,7 @@ _NEW_COLS = {
     'sessions_total':    ('INTEGER NOT NULL DEFAULT 0', 'INT NOT NULL DEFAULT 0'),
     'sessions_recovered': ('INTEGER NOT NULL DEFAULT 0', 'INT NOT NULL DEFAULT 0'),
     'recovery_pct':      ('INTEGER NOT NULL DEFAULT -1', 'INT NOT NULL DEFAULT -1'),
+    'timeout_sec':       ('INTEGER NOT NULL DEFAULT 0', 'INT NOT NULL DEFAULT 0'),
 }
 
 
@@ -257,42 +266,100 @@ def _to_int(v) -> int:
         return 0
 
 
+def _timeout_sec(labels: dict) -> int:
+    try:
+        value = int(str(labels.get('timeout', '')).strip())
+    except (TypeError, ValueError):
+        return 0
+    return max(0, value)
+
+
+def _description_count(labels: dict) -> int:
+    """Extract the event count from the vmalert description label."""
+    text = str(labels.get('description') or '')
+    match = re.search(r':\s*(\d+)', text)
+    if not match:
+        match = re.search(r'(?<!\d)(\d+)(?!\d)', text)
+    return int(match.group(1)) if match else 0
+
+
+def _is_olt_alert(alertname: str) -> bool:
+    return alertname.endswith('Olt') or alertname.endswith('OltRecovered')
+
+
+def _instance_target(labels: dict, alertname: str, cfg_: dict) -> tuple[str, str, str]:
+    """Return (resource, port, kind) using legacy labels or Alertmanager instance."""
+    olt = _pick(labels, cfg_['label_olt'])
+    kind = 'olt'
+    if not olt:
+        olt = _pick(labels, cfg_['label_switch'])
+        kind = 'switch' if olt else 'olt'
+    port = ''
+    if kind == 'switch':
+        port = _pick(labels, cfg_['label_iface'])
+    else:
+        port = _norm_port(labels.get(cfg_['label_port'], ''))
+    if olt:
+        return olt, port, kind
+
+    instance = str(labels.get('instance') or '').strip()
+    if not instance:
+        return '', '', 'olt'
+    if kind == 'switch' or labels.get('service') not in ('radius', 'gpon'):
+        return instance, '', 'olt'
+    if _is_olt_alert(alertname):
+        return instance, '', 'olt'
+    if labels.get('service') == 'gpon':
+        match = re.fullmatch(r'(.+)-(\d+/\d+/\d+)', instance)
+        if match:
+            return match.group(1), _norm_port(match.group(2)), 'olt'
+    if labels.get('service') == 'radius':
+        match = re.fullmatch(r'(.+)-([^-]+)', instance)
+        if match:
+            return match.group(1), _norm_port(match.group(2)) or match.group(2), 'olt'
+    return instance, '', 'olt'
+
+
+def _find_alert_fingerprint(fingerprint: str) -> dict | None:
+    if not fingerprint:
+        return None
+    with db_conn() as c:
+        return fetchone(c, 'SELECT id, incident_id FROM incident_alerts '
+                           'WHERE fingerprint=? ORDER BY id DESC LIMIT 1', (fingerprint,))
+
+
+def _touch_duplicate_alert(alert_id: int, incident_id: int, labels: dict, annotations: dict,
+                           status: str) -> None:
+    now = _now()
+    with db_conn() as c:
+        execute(c, 'UPDATE incident_alerts SET am_status=?, labels=?, annotations=?, '
+                    'received_at=? WHERE id=?',
+                (status, json.dumps(labels, ensure_ascii=False),
+                 json.dumps(annotations, ensure_ascii=False), now, alert_id))
+        if status == 'firing':
+            ttl = _timeout_sec(labels)
+            if ttl:
+                execute(c, 'UPDATE incidents SET last_signal_at=?, timeout_sec=? WHERE id=?',
+                        (now, ttl, incident_id))
+            else:
+                execute(c, 'UPDATE incidents SET last_signal_at=? WHERE id=?',
+                        (now, incident_id))
+
+
 # ─── WEBHOOK ─────────────────────────────────────────────────────────────────
 
 def process_webhook(payload: dict) -> dict:
     """Alertmanager webhook v4 → инциденты. Возвращает сводку."""
     c = cfg()
     skip_re = re.compile(c['skip_alertname_re'], re.I) if c['skip_alertname_re'] else None
-    res = {'created': [], 'updated': [], 'skipped': 0, 'recovery_checks': []}
+    res = {'created': [], 'updated': [], 'skipped': 0, 'deduplicated': 0,
+           'recovery_checks': []}
     touched: set = set()
     recov: set = set()
 
     for al in payload.get('alerts') or []:
-        labels = al.get('labels') or {}
-        ann = al.get('annotations') or {}
-        olt = _pick(labels, c['label_olt'])
-        kind = 'olt'
-        if not olt:
-            olt, kind = _pick(labels, c['label_switch']), 'switch'
-        if not olt:
-            res['skipped'] += 1
-            continue
-        port = (_pick(labels, c['label_iface']) if kind == 'switch'
-                else _norm_port(labels.get(c['label_port'], '')))
-        if skip_re and skip_re.search(labels.get('alertname', '')):
-            recov.update(_find_ids(olt, port))          # Этап 3: массовые Start
-            continue
-        stops = _to_int(ann.get('stops') or ann.get('value') or labels.get('stops'))
-        am_status = al.get('status') or payload.get('status') or 'firing'
         with _lock:
-            inc_id, created = _upsert_incident(olt, port, labels, stops, am_status, al, ann, kind)
-        if not inc_id:
-            continue
-        if am_status != 'firing':
-            recov.add(inc_id)                           # Stop-алерт погас → сверка
-            continue
-        (res['created'] if created else res['updated']).append(inc_id)
-        touched.add(inc_id)
+            _process_webhook_alert(al, payload, c, skip_re, res, touched, recov)
     res['recovery_checks'] = sorted(recov)
     if touched or recov:
         threading.Thread(target=_post, args=(list(res['created']), sorted(touched), sorted(recov)),
@@ -300,20 +367,110 @@ def process_webhook(payload: dict) -> dict:
     return res
 
 
+def _process_webhook_alert(al: dict, payload: dict, c: dict, skip_re, res: dict,
+                           touched: set, recov: set) -> None:
+    common = payload.get('commonLabels') or {}
+    labels = {**common, **(al.get('labels') or {})}
+    ann = al.get('annotations') or {}
+    alertname = str(labels.get('alertname') or '')
+    am_status = al.get('status') or payload.get('status') or 'firing'
+    fingerprint = str(al.get('fingerprint') or '').strip()
+    if fingerprint:
+        duplicate = _find_alert_fingerprint(fingerprint)
+        if duplicate:
+            _touch_duplicate_alert(duplicate['id'], duplicate['incident_id'],
+                                   labels, ann, am_status)
+            res['deduplicated'] += 1
+            return
+
+    olt, port, kind = _instance_target(labels, alertname, c)
+    if not olt:
+        res['skipped'] += 1
+        return
+
+    severity = str(labels.get('severity') or '').strip().lower()
+    if severity == 'normal':
+        expected_alert = _RECOVERY_ALERTS.get(alertname)
+        if not expected_alert:
+            res['skipped'] += 1
+            return
+        ids = _find_ids(olt, port, kind=kind, alertnames=[expected_alert])
+        if not ids:
+            res['skipped'] += 1
+            return
+        for iid in ids:
+            _record_alert(iid, al, labels, ann, am_status)
+            _mark_recovered(iid, 'Alertmanager recovery')
+        return
+
+    if skip_re and skip_re.search(alertname):
+        recov.update(_find_ids(olt, port, kind=kind))
+        return
+    stops = (_to_int(ann.get('stops') or ann.get('value') or labels.get('stops'))
+             or _description_count(labels))
+    inc_id, created = _upsert_incident(olt, port, labels, stops, am_status, al, ann, kind)
+    if not inc_id:
+        return
+    if am_status != 'firing':
+        recov.add(inc_id)
+        return
+    (res['created'] if created else res['updated']).append(inc_id)
+    touched.add(inc_id)
+
+
 def _pick(labels: dict, names: str) -> str:
     """Первый непустой label из списка имён через запятую."""
     for n in (names or '').split(','):
-        v = (labels.get(n.strip()) or '').strip()
+        v = str(labels.get(n.strip()) or '').strip()
         if v:
             return v
     return ''
 
 
-def _find_ids(olt: str, port: str) -> list[int]:
+def _find_ids(olt: str, port: str, kind: str = 'olt', alertnames: list[str] | None = None) -> list[int]:
     with db_conn() as c:
-        rows = fetchall(c, "SELECT id, port FROM incidents WHERE olt=? AND scope!='rca' "
-                           "AND status IN (?,?,?)", (olt, *DEDUP))
-    return [r['id'] for r in rows if not port or r['port'] in ('', port)]
+        scope = 'switch' if kind == 'switch' else ('port' if port else 'olt')
+        rows = fetchall(c, "SELECT id, port FROM incidents WHERE olt=? AND scope=? "
+                           "AND status IN (?,?,?)", (olt, scope, *DEDUP))
+        rows = [r for r in rows if not port or r['port'] == port]
+        if not alertnames or not any(alertnames):
+            return [r['id'] for r in rows]
+        wanted = {name for name in alertnames if name}
+        result = []
+        for row in rows:
+            alerts = fetchall(c, 'SELECT alertname FROM incident_alerts '
+                               'WHERE incident_id=? ORDER BY id DESC', (row['id'],))
+            if any(a['alertname'] in wanted for a in alerts):
+                result.append(row['id'])
+        return result
+
+
+def _record_alert(iid: int, al: dict, labels: dict, ann: dict, am_status: str) -> None:
+    with db_conn() as c:
+        _insert_alert(c, iid, al, labels, ann, am_status)
+
+
+def _insert_alert(c, iid: int, al: dict, labels: dict, ann: dict, am_status: str) -> None:
+    execute(c, 'INSERT INTO incident_alerts (incident_id,fingerprint,am_status,alertname,'
+               'starts_at,stops,labels,annotations,received_at) VALUES (?,?,?,?,?,?,?,?,?)',
+            (iid, str(al.get('fingerprint') or ''), am_status,
+             labels.get('alertname', ''), al.get('startsAt', ''),
+             _to_int(ann.get('stops') or ann.get('value') or labels.get('stops')),
+             json.dumps(labels, ensure_ascii=False), json.dumps(ann, ensure_ascii=False), _now()))
+
+
+def _mark_recovered(iid: int, reason: str) -> None:
+    inc = _get(iid)
+    if not inc or inc['status'] not in ACTIVE:
+        return
+    with db_conn() as c:
+        execute(c, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
+                   "close_reason=? WHERE id=?", (_now(), reason, iid))
+        _close_children(c, iid, 'recovered', 'auto', reason)
+    _emit_update(iid, status='recovered')
+    threading.Thread(target=_send,
+                     args=(f"✅ Авария #{iid} ({_title(inc)}) восстановлена",),
+                     daemon=True).start()
 
 
 def _upsert_incident(olt, port, labels, stops, am_status, al, ann, kind='olt'):
@@ -323,12 +480,15 @@ def _upsert_incident(olt, port, labels, stops, am_status, al, ann, kind='olt'):
     sc_dev, sc_port = ('switch', 'switch') if kind == 'switch' else ('olt', 'port')
     with db_conn() as c:
         q = 'SELECT * FROM incidents WHERE status IN (?,?,?) AND olt=? AND scope=? '
-        inc = fetchone(c, q + "AND port='' ORDER BY id DESC LIMIT 1", (*DEDUP, olt, sc_dev)) \
-            if kind == 'switch' else \
-            fetchone(c, q + 'ORDER BY id DESC LIMIT 1', (*DEDUP, olt, 'olt'))
-        if not inc and port:
+        if kind == 'switch':
+            inc = fetchone(c, q + "AND port='' ORDER BY id DESC LIMIT 1",
+                           (*DEDUP, olt, sc_dev))
+        elif port:
             inc = fetchone(c, q + 'AND port=? ORDER BY id DESC LIMIT 1',
                            (*DEDUP, olt, sc_port, port))
+        else:
+            inc = fetchone(c, q + "AND port='' ORDER BY id DESC LIMIT 1",
+                           (*DEDUP, olt, sc_dev))
         created = False
         if not inc:
             if not firing:           # resolved-алерт без аварии — игнор
@@ -336,10 +496,11 @@ def _upsert_incident(olt, port, labels, stops, am_status, al, ann, kind='olt'):
             scope = sc_port if port else sc_dev
             key = (f'sw|{olt}|{port}' if kind == 'switch' else (f'{olt}|{port}' if port else olt))
             iid = execute(c, 'INSERT INTO incidents (dedup_key,scope,olt,port,severity,'
-                             'affected_ports,peak_stops,last_stops,started_at,last_signal_at) '
-                             'VALUES (?,?,?,?,?,?,?,?,?,?)',
+                             'affected_ports,peak_stops,last_stops,started_at,last_signal_at,timeout_sec) '
+                             'VALUES (?,?,?,?,?,?,?,?,?,?,?)',
                           (key, scope, olt, port, labels.get('severity', ''),
-                           json.dumps([port] if port else []), stops, stops, now, now))
+                           json.dumps([port] if port else []), stops, stops, now, now,
+                           _timeout_sec(labels)))
             created = True
         else:
             iid = inc['id']
@@ -348,13 +509,11 @@ def _upsert_incident(olt, port, labels, stops, am_status, al, ann, kind='olt'):
                 ports.append(port)
             if firing:
                 execute(c, 'UPDATE incidents SET last_signal_at=?, last_stops=?, '
-                           'peak_stops=?, alerts_count=alerts_count+1, affected_ports=? WHERE id=?',
-                        (now, stops, max(stops, inc['peak_stops']), json.dumps(sorted(ports)), iid))
-        execute(c, 'INSERT INTO incident_alerts (incident_id,fingerprint,am_status,alertname,'
-                   'starts_at,stops,labels,annotations,received_at) VALUES (?,?,?,?,?,?,?,?,?)',
-                (iid, al.get('fingerprint', ''), am_status, labels.get('alertname', ''),
-                 al.get('startsAt', ''), stops, json.dumps(labels, ensure_ascii=False),
-                 json.dumps(ann, ensure_ascii=False), now))
+                           'peak_stops=?, alerts_count=alerts_count+1, affected_ports=?, '
+                           'timeout_sec=? WHERE id=?',
+                        (now, stops, max(stops, inc['peak_stops']), json.dumps(sorted(ports)),
+                         _timeout_sec(labels) or inc.get('timeout_sec', 0), iid))
+        _insert_alert(c, iid, al, labels, ann, am_status)
     if inc and inc.get('parent_id'):
         _refresh_master(inc['parent_id'])
     return iid, created
@@ -789,6 +948,30 @@ def _refresh_master(pid: int) -> None:
         _refresh_master(parent['parent_id'])
 
 
+def _close_expired_incidents() -> None:
+    with _lock:
+        now = datetime.datetime.now()
+        with db_conn() as c:
+            rows = fetchall(c, "SELECT id, last_signal_at, timeout_sec FROM incidents "
+                              "WHERE status IN (?,?,?) AND timeout_sec>0", DEDUP)
+        for row in rows:
+            try:
+                last_signal = datetime.datetime.strptime(row['last_signal_at'], '%Y-%m-%d %H:%M:%S')
+            except (TypeError, ValueError):
+                continue
+            if last_signal + datetime.timedelta(seconds=int(row['timeout_sec'])) > now:
+                continue
+            inc = _get(row['id'])
+            if not inc or inc['status'] not in DEDUP:
+                continue
+            with db_conn() as c:
+                execute(c, "UPDATE incidents SET status='closed', closed_at=?, closed_by='auto', "
+                           "close_reason=? WHERE id=? AND status IN (?,?,?)",
+                        (_now(), 'Истёк timeout Alertmanager', row['id'], *DEDUP))
+                _close_children(c, row['id'], 'closed', 'auto', 'Истёк timeout Alertmanager')
+            _emit_update(row['id'], status='closed')
+
+
 # фоновая сверка (Start-алерт может прийти один раз, сессии поднимаются долго)
 _bg_started = False
 
@@ -803,6 +986,7 @@ def start_background() -> None:
         while True:
             time.sleep(max(30, cfg()['recheck_sec']))
             try:
+                _close_expired_incidents()
                 with db_conn() as cn:
                     ids = [r['id'] for r in fetchall(
                         cn, "SELECT id FROM incidents WHERE status IN (?,?,?) AND scope!='rca' "

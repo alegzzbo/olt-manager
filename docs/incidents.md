@@ -6,12 +6,20 @@ receivers:
   - name: oltman
     webhook_configs:
       - url: https://oltman.example/webhook/alertmanager
-        send_resolved: true
+        send_resolved: false
         http_config: {authorization: {type: Bearer, credentials: <API-ключ из настроек OLTman>}}
 ```
-Алерт Stop: labels `olt`, `pon_port` (опц.), annotations `stops: "{{ $value }}"`.
-Алерт Start: то же, `alertname` содержит `start`/`recover` (regex `skip_alertname_re`).
-Resolved Stop-алерт тоже запускает сверку Start.
+Обработчик принимает webhook v4 и использует labels `service`, `instance`, `severity`, `timeout`,
+`summary` и `description`. Для OLT-уровня `instance` имеет вид `{olt}`, для портового уровня —
+`{olt}-{port}` или `{olt}-{gpon_port}`. Поддерживаются правила `RadiusMassDisconnects`,
+`RadiusMassDisconnectsOlt`, `GponMassLosi`, `GponMassLosiOlt` и четыре соответствующих recovery-правила.
+Алерты с `severity: warning` или `critical` открывают и обновляют инцидент. Алерты с `severity: normal`
+закрывают активный инцидент того же уровня и `instance`. Label `timeout` задаёт TTL аварии в секундах.
+Повторная доставка с тем же `fingerprint` обновляет время получения и не создаёт новую запись.
+
+Для совместимости со старыми правилами также поддерживаются labels `olt`, `pon_port`, `switch`, `ifname`
+и annotation `stops`. Start-алерты с `alertname`, совпадающим с `skip_alertname_re`, запускают прежнюю
+сверку сессий через VictoriaLogs.
 
 ## LogsQL (генерируются в incident_vlogs.py)
 ```
