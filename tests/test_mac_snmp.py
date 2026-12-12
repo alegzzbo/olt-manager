@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-async def test(host, community, onu_iface):
+async def run_diagnostic(host, community, onu_iface):
     from snmp import get_onu_macs_snmp
     print(f'Запрос MAC для {onu_iface} на {host} (community={community})')
 
@@ -38,4 +38,4 @@ if __name__ == '__main__':
         print('Использование: python3 tests/test_mac_snmp.py <host> <community> <onu_iface>')
         print('Пример: python3 tests/test_mac_snmp.py 10.21.250.10 public gpon-onu_1/1/13:25')
         sys.exit(1)
-    asyncio.run(test(sys.argv[1], sys.argv[2], sys.argv[3]))
+    asyncio.run(run_diagnostic(sys.argv[1], sys.argv[2], sys.argv[3]))

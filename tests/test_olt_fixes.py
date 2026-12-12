@@ -132,6 +132,8 @@ class ConnectionManagerFixTests(unittest.TestCase):
     def test_health_apply_handles_multiple_targets_on_same_ip_and_respects_notify_health(self):
         cm = ConnectionManager.__new__(ConnectionManager)
         cm._health = {}
+        cm._pool_locks = {}
+        cm._schedule_restore = Mock()
         bras = Mock()
         bras.connected = True
         bras.disconnect = AsyncMock()
@@ -156,11 +158,14 @@ class ConnectionManagerFixTests(unittest.TestCase):
             self.assertEqual(host_is_down('192.0.2.60', tcp_only=True), 'dead: timeout')
             bras.disconnect.assert_awaited_once()
             pool.stop.assert_awaited_once()
+            self.assertNotIn('192.0.2.60', cm._olt_pools)
+            cm._schedule_restore.assert_not_called()
 
             await cm._health_apply('192.0.2.60', targets, None)
             self.assertFalse(cm._health['192.0.2.60']['dead'])
             self.assertIn('восстановлен', alerts[-1])
             self.assertIsNone(host_is_down('192.0.2.60'))
+            cm._schedule_restore.assert_called_once_with('192.0.2.60')
 
         asyncio.run(run())
 

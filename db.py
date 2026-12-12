@@ -575,15 +575,6 @@ def migrate_db() -> None:
                         cur.execute(idx_stmt)
                     except Exception:
                         pass  # index already exists
-                # Ensure default admin exists
-                cur.execute('SELECT COUNT(*) AS n FROM app_users')
-                n = cur.fetchone()['n']
-                if n == 0:
-                    from werkzeug.security import generate_password_hash as _gph
-                    cur.execute(
-                        'INSERT INTO app_users (username, password, role, prefs) VALUES (%s, %s, %s, %s)',
-                        ('admin', _gph('admin'), 'admin', '{}'))
-                    log.info('migrate_db (mariadb): created default admin user')
             conn.commit()
             conn.close()
         except Exception as e:
@@ -791,15 +782,6 @@ def migrate_db() -> None:
                     )
                 conn.commit()
                 log.info(f'migrate_db: imported {len(users)} users from {USERS_FILE}')
-            else:
-                # Create default admin
-                conn.execute(
-                    'INSERT OR IGNORE INTO app_users (username, password, role) '
-                    'VALUES (?, ?, ?)',
-                    ('admin', generate_password_hash('admin'), 'admin')
-                )
-                conn.commit()
-                log.info('migrate_db: created default admin user')
 
         conn.close()
         log.info('DB migrations OK')
@@ -1010,15 +992,7 @@ def load_users() -> dict:
         # fail closed: при ошибке БД НЕ подставляем admin/admin
         log.error(f'load_users DB error: {e}')
         return {}
-    # Fallback: legacy JSON file
-    try:
-        from config import USERS_FILE
-        if os.path.exists(USERS_FILE):
-            with open(USERS_FILE, encoding='utf-8') as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return {'admin': {'password': generate_password_hash('admin'), 'role': 'admin'}}
+    return {}
 
 
 def save_users(users: dict) -> None:
@@ -1067,15 +1041,19 @@ def set_user_pref(username: str, key: str, value) -> None:
 
 
 def ensure_default_users() -> None:
-    """Create default admin if app_users is empty."""
+    """Bootstrap only an empty database, with an explicitly configured password."""
     try:
         with db_conn() as conn:
             n = fetchone(conn, 'SELECT COUNT(*) AS n FROM app_users')['n']
-        if n == 0:
-            save_users({'admin': {
-                'password': generate_password_hash('admin'),
-                'role': 'admin',
-            }})
-            log.info('Default admin user created')
+            if n:
+                return
+            password = os.environ.get('OLT_INITIAL_ADMIN_PASSWORD', '')
+            if len(password) < 12 or password.lower() == 'admin' or len(password) > 1024:
+                log.error('Empty user database: set OLT_INITIAL_ADMIN_PASSWORD (12–1024 characters) and restart')
+                return
+            sql = ('INSERT IGNORE' if db_type() == 'mariadb' else 'INSERT OR IGNORE')
+            execute(conn, sql + ' INTO app_users (username, password, role, prefs) VALUES (?,?,?,?)',
+                    ('admin', generate_password_hash(password), 'admin', '{}'))
+        _invalidate_users_cache()
     except Exception as e:
         log.warning(f'ensure_default_users: {e}')

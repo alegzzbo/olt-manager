@@ -178,6 +178,15 @@ class AppSecurityTests(unittest.TestCase):
         with patch('auth.load_users', return_value=self.USERS):      # сессия очищена: нужен новый вход
             self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
 
+    def test_password_change_revokes_session(self):
+        with patch('auth.load_users', return_value=self.USERS):
+            self.assertEqual(self.login().status_code, 200)
+        changed = {'bob': {**self.USERS['bob'], 'password': generate_password_hash('new-secret123')}}
+        with patch('auth.load_users', return_value=changed):
+            self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+        with patch('auth.load_users', return_value=self.USERS):
+            self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+
     def test_db_outage_does_not_wipe_session(self):
         with patch('auth.load_users', return_value=self.USERS):
             self.login()
@@ -704,3 +713,29 @@ class AuditFixesTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BootstrapAdminTests(unittest.TestCase):
+    def test_empty_db_requires_explicit_password(self):
+        with patch('db.fetchone', return_value={'n': 0}), \
+             patch('db.db_conn'), patch('db.execute') as execute, \
+             patch.dict(os.environ, {'OLT_INITIAL_ADMIN_PASSWORD': ''}):
+            db.ensure_default_users()
+            execute.assert_not_called()
+
+    def test_bootstrap_does_not_overwrite_existing_users(self):
+        with patch('db.fetchone', return_value={'n': 1}), \
+             patch('db.db_conn'), patch('db.execute') as execute, \
+             patch.dict(os.environ, {'OLT_INITIAL_ADMIN_PASSWORD': 'long-test-password'}):
+            db.ensure_default_users()
+            execute.assert_not_called()
+
+    def test_bootstrap_hashes_configured_password(self):
+        from werkzeug.security import check_password_hash
+        with patch('db.fetchone', return_value={'n': 0}), \
+             patch('db.db_conn'), patch('db.execute') as execute, \
+             patch.dict(os.environ, {'OLT_INITIAL_ADMIN_PASSWORD': 'long-test-password'}):
+            db.ensure_default_users()
+            args = execute.call_args.args[2]
+            self.assertEqual(args[0], 'admin')
+            self.assertTrue(check_password_hash(args[1], 'long-test-password'))

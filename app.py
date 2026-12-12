@@ -55,7 +55,7 @@ _API_RL_MAX     = 60           # requests
 _API_RL_WIN     = 60           # per N seconds
 _API_RL_CLEANUP = 200          # run cleanup every N requests regardless of map size
 
-def check_api_rate_limit(ip: str) -> bool:
+def check_api_rate_limit(ip: str, limit: int = _API_RL_MAX) -> bool:
     """Returns True if request is allowed."""
     global _api_rl_req_count
     now = _time_m.time()
@@ -70,7 +70,7 @@ def check_api_rate_limit(ip: str) -> bool:
         dq = _api_rl.setdefault(ip, _collections.deque())
         while dq and now - dq[0] > _API_RL_WIN:
             dq.popleft()
-        if len(dq) >= _API_RL_MAX:
+        if len(dq) >= limit:
             return False
         dq.append(now)
         return True
@@ -257,11 +257,15 @@ def create_app() -> Flask:
         # Exempt login and SSE streams
         exempt = ('/api/auth/login',)
         if request.path.startswith('/api/') and request.path not in exempt:
-            # API key requests are exempt from rate limit and CSRF
-            if _valid_api_key(request.headers.get('X-API-Key')):
-                return
-            ip = request.remote_addr or ''
-            if not check_api_rate_limit(ip):
+            # Valid integration keys have a separate quota; invalid keys use the IP quota.
+            key = (request.headers.get('X-API-Key') or '').strip()
+            if key and _valid_api_key(key):
+                import hashlib
+                bucket = 'key:' + hashlib.sha256(key.encode()).hexdigest()
+                allowed = check_api_rate_limit(bucket, limit=300)
+            else:
+                allowed = check_api_rate_limit(request.remote_addr or '')
+            if not allowed:
                 return jsonify({'error': 'Слишком много запросов'}), 429
 
     @app.before_request
@@ -382,16 +386,26 @@ def create_app() -> Flask:
     @socketio.on('connect')
     def _sio_connect(auth_data=None):
         from auth import refresh_session
-        u = refresh_session()
-        if u is None:
-            return False
-        from flask import session as _sess
+        from flask import session as _sess, request as _req
         from flask_socketio import join_room
-        uname = _sess.get('user')
-        if uname:
+        from socket_access import lock, clients
+        with lock:
+            u = refresh_session()
+            if u is None or u.get('role') not in ('admin', 'user'):
+                return False
+            uname = _sess.get('user')
+            if not uname:
+                return False
             join_room(f'user:{uname}')
-        if u.get('role', 'user') in ('admin', 'user'):
             join_room('operators')
+            clients[_req.sid] = uname
+
+    @socketio.on('disconnect')
+    def _sio_disconnect(reason=None):
+        from flask import request as _req
+        from socket_access import lock, clients
+        with lock:
+            clients.pop(_req.sid, None)
 
     # Warm OLT Telnet pools after (re)start so reload doesn't slow the first request.
     # Disable with OLT_WARMUP=0.

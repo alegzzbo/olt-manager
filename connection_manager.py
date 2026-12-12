@@ -308,6 +308,7 @@ class OltSession:
         self._fail_count = 0
         self._ka_retry_at = 0.0
         self._ka_ping_fails = 0
+        self._retired = False
 
     def _get_raw_socket(self):
         """Get the actual underlying socket.socket object from telnetlib3 transport."""
@@ -425,11 +426,9 @@ class OltSession:
                 return buf.decode('utf-8', errors='replace')
 
     async def connect(self):
+        if self._retired:
+            return False
         reason = host_is_down(self.host)
-        if reason is None:
-            reason = await _probe_tcp(self.host)
-            if reason:
-                _mark_down(self.host, reason)
         if reason:
             log.warning(f'OLT {self.host}[{self.index}] unreachable: {reason}')
             self.connected = False
@@ -633,6 +632,8 @@ class OltSession:
 
     async def reconnect(self):
         async with self._reconnect_lock:
+            if self._retired:
+                return False
             if self.connected and self._is_socket_alive():
                 return True
             if not self.connected and self.writer is not None:
@@ -747,6 +748,8 @@ class OltSession:
                     if checked and tail:
                         result += '\n' + tail.decode('utf-8', errors='replace')
 
+                self._last_ok = _monotime.time()
+                self._last_error = None
                 return result
             except asyncio.TimeoutError:
                 # хвост вывода может прийти позже и испортить следующую команду -> чистый реконнект
@@ -772,6 +775,7 @@ class OltSession:
         self._ka_task = asyncio.create_task(self._keepalive())
 
     async def stop(self):
+        self._retired = True
         if self._ka_task:
             self._ka_task.cancel()
             await asyncio.gather(self._ka_task, return_exceptions=True)
@@ -780,7 +784,7 @@ class OltSession:
             await self.disconnect()
 
     async def _keepalive(self):
-        while True:
+        while not self._retired:
             try:
                 await self._keepalive_loop()
             except asyncio.CancelledError:
@@ -880,7 +884,7 @@ class OltSession:
                     except Exception as e:
                         await self._handle_ka_failure(f'error: {e}', f'keepalive: {e}')
         except asyncio.CancelledError:
-            pass
+            raise
 
 
 class OltPool:
@@ -896,6 +900,7 @@ class OltPool:
         ]
         self._sem = asyncio.Semaphore(size)
         self._closed = False
+        self.waiting = 0
 
     async def start(self) -> None:
         for s in self.sessions:
@@ -915,12 +920,19 @@ class OltPool:
         reason = host_is_down(self.host)
         if reason:
             return [_unreachable_msg(self.host, reason)] * len(commands)
-        async with self._sem:
+        self.waiting += 1
+        try:
+            await self._sem.acquire()
+        finally:
+            self.waiting -= 1
+        try:
             if self._closed:
-                return ['ERROR: OLT pool reset; retry operation'] * len(commands)
+                raise ConnectionError('OLT pool reset; retry operation')
             free = [s for s in self.sessions if not s.batch_lock.locked()]
             sess = next((s for s in free if s.connected), (free or self.sessions)[0])
             async with sess.batch_lock:
+                if self._closed:
+                    raise ConnectionError('OLT pool reset; retry operation')
                 try:
                     return await self._run_batch(sess, commands, shell_prompt, timeout, checked)
                 except (Exception, asyncio.CancelledError) as e:
@@ -931,6 +943,8 @@ class OltPool:
                         else:
                             await sess.graceful_close()          # таймаут/обрыв — закрыть
                     raise
+        finally:
+            self._sem.release()
 
     async def _run_batch(self, sess, commands, shell_prompt, timeout, checked):
         if not sess.connected:
@@ -985,6 +999,7 @@ class ConnectionManager:
         self._health: dict = {}          # host -> {dead, fails, reason, since, checked}
         self._health_started = False
         self._restoring = set()
+        self._reset_states = {}
 
     def _get_write_lock(self, host: str) -> threading.Lock:
         with self._write_locks_lock:
@@ -1049,11 +1064,12 @@ class ConnectionManager:
                  'error': x._last_error,
                  'fails': x._fail_count}
             if kind == 'olt':
-                d['busy'] = x._lock.locked()
+                d['busy'] = x.batch_lock.locked()
+                d['retry_s'] = max(0, int(x._ka_retry_at - now_m)) if x._ka_retry_at else None
             return d
 
         async def _tcp(host):
-            return await _probe_tcp(host) if probe else None
+            return await self._health_probe(host) if probe else None
 
         o_res = await asyncio.gather(*[_tcp(o['host']) for o in olts]) if olts else []
         b_res = await asyncio.gather(*[_tcp(b['host']) for b in bras]) if bras else []
@@ -1064,6 +1080,9 @@ class ConnectionManager:
                 'name': o.get('name'), 'host': o['host'], 'vendor': o.get('vendor', 'zte'),
                 'pool': [_sess(x, 'olt') for x in pool.sessions] if pool else [],
                 'pool_started': pool is not None,
+                'configured_sessions': _get_olt_pool_size(o['host']),
+                'waiting': pool.waiting if pool else 0,
+                'reset': self._reset_states.get(o['host']),
                 'down_reason': host_is_down(o['host']),
                 'health': self._health_view(o['host']),
                 'tcp_error': tcp, 'probed': probe})
@@ -1224,9 +1243,10 @@ class ConnectionManager:
                     if t.get('host'):
                         hosts.setdefault(t['host'], []).append(t)   # OLT и BRAS на одном IP — оба
                 if hosts:
-                    res = await asyncio.gather(*[_probe_tcp(h) for h in hosts])
+                    res = await asyncio.gather(*[self._health_probe(h) for h in hosts])
                     for (h, ts), r in zip(hosts.items(), res):
-                        await self._health_apply(h, ts, r)
+                        if r is not False:
+                            await self._health_apply(h, ts, r)
                 for h in [x for x in self._health if x not in hosts]:
                     self._health.pop(h, None)
                     _mark_up(h)
@@ -1235,6 +1255,18 @@ class ConnectionManager:
             except Exception as e:
                 log.warning(f'health loop error: {e!r}')
             await asyncio.sleep(self.HEALTH_INTERVAL)
+
+    async def _health_probe(self, host):
+        pool = self._olt_pools.get(host)
+        if pool and not pool._closed and any(
+                x.connected and x._is_socket_alive() and x.reader is not None
+                and not x.reader.at_eof() for x in pool.sessions):
+            return None
+        # Do not open a probe socket while login or pool replacement is in progress.
+        lock = self._pool_locks.get(host)
+        if lock and lock.locked():
+            return False  # unknown: login/reset in progress
+        return await _probe_tcp(host)
 
     def _health_alert(self, text: str) -> None:
         """Серверное уведомление (Telegram/webhook из настроек аварий) — не зависит от открытой вкладки."""
@@ -1307,9 +1339,32 @@ class ConnectionManager:
 
     def reset_olt_pool(self, host: str, *, restore=False) -> None:
         async def _reset():
-            await self._close_pool_async(host)
-            if restore:
-                self._schedule_restore(host)
+            if self._reset_states.get(host) in ('closing', 'connecting'):
+                return
+            self._reset_states[host] = 'closing'
+            try:
+                await self._close_pool_async(host)
+                if restore:
+                    self._reset_states[host] = 'connecting'
+                    from db import load_settings
+                    from olt_driver import get_olt_config
+                    row = next((o for o in load_settings().get('olts', []) if o.get('host') == host), None)
+                    if row is None:
+                        raise ValueError('OLT removed')
+                    err = await self._health_probe(host)
+                    if err:
+                        raise OltUnreachable(err)
+                    _mark_up(host)
+                    c = get_olt_config(row['name'])
+                    pool = await self._ensure_pool(host, c['username'], c['password'],
+                        c['username_prompt'], c['password_prompt'], c['prompt'],
+                        'scroll 512' if c['prompt'] == '>' else 'terminal length 0')
+                    self._reset_states[host] = 'ready' if all(x.connected for x in pool.sessions) else 'partial'
+                else:
+                    self._reset_states[host] = 'closed'
+            except Exception:
+                self._reset_states[host] = 'error'
+                raise
         self._submit_bg(_reset())
 
     async def _olt_run_async(self, host: str, user: str, pw: str,
@@ -1456,7 +1511,7 @@ class ConnectionManager:
             checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
             sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
             total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
-            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total}, to='operators')
 
     def check_rogue(self, olts: list, creds: dict) -> None:
         self._submit_bg(self._rogue_all_async(olts, creds))
@@ -1490,7 +1545,7 @@ class ConnectionManager:
             checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
             sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
             total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
-            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total}, to='operators')
 
     def check_rogue_tasks(self, olt_tasks: list) -> None:
         self._submit_bg(self._rogue_tasks_async(olt_tasks))
@@ -1564,7 +1619,7 @@ class ConnectionManager:
                         'checked_at': utcnow().isoformat(),
                         'source': source, 'host': t.get('host', ''),
                     }
-                _uncfg_cache_save(t['name'], [])
+                # A failed scan is not evidence that previously seen ONUs disappeared.
                 return
 
             with self._rogue_lock:
@@ -1575,6 +1630,10 @@ class ConnectionManager:
                              if k != t['name'] and v.get('host') == host]
                     for k in stale:
                         del self._rogue[k]
+                from uncfg_events import UncfgEvents
+                if not hasattr(self, '_uncfg_events'):
+                    self._uncfg_events = UncfgEvents()
+                self._uncfg_events.update(host or t['name'], onus)
                 self._rogue[t['name']] = {
                     'rogues':     onus,
                     'checked_at': utcnow().isoformat(),
@@ -1587,6 +1646,8 @@ class ConnectionManager:
         # forget OLTs that are no longer configured (renamed / removed / alias of the same host)
         names = {t['name'] for t in olt_tasks}
         with self._rogue_lock:
+            if hasattr(self, '_uncfg_events'):
+                self._uncfg_events.retain({t.get('host') or t['name'] for t in olt_tasks})
             for k_ in [k_ for k_ in self._rogue if k_ not in names]:
                 del self._rogue[k_]
         if self._sio:
@@ -1594,7 +1655,7 @@ class ConnectionManager:
             checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
             sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
             total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
-            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total}, to='operators')
 
     async def _uncfg_verify_cli(self, t: dict, onus: list) -> list:
         """Drop SNMP entries that the OLT CLI no longer lists. If the CLI answer

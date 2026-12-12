@@ -836,8 +836,10 @@ def check_recovery(iid: int) -> None:
     if not vl.enabled(c) and not is_sw:
         return
     if not inc['sessions_total'] and vl.enabled(c):
-        enrich(iid, force=True)
+        enrich(iid, force=False)
         inc = _get(iid)
+        if not inc or inc['status'] not in DEDUP:
+            return
     if not inc['sessions_total']:
         if is_sw and _all_resolved(iid):          # нет Radius-данных: закрываем по resolved
             _apply_recovery_status(iid, 100)
@@ -856,11 +858,14 @@ def check_recovery(iid: int) -> None:
     with _lock, db_conn() as cn:
         rows = fetchall(cn, 'SELECT id, skey, stopped_at, recovered FROM incident_sessions '
                             'WHERE incident_id=?', (iid,))
+        updates = []
         for r in rows:
             s = starts.get(r['skey'])
             if s and not r['recovered'] and (not r['stopped_at'] or s['ts'] >= r['stopped_at']):
-                execute(cn, 'UPDATE incident_sessions SET recovered=1, started_at=? WHERE id=?',
-                        (s['ts'], r['id']))
+                updates.append((s['ts'], r['id']))
+        if updates:
+            from db import executemany
+            executemany(cn, 'UPDATE incident_sessions SET recovered=1, started_at=? WHERE id=?', updates)
         tot = fetchone(cn, 'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM incident_sessions '
                            'WHERE incident_id=?', (iid,))
         n, rec = tot['n'] or 0, int(tot['r'] or 0)
@@ -990,9 +995,8 @@ def start_background() -> None:
                 with db_conn() as cn:
                     ids = [r['id'] for r in fetchall(
                         cn, "SELECT id FROM incidents WHERE status IN (?,?,?) AND scope!='rca' "
-                            "AND sessions_total>0", DEDUP)]
-                for i in ids:
-                    _safe(check_recovery)(i)
+                            "", DEDUP)]
+                list(_pool.map(_safe(check_recovery), ids))
             except Exception:
                 log.exception('incident recheck loop')
 
@@ -1005,7 +1009,7 @@ def _emit(event: str, data: dict) -> None:
     try:
         from connection_manager import cm
         if cm._sio:
-            cm._sio.emit(event, data)
+            cm._sio.emit(event, data, to='operators')
     except Exception as e:
         log.debug(f'emit {event}: {e}')
 

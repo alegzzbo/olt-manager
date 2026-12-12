@@ -442,7 +442,7 @@ def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = ''
                                         f'Затухание: {atten:.1f} dB'
                                         + (f' | SN: {sn_ref[0]}' if sn_ref[0] else '')
                                     ),
-                                })
+                                }, to='operators')
                         except Exception:
                             pass
 
@@ -580,7 +580,7 @@ def _do_register(data: dict, user: str):
                     raw = _cm.get_rogue()
                     checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
                     total = sum(len(v.get('rogues', [])) for v in checked.values())
-                    _sio.emit('rogue_update', {'results': checked, 'total': total})
+                    _sio.emit('rogue_update', {'results': checked, 'total': total}, to='operators')
             except Exception:
                 pass
         except Exception:

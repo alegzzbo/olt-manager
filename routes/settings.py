@@ -47,6 +47,21 @@ def settings_get():
             if s.get(key): s[key] = '***'
         # Non-admins see no API keys at all
         s.pop('api_keys', None)
+        # Also cover nested integration credentials added by future settings.
+        def redact(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key.lower() in {'password', 'community', 'token', 'api_token',
+                                       'api_key', 'secret', 'secret_key', '_secret_key',
+                                       'client_secret', 'access_token', 'refresh_token'}:
+                        if item:
+                            value[key] = '***'
+                    else:
+                        redact(item)
+            elif isinstance(value, list):
+                for item in value:
+                    redact(item)
+        redact(s)
     else:
         # Admins see keys masked to first 8 chars (full key only shown on creation)
         s['api_keys'] = [

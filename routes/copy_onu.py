@@ -383,7 +383,7 @@ def read():
 
     from connection_manager import cm
     user = get_current_user()
-    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {}
+    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {'to': 'no-recipient'}
 
     def _emit(msg, done=False, error='', onus=None, errors=None):
         payload = {'task_id': task_id, 'msg': msg, 'done': done, 'error': error}
@@ -650,7 +650,7 @@ def _start_copy(data, cfg, port_key, cleanup):
 
     # Return task_id immediately — execution streams via Socket.IO
     from connection_manager import cm
-    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {}
+    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {'to': 'no-recipient'}
 
     def _emit(msg: str, done: bool = False, error: str = ''):
         try:

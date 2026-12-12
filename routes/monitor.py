@@ -35,4 +35,4 @@ def monitor_reset_olt():
     if host not in {o.get('host') for o in load_settings().get('olts', [])}:
         return jsonify({'error': 'unknown host'}), 404
     cm.reset_olt_pool(host, restore=True)
-    return jsonify({'ok': True})
+    return jsonify({'ok': True, 'status': 'accepted'}), 202
