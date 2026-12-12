@@ -874,6 +874,11 @@
     <label style="font-size:11px;margin-left:auto" title="Уведомления о новых авариях и восстановлении (в этом браузере)"><input type="checkbox" id="inc-notify" onchange="incNotifyToggle(this)"> 🔔 уведомления</label>
     <button class="btn bg bsm" onclick="incLoad()">🔄</button>
   </div></div>
+  <div class="card"><div class="fr" style="align-items:center;gap:8px;flex-wrap:wrap">
+    <input class="fc" id="inc-filter" placeholder="Фильтр по аварии, OLT или порту" oninput="incRender()" style="min-width:220px;flex:1">
+    <label style="font-size:11px">с <input class="fc" type="date" id="inc-date-from" onchange="incLoad()"></label>
+    <label style="font-size:11px">по <input class="fc" type="date" id="inc-date-to" onchange="incLoad()"></label>
+  </div></div>
   <div id="inc-out"></div>
   <div id="inc-card"></div>
 </div>

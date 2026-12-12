@@ -175,11 +175,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     sock.on('rogue_update', (data) => {
       // Use data from socket directly — avoids extra round-trip
       if(data && data.results !== undefined) {
+        _notifyNewUncfg(data.results);
         renderRogue(data.results, data.total);
       } else {
         rogueLoad();
       }
-      _notifyNewUncfg(data);
     });
 
     sock.on('bad_signal', d => _notifyBadSignal(d));
@@ -3397,8 +3397,12 @@ async function rogueNow(){
 }
 
 async function rogueLoad(){
-  if(document.hidden) return;  // don't poll when tab not visible
-  try{const d=await GET('/rogue/status');renderRogue(d.results, d.total);}catch(e){}
+  if(document.hidden && !_uncfgNotifyOn()) return;
+  try{
+    const d=await GET('/rogue/status');
+    _notifyNewUncfg(d.results);
+    renderRogue(d.results, d.total);
+  }catch(e){}
 }
 
 // Poll uncfg status periodically as fallback if SocketIO not firing
@@ -5824,26 +5828,31 @@ async function oxdSyncIPs() {
 // ════════════════════════════════════
 
 // Track previously seen uncfg SNs to detect new ones
-const _seenUncfg = new Set();
+const _seenUncfg = new Map();
+try {
+  for (const [host, sns] of JSON.parse(localStorage.getItem('uncfg_seen_v2') || '[]'))
+    _seenUncfg.set(host, new Set(sns));
+} catch(e) {}
 
 function _notifyNewUncfg(results) {
   if (!results || typeof results !== 'object') return;
-
-  // This notification is stored per browser, like the other browser notifications.
-  const notifyEnabled = localStorage.getItem('notify_uncfg') === 'true';
-  if (!notifyEnabled) return;
-
+  const notifyEnabled = _uncfgNotifyOn();
   const newOnus = [];
   for (const [olt, data] of Object.entries(results)) {
-    for (const r of (data.rogues || [])) {
-      const key = `${olt}:${r.sn}`;
-      if (!_seenUncfg.has(key)) {
-        _seenUncfg.add(key);
-        newOnus.push({olt, ...r});
-      }
+    if (!data || data.error || !Array.isArray(data.rogues)) continue;
+    const host = data.host || olt;
+    const prev = _seenUncfg.get(host);
+    const current = new Set();
+    for (const r of data.rogues) {
+      const sn = String(r.sn || '').trim().toUpperCase();
+      if (!sn || current.has(sn)) continue;
+      current.add(sn);
+      if (notifyEnabled && prev && !prev.has(sn)) newOnus.push({olt, ...r});
     }
+    _seenUncfg.set(host, current);
   }
-  if (!newOnus.length) return;
+  try { localStorage.setItem('uncfg_seen_v2', JSON.stringify([..._seenUncfg].map(([h,v]) => [h,[...v]]))); } catch(e) {}
+  if (!notifyEnabled || !newOnus.length) return;
 
   const msg = newOnus.length === 1
     ? `📡 Незарег. ONU: ${newOnus[0].sn} на ${newOnus[0].olt}`
@@ -6656,6 +6665,7 @@ function _esbCollectCfg(s) {
 // АВАРИИ
 // ════════════════════════════════════
 let _incArchive = 0;
+let _incList = [];
 const _INC_ST = {active:'🔴 Активна', partial:'🟠 Частично восстановлена', recovered:'🟢 Восстановлена',
                  closed:'⚪ Закрыта', merged:'↳ В составе'};
 const _INC_TAG = {mass_dying_gasp:'⚡ Массовый DyingGasp', mass_los:'✂️ Массовый LOS',
@@ -6710,24 +6720,63 @@ function _incBadges(i){
   if(i.olt_reach === 'down') h += '<span class="badge berr2">узел недоступен</span> ';
   return h || '—';
 }
+function _incRecovery(i){
+  const pct = Number(i.recovery_pct);
+  if(Number.isFinite(pct) && pct >= 0)
+    return `${pct}% (${i.sessions_recovered||0}/${i.sessions_total||0})`;
+  if(i.status === 'recovered') return i.closed_at ? E(i.closed_at) : 'Восстановлена';
+  return 'Нет данных RADIUS';
+}
+function incRender(){
+  const el = document.getElementById('inc-out');
+  if(!el) return;
+  const q = (document.getElementById('inc-filter')?.value || '').trim().toLowerCase();
+  const from = document.getElementById('inc-date-from')?.value || '';
+  const to = document.getElementById('inc-date-to')?.value || '';
+  const list = _incList.filter(i => {
+    const text = [i.id, i.title, i.olt, i.port, i.status, i.cause_tag].join(' ').toLowerCase();
+    const day = String(i.started_at || '').slice(0, 10);
+    return (!q || text.includes(q)) && (!from || day >= from) && (!to || day <= to);
+  });
+  if(!list.length){
+    el.innerHTML = `<div class="empty"><div class="ei">${_incList.length ? '🔎' : '✅'}</div>${_incList.length ? 'По фильтру ничего не найдено' : 'Нет аварий'}</div>`;
+    return;
+  }
+  el.innerHTML = '<div class="tw"><table><thead><tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th><th></th></tr></thead><tbody>' +
+    list.map(i => `<tr style="cursor:pointer" onclick="incOpen(${i.id})">
+      <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
+      <td>${E(i.started_at)}</td><td>${i.peak_stops}</td>
+      <td>${_incRecovery(i)}</td><td>${_incBadges(i)}</td><td>${_INC_ST[i.status]||E(i.status)}</td>
+      <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
+}
+let _incRequest = 0;
 async function incLoad(){
-  try{
-    const d = await GET('/incidents' + (_incArchive ? '?archive=1' : ''));
-    const list = d.incidents || [];
-    if(!_incArchive){
+  const seq = ++_incRequest;
+  const params = new URLSearchParams({archive: _incArchive ? '1' : '0'});
+  for (const [key,id] of [['from','inc-date-from'],['to','inc-date-to']]) {
+    const v = document.getElementById(id)?.value;
+    if(v) params.set(key,v);
+  }
+  try {
+    const d = await GET('/incidents?' + params);
+    if(seq !== _incRequest) return;
+    _incList = d.incidents || [];
+    incRender();
+    if(!_incArchive && !params.has('from') && !params.has('to')) {
       const b = document.getElementById('inc-badge');
-      if(b){ b.textContent = list.length; b.classList.toggle('h', !list.length); }
+      if(b){ b.textContent = _incList.length; b.classList.toggle('h', !_incList.length); }
     }
-    const el = document.getElementById('inc-out');
-    if(!el) return;
-    if(!list.length){ el.innerHTML = '<div class="empty"><div class="ei">✅</div>Нет аварий</div>'; return; }
-    el.innerHTML = '<div class="tw"><table><thead><tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th></tr></thead><tbody>' +
-      list.map(i => `<tr style="cursor:pointer" onclick="incOpen(${i.id})">
-        <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':(i.affected_ports.length>1?' <span class="badge">+'+(i.affected_ports.length-1)+'</span>':'')}</td>
-        <td>${E(i.started_at)}</td><td>${i.peak_stops}</td>
-        <td>${i.recovery_pct>=0 ? i.recovery_pct+'% ('+i.sessions_recovered+'/'+i.sessions_total+')' : '—'}</td>
-        <td>${_incBadges(i)}</td><td>${_INC_ST[i.status]||E(i.status)}</td></tr>`).join('') + '</tbody></table></div>';
-  }catch(e){}
+  } catch(e) { if(seq === _incRequest) toast(e.message || 'Ошибка загрузки аварий','err'); }
+}
+async function incDiag(id){
+  try {
+    const i = await GET('/incidents/'+id);
+    if(['switch','rca'].includes(i.scope)) { await incOpen(id); toast('Выберите дочернюю аварию OLT','warn'); return; }
+    const p = new URLSearchParams({module:'diag',olt:i.olt});
+    const port = _parsePort(i.port || '');
+    if(port) p.set('port',port); else p.set('check','olt');
+    location.href = location.pathname + '?' + p;
+  } catch(e) { toast(e.message || 'Ошибка','err'); }
 }
 async function incOpen(id){
   const i = await GET('/incidents/'+id);
@@ -6750,6 +6799,7 @@ async function incOpen(id){
       ${i.closed_at ? 'Закрыта: '+E(i.closed_at)+' ('+E(i.closed_by)+') '+E(i.close_reason) : ''}
     </div>
     <div style="margin-top:8px;display:flex;gap:8px">
+      <button class="btn bg bsm" onclick="incDiag(${i.id})">🔍 Диагностика</button>
       ${['active','partial','merged'].includes(i.status) ? `<button class="btn bg bsm" onclick="incRefresh(${i.id})">🔄 Обновить данные</button>` : ''}
       ${['active','partial'].includes(i.status) ? `<button class="btn be bsm" onclick="incClose(${i.id})">Закрыть аварию</button>` : ''}
     </div>

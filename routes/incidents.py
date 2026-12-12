@@ -1,5 +1,6 @@
 """Аварии: webhook Alertmanager (/webhook/alertmanager) и UI API (/api/incidents)."""
 import logging
+from datetime import date
 
 from flask import Blueprint, jsonify, request
 
@@ -42,7 +43,16 @@ def alertmanager_webhook():
 @incidents_bp.get('/api/incidents')
 @login_required
 def list_():
-    return jsonify({'incidents': inc.list_incidents(request.args.get('archive') == '1')})
+    start, end = request.args.get('from', ''), request.args.get('to', '')
+    try:
+        for v in (start, end):
+            if v and date.fromisoformat(v).isoformat() != v:
+                raise ValueError()
+        if start and end and start > end:
+            raise ValueError()
+    except ValueError:
+        return jsonify({'error': 'Некорректный диапазон дат'}), 400
+    return jsonify({'incidents': inc.list_incidents(request.args.get('archive') == '1', date_from=start, date_to=end)})
 
 
 @incidents_bp.get('/api/incidents/<int:iid>')

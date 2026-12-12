@@ -462,7 +462,7 @@ class OltSession:
         log.info(f'OLT {self.host}[{self.index}] CONNECT called via: {caller}')
 
         # Ensure any previous connection is fully cleaned up
-        await self._cleanup_connection()
+        await self._cleanup_connection(logout=False)
 
         try:
             self.reader, self.writer = await asyncio.wait_for(
@@ -653,6 +653,8 @@ class OltSession:
             for i in range(2):
                 try:
                     if await self.connect():
+                        if not self._ka_task or self._ka_task.done():
+                            self._ka_task = asyncio.create_task(self._keepalive())
                         return True
                 except ConnectionRefusedError:
                     log.warning(f'OLT {self.host}[{self.index}] connection refused — giving up')
@@ -772,7 +774,10 @@ class OltSession:
     async def stop(self):
         if self._ka_task:
             self._ka_task.cancel()
-        await self.disconnect()
+            await asyncio.gather(self._ka_task, return_exceptions=True)
+            self._ka_task = None
+        async with self._reconnect_lock:
+            await self.disconnect()
 
     async def _keepalive(self):
         while True:
@@ -890,17 +895,20 @@ class OltPool:
             for i in range(size)
         ]
         self._sem = asyncio.Semaphore(size)
+        self._closed = False
 
     async def start(self) -> None:
         for s in self.sessions:
             await s.start()
-            if host_is_down(self.host):
-                break
             await asyncio.sleep(1)
         log.info(f'OLT pool {self.host} started ({len(self.sessions)} sessions)')
 
     async def stop(self) -> None:
-        await asyncio.gather(*[s.stop() for s in self.sessions], return_exceptions=True)
+        self._closed = True
+        async def stop_one(s):
+            async with s.batch_lock:
+                await s.stop()
+        await asyncio.gather(*[stop_one(s) for s in self.sessions])
 
     async def run_commands(self, commands: list, shell_prompt: str,
                            timeout: float = 30, *, checked: bool = False) -> list[str]:
@@ -908,6 +916,8 @@ class OltPool:
         if reason:
             return [_unreachable_msg(self.host, reason)] * len(commands)
         async with self._sem:
+            if self._closed:
+                return ['ERROR: OLT pool reset; retry operation'] * len(commands)
             free = [s for s in self.sessions if not s.batch_lock.locked()]
             sess = next((s for s in free if s.connected), (free or self.sessions)[0])
             async with sess.batch_lock:
@@ -974,6 +984,7 @@ class ConnectionManager:
         self._oxidized_timer_lock = threading.Lock()
         self._health: dict = {}          # host -> {dead, fails, reason, since, checked}
         self._health_started = False
+        self._restoring = set()
 
     def _get_write_lock(self, host: str) -> threading.Lock:
         with self._write_locks_lock:
@@ -1167,7 +1178,7 @@ class ConnectionManager:
                            shell_prompt, term_cmd)
             try:
                 await pool.start()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 await pool.stop()
                 raise
             self._olt_pools[host] = pool
@@ -1252,6 +1263,8 @@ class ConnectionManager:
                 self._health_alert(f'🟢 {label} ({host}) восстановлен, простой {_dur} с')
             h.update(dead=False, fails=0, reason=None, since=None)
             _mark_up(host)
+            if host not in self._olt_pools and any(x.get("kind") == "olt" for x in ts):
+                self._schedule_restore(host)
             return
         h['fails'] += 1
         h['reason'] = err
@@ -1270,18 +1283,33 @@ class ConnectionManager:
                         if c and c.connected:
                             await asyncio.wait_for(c.disconnect(), 5)
                     else:
-                        pool = self._olt_pools.pop(host, None)
-                        if pool:
-                            await asyncio.wait_for(pool.stop(), 5)
+                        await self._close_pool_async(host)
                 except Exception as e:
                     log.debug(f'HEALTH drop sessions {host}: {e!r}')
 
-    def reset_olt_pool(self, host: str) -> None:
+    def _schedule_restore(self, host):
+        if host in self._restoring:
+            return
+        self._restoring.add(host)
+        async def restore():
+            try:
+                from db import load_settings
+                from olt_driver import get_olt_config
+                row = next((o for o in load_settings().get('olts', []) if o.get('host') == host), None)
+                if row and not host_is_down(host):
+                    c = get_olt_config(row['name'])
+                    await self._ensure_pool(host, c['username'], c['password'],
+                                            c['username_prompt'], c['password_prompt'], c['prompt'],
+                                            'scroll 512' if c['prompt'] == '>' else 'terminal length 0')
+            finally:
+                self._restoring.discard(host)
+        self._submit_bg(restore())
+
+    def reset_olt_pool(self, host: str, *, restore=False) -> None:
         async def _reset():
-            pool = self._olt_pools.pop(host, None)
-            if pool:
-                await pool.stop()
-                log.info(f'OLT pool {host} reset due to credential change')
+            await self._close_pool_async(host)
+            if restore:
+                self._schedule_restore(host)
         self._submit_bg(_reset())
 
     async def _olt_run_async(self, host: str, user: str, pw: str,
@@ -1367,10 +1395,12 @@ class ConnectionManager:
             log.info(f'OLT {host} write lock released')
 
     async def _close_pool_async(self, host: str) -> None:
-        pool = self._olt_pools.pop(host, None)
-        if pool:
-            await pool.stop()
-            log.info(f'OLT pool {host} closed')
+        async with self._pool_locks.setdefault(host, asyncio.Lock()):
+            pool = self._olt_pools.get(host)
+            if pool:
+                await pool.stop()
+                self._olt_pools.pop(host, None)
+                log.info(f'OLT pool {host} closed')
 
     def close_olt_pool(self, host: str) -> None:
         self._submit_bg(self._close_pool_async(host))

@@ -96,7 +96,8 @@ def settings_post():
         # Check if per-OLT or global credentials changed
         pw_changed = olt.get('password') != old_olt.get('password')
         user_changed = olt.get('username') != old_olt.get('username')
-        if pw_changed or user_changed or (global_changed and not olt.get('password')):
+        if (pw_changed or user_changed or (global_changed and not olt.get('password'))
+                or (olt.get('pool_size') or d.get('olt_pool_size', 1)) != (old_olt.get('pool_size') or old.get('olt_pool_size', 1))):
             cm.reset_olt_pool(host)
 
     # Close pools for OLTs removed from settings

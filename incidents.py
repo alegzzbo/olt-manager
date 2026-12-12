@@ -1054,14 +1054,17 @@ def _notify_new(inc_id: int) -> None:
 
 # ─── API ─────────────────────────────────────────────────────────────────────
 
-def list_incidents(archive: bool = False, limit: int = 200) -> list[dict]:
+def list_incidents(archive: bool = False, limit: int = 200, date_from='', date_to='') -> list[dict]:
+    where = 'status NOT IN (?,?,?)' if archive else 'status IN (?,?) AND parent_id=0'
+    args = list(DEDUP if archive else ACTIVE)
+    if date_from:
+        where += ' AND started_at >= ?'
+        args.append(date_from + ' 00:00:00')
+    if date_to:
+        where += ' AND started_at < ?'
+        args.append((datetime.date.fromisoformat(date_to) + datetime.timedelta(days=1)).isoformat())
     with db_conn() as c:
-        if archive:
-            rows = fetchall(c, 'SELECT * FROM incidents WHERE status NOT IN (?,?,?) '
-                               'ORDER BY id DESC LIMIT ?', (*DEDUP, limit))
-        else:
-            rows = fetchall(c, 'SELECT * FROM incidents WHERE status IN (?,?) AND parent_id=0 '
-                               'ORDER BY id DESC LIMIT ?', (*ACTIVE, limit))
+        rows = fetchall(c, 'SELECT * FROM incidents WHERE ' + where + ' ORDER BY id DESC LIMIT ?', (*args, limit))
     return [_row(r) for r in rows]
 
 
