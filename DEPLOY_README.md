@@ -17,12 +17,14 @@ sudo -u olt-man /opt/olt-man/venv/bin/pip install -r /opt/olt-man/requirements-d
 sudo install -o olt-man -g olt-man -m 640 /opt/olt-man/config.py.example /opt/olt-man/config.py
 ```
 
-3. Создайте `/etc/olt-man.env` с параметрами БД и секретами. Минимальный пример для SQLite:
+3. Скопируйте `/opt/olt-man/.env.example` в `/opt/olt-man/.env` и заполните параметры БД и секреты (приложение также читает `.env` напрямую при ручном запуске). Минимальный пример для SQLite:
 
 ```ini
 OLT_DB_TYPE=sqlite
 OLT_SECRET=СЛУЧАЙНЫЙ_СЕКРЕТ_ДЛЯ_СЕССИЙ
 OLT_ENCRYPT_KEY=КЛЮЧ_FERNET
+# За nginx/другим обратным прокси: число прокси, иначе лимиты запросов и входа общие для всех
+#OLT_TRUSTED_PROXIES=1
 ```
 
 Для MariaDB задайте `OLT_DB_TYPE=mariadb`, `OLT_DB_HOST`, `OLT_DB_PORT`, `OLT_DB_NAME`, `OLT_DB_USER` и `OLT_DB_PASSWORD`. Сгенерируйте значения секретов после установки зависимостей:
@@ -32,9 +34,9 @@ openssl rand -hex 32
 /opt/olt-man/venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-Защитите файл окружения: `sudo chown root:root /etc/olt-man.env && sudo chmod 600 /etc/olt-man.env`.
+Защитите файл окружения: `sudo chown olt-man:olt-man /opt/olt-man/.env && sudo chmod 640 /opt/olt-man/.env`.
 
-4. Проверьте `/opt/olt-man/olt-man.service`: он запускает один Gunicorn worker и загружает переменные из `/etc/olt-man.env`. Если сайт обслуживается через HTTPS, добавьте `OLT_HTTPS=1` в env-файл. Затем установите и запустите службу:
+4. Проверьте `/opt/olt-man/olt-man.service`: он запускает один Gunicorn worker и загружает переменные из `/opt/olt-man/.env`. Если сайт обслуживается через HTTPS, добавьте `OLT_HTTPS=1` в `.env`. Затем установите и запустите службу:
 
 ```bash
 sudo install -m 644 /opt/olt-man/olt-man.service /etc/systemd/system/olt-man.service

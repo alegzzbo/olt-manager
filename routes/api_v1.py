@@ -19,8 +19,8 @@ import secrets
 from flask import Blueprint, jsonify, request, session, g
 from functools import wraps
 
-from connection_manager import cm
-from db import load_settings, save_settings, get_db
+from connection_manager import cm, OltUnreachable
+from db import load_settings, save_settings, db_conn, _settings_lock
 from parsers import enrich_session, parse_signals, OltOutputError
 from validators import safe_bras_interface, safe_bras_name, canon_iface, safe_sn, ValidationError
 
@@ -115,10 +115,10 @@ def _check_olt_error(raw: str) -> str | None:
 
 def _resolve_api_key(key: str) -> dict | None:
     """Return key record if valid and enabled, else None.
-    Uses hmac.compare_digest to prevent timing attacks."""
-    import hmac
+    Сравнение за постоянное время (validators.const_eq), безопасно для не-ASCII."""
+    from validators import const_eq
     for k in load_settings().get('api_keys', []):
-        if k.get('enabled', True) and hmac.compare_digest(k['key'], key):
+        if k.get('enabled', True) and const_eq(k.get('key', ''), key):
             return k
     return None
 
@@ -156,8 +156,10 @@ def api_required(f):
 
         # 2. Session cookie
         if 'user' in session:
-            from db import load_users
-            u = load_users().get(session['user'], {})
+            from auth import refresh_session
+            u = refresh_session()          # удалённый пользователь больше не получает роль 'user'
+            if u is None:
+                return err('Unauthorized — session expired or user removed', 401)
             g.api_role = u.get('role', 'user')
             g.api_user = session['user']
             denied = _installer_denied()
@@ -214,11 +216,15 @@ def create_key():
     Body: {name, role: 'user'|'admin'}
     Returns the full key — store it, it won't be shown again.
     """
-    d = request.json or {}
-    name = d.get('name', '').strip()
+    d = request.get_json(silent=True)
+    d = d if isinstance(d, dict) else {}
+    name = d.get('name', '')
     role = d.get('role', 'user')
-    if not name:
+    if not isinstance(name, str) or not name.strip():
         return err('name is required')
+    name = name.strip()
+    if len(name) > 64:
+        return err('name: максимум 64 символа')
     if role not in ('user', 'admin'):
         return err('role must be user or admin')
 
@@ -231,9 +237,12 @@ def create_key():
         'enabled':    True,
     }
     try:
-        s = load_settings()
-        s.setdefault('api_keys', []).append(record)
-        save_settings(s)
+        with _settings_lock:
+            s = load_settings()
+            if any(k.get('name') == name for k in s.get('api_keys', [])):
+                return err('Ключ с таким именем уже существует', 409)
+            s.setdefault('api_keys', []).append(record)
+            save_settings(s)
         return ok(data=record)  # full key returned only on creation
     except Exception as e:
         return _safe_err(e)
@@ -243,27 +252,34 @@ def create_key():
 @_session_admin_required
 def revoke_key(key_prefix):
     """
-    Disable a key by its name or first-8-chars prefix.
-    Body: {action: 'disable'|'delete'} — default 'disable'.
+    Disable/enable/delete ONE key by exact name or by key prefix (минимум 8 символов).
+    Body: {action: 'disable'|'enable'|'delete'} — default 'disable'.
+    Неоднозначное совпадение (несколько ключей) — 409, ничего не меняется.
     """
-    d     = request.json or {}
+    d      = request.get_json(silent=True)
+    d      = d if isinstance(d, dict) else {}
     action = d.get('action', 'disable')
-    s     = load_settings()
-    keys  = s.get('api_keys', [])
-    found = False
-    new_keys = []
-    for k in keys:
-        if k['name'] == key_prefix or k['key'].startswith(key_prefix):
-            found = True
-            if action == 'delete':
-                continue           # drop from list
-            k = {**k, 'enabled': (action == 'enable')}
-        new_keys.append(k)
-    if not found:
-        return err('Key not found', 404)
+    if action not in ('disable', 'enable', 'delete'):
+        return err("action: 'disable' | 'enable' | 'delete'")
     try:
-        s['api_keys'] = new_keys
-        save_settings(s)
+        with _settings_lock:
+            s    = load_settings()
+            keys = s.get('api_keys', [])
+            hits = [i for i, k in enumerate(keys)
+                    if k.get('name') == key_prefix
+                    or (len(key_prefix) >= 8 and str(k.get('key', '')).startswith(key_prefix))]
+            if not hits:
+                return err('Key not found', 404)
+            if len(hits) > 1:
+                return err(f'Неоднозначно: подходит {len(hits)} ключей — укажите префикс ключа '
+                           f'(не короче 8 символов) или уникальное имя', 409)
+            i = hits[0]
+            if action == 'delete':
+                keys = keys[:i] + keys[i + 1:]
+            else:
+                keys = [({**k, 'enabled': action == 'enable'} if j == i else k) for j, k in enumerate(keys)]
+            s['api_keys'] = keys
+            save_settings(s)
         return ok(action=action)
     except Exception as e:
         return _safe_err(e)
@@ -470,7 +486,7 @@ def v1_onu_action(olt_name, onu_addr):
     ports  = [p.strip() for p in _param('ports').split(',') if p.strip()]
     if not action:
         return err('action query parameter required')
-    from routes.diag import _build_action_cmds, _onu_parts
+    from routes.diag import _build_action_cmds, _onu_parts, _raise_if_error
     from olt_driver import get_olt_config, olt_run_write
     onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
@@ -481,13 +497,18 @@ def v1_onu_action(olt_name, onu_addr):
         cmds = _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports)
         if cmds is None:
             return err(f'Unknown action: {action}')
-        outs = olt_run_write(olt_name, cmds, 30)
+        outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        _raise_if_error(outs)
         try:
             from logger import audit
             audit(getattr(g, 'api_user', 'api'), 'v1_onu_action', olt_name, f'{onu_addr} {action}')
         except Exception:
             pass
         return ok(result='\n'.join(o for o in outs if o))
+    except OltUnreachable as e:
+        return _safe_err(e)          # 503
+    except (OltOutputError, TimeoutError, ConnectionError) as e:
+        return err(f'OLT: {e}', 502)
     except Exception as e:
         return _safe_err(e)
 
@@ -664,12 +685,11 @@ def v1_migrations():
         if src: where.append('source_olt=?'); params.append(src)
         if dst: where.append('target_olt=?'); params.append(dst)
         ws    = ('WHERE ' + ' AND '.join(where)) if where else ''
-        db    = get_db()
-        total = fetchall(db, f'SELECT COUNT(*) AS n FROM migrations {ws}', params)[0]['n']
-        rows  = fetchall(db,
-            f'SELECT * FROM migrations {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
-            params + [per, (page-1)*per])
-        db.close()
+        with db_conn() as db:
+            total = fetchall(db, f'SELECT COUNT(*) AS n FROM migrations {ws}', params)[0]['n']
+            rows  = fetchall(db,
+                f'SELECT * FROM migrations {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+                params + [per, (page-1)*per])
         return ok(data=rows, total=total, page=page, per_page=per)
     except Exception as e:
         return _safe_err(e)
@@ -872,20 +892,20 @@ def v1_onu_search_global():
     if not sn:
         return err('sn parameter required')
     try:
-        from db import fetchall, get_db
-        db = get_db()
+        from db import fetchall
         # Support trailing wildcard: ZTEG* → ZTEG%
         pattern = sn.replace('*', '%')
-        if '%' in pattern:
-            rows = fetchall(db,
-                'SELECT olt_name, onu_iface, sn, olt_ip FROM oxidized_cache '
-                'WHERE UPPER(sn) LIKE ? ORDER BY olt_name, onu_iface',
-                (pattern,))
-        else:
-            rows = fetchall(db,
-                'SELECT olt_name, onu_iface, sn, olt_ip FROM oxidized_cache '
-                'WHERE UPPER(sn)=? ORDER BY olt_name, onu_iface',
-                (sn,))
+        with db_conn() as db:
+            if '%' in pattern:
+                rows = fetchall(db,
+                    'SELECT olt_name, onu_iface, sn, olt_ip FROM oxidized_cache '
+                    'WHERE UPPER(sn) LIKE ? ORDER BY olt_name, onu_iface',
+                    (pattern,))
+            else:
+                rows = fetchall(db,
+                    'SELECT olt_name, onu_iface, sn, olt_ip FROM oxidized_cache '
+                    'WHERE UPPER(sn)=? ORDER BY olt_name, onu_iface',
+                    (sn,))
         found = []
         for r in rows:
             oxd_name = r['olt_name']
@@ -1038,19 +1058,24 @@ def v1_port_action(olt_name):
         return err(f'Unknown action: {action!r}. Allowed: {", ".join(ALLOWED)}')
     try:
         from olt_driver import get_olt_config, olt_run_write
-        from routes.diag import _build_action_cmds
+        from routes.diag import _build_action_cmds, _raise_if_error
         cfg = get_olt_config(olt_name)
         # Port actions use olt_port directly (onu_addr = None, onu_id = None)
         cmds = _build_action_cmds(cfg, action, None, olt_port, None, [])
         if cmds is None:
             return err(f'Action {action!r} not supported for port')
-        outs = olt_run_write(olt_name, cmds, 30)
+        outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        _raise_if_error(outs)
         try:
             from logger import audit
             audit(getattr(g, 'api_user', 'api'), 'v1_port_action', olt_name, f'{olt_port} {action}')
         except Exception:
             pass
         return ok(result='\n'.join(o for o in outs if o))
+    except OltUnreachable as e:
+        return _safe_err(e)          # 503
+    except (OltOutputError, TimeoutError, ConnectionError) as e:
+        return err(f'OLT: {e}', 502)
     except Exception as e:
         return _safe_err(e)
 
@@ -1102,19 +1127,19 @@ def v1_address_by_sn():
     if not sn:
         return err('sn parameter required')
     try:
-        from db import get_db, fetchall
-        db = get_db()
+        from db import fetchall
         pattern = sn.replace('*', '%')
-        if '%' in pattern:
-            rows = fetchall(db,
-                'SELECT sn, login, address, updated_at FROM address_book '
-                'WHERE UPPER(sn) LIKE ? ORDER BY sn',
-                (pattern,))
-        else:
-            rows = fetchall(db,
-                'SELECT sn, login, address, updated_at FROM address_book '
-                'WHERE UPPER(sn)=?',
-                (sn,))
+        with db_conn() as db:
+            if '%' in pattern:
+                rows = fetchall(db,
+                    'SELECT sn, login, address, updated_at FROM address_book '
+                    'WHERE UPPER(sn) LIKE ? ORDER BY sn',
+                    (pattern,))
+            else:
+                rows = fetchall(db,
+                    'SELECT sn, login, address, updated_at FROM address_book '
+                    'WHERE UPPER(sn)=?',
+                    (sn,))
         if not rows:
             return err(f'SN {sn!r} not found in address book', 404)
         results = [dict(r) for r in rows]

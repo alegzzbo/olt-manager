@@ -1,7 +1,7 @@
 # Техническое задание: поддержка BDCOM EPON и C-DATA EPON в `olt-m`
 
 Документ описывает интеграцию **BDCOM EPON (`P3310B` / `P3310C` / `P3310D` / `P3608-2TE`)** и **C-DATA EPON (`FD1204S-B1` / `FD1204S-R2-DAP` / `FD1208S-B1` / `FD1208S-R2-DAP`)** в `/home/alegzz/olt-m`.
-*(Задачи по ZTE ZXA10 C620 вынесены в отдельный файл [tz_c620.md](file:///home/alegzz/olt-m/docs/tz_c620.md)).*
+*(Задачи по ZTE ZXA10 C620 вынесены в отдельный файл [tz_c620.md](tz_c620.md)).*
 
 ---
 
@@ -17,9 +17,9 @@
 
 ### 1.2. Каскад определения вендора и ревизии
 1. **Oxidized импорт и модели:**
-   - В `_vendor_from_oxd_model()` ([routes/oxidized.py](file:///home/alegzz/olt-m/routes/oxidized.py#L865-L866)) исправить: `'CDATA'` → `'cdata'` (сейчас ошибочно возвращает `'zte'`).
-   - Добавить `'cdata'` в список вендоров UI ([static/js/main.js](file:///home/alegzz/olt-m/static/js/main.js#L419)).
-   - Включить `BDCOMOLT, CDATA` в список отслеживаемых моделей Oxidized (`OXIDIZED_MODEL` в [config.py](file:///home/alegzz/olt-m/config.py#L38), дефолты в [routes/oxidized.py](file:///home/alegzz/olt-m/routes/oxidized.py#L169) и [static/js/main.js](file:///home/alegzz/olt-m/static/js/main.js#L351)).
+   - В `_vendor_from_oxd_model()` ([routes/oxidized.py](../routes/oxidized.py#L865-L866)) исправить: `'CDATA'` → `'cdata'` (сейчас ошибочно возвращает `'zte'`).
+   - Добавить `'cdata'` в список вендоров UI ([static/js/main.js](../static/js/main.js#L419)).
+   - Включить `BDCOMOLT, CDATA` в список отслеживаемых моделей Oxidized (`OXIDIZED_MODEL` в [config.py.example](../config.py.example#L42), дефолты в [routes/oxidized.py](../routes/oxidized.py#L169) и [static/js/main.js](../static/js/main.js#L351)).
 2. **SNMP-фингерпринтинг (`sysObjectID` + `sysDescr`, кэш с TTL):**
    - `.3320.` + `10.1.0B` (или `.3320.1.228.0`) → `bdcom_10b`;
    - `.3320.` + `10.1.0F` (или `.294.0`, `.441.0`, `.2009.0`) → `bdcom_10f`;
@@ -33,7 +33,7 @@
 ### 2.1. Адреса интерфейсов (`validators.py`, `parsers.py`, `routes/*`)
 - **BDCOM EPON:** порт `EPON0/<p>`, ONU `EPON0/<p>:<llid>` (допускать регистронезависимый ввод `ePON 0/1:6`).
 - **C-DATA EPON:** порт `epon-0/0/<p>` (внутри CLI: `interface epon 0/0` → порт `<p>`), ONU `epon-0/0/<p>:<ont_id>`.
-- Перевести `safe_olt_port()`, `safe_onu_iface()` в [validators.py](file:///home/alegzz/olt-m/validators.py#L22-L254) и маршруты ([routes/diag.py](file:///home/alegzz/olt-m/routes/diag.py#L31-L32), [routes/api_v1.py](file:///home/alegzz/olt-m/routes/api_v1.py), [routes/reg.py](file:///home/alegzz/olt-m/routes/reg.py), [routes/copy_onu.py](file:///home/alegzz/olt-m/routes/copy_onu.py)), где сейчас зашит regex `gpon-onu_\d+/\d+/\d+:\d+`, на vendor-aware `parse_onu_address(onu_addr, vendor=None)` — не ломая существующую логику ZTE.
+- Перевести `safe_olt_port()`, `safe_onu_iface()` в [validators.py](../validators.py#L22-L254) и маршруты ([routes/diag.py](../routes/diag.py#L31-L32), [routes/api_v1.py](../routes/api_v1.py), [routes/reg.py](../routes/reg.py), [routes/copy_onu.py](../routes/copy_onu.py)), где сейчас зашит regex `gpon-onu_\d+/\d+/\d+:\d+`, на vendor-aware `parse_onu_address(onu_addr, vendor=None)` — не ломая существующую логику ZTE.
 
 ### 2.2. Приём и форматирование MAC (`validators.py`, `parsers.py`)
 - **Вход от пользователя / API:** принимать любые 4 формата в любом регистре: `aabbccddeeff`, `aa:bb:cc:dd:ee:ff`, `aa-bb-cc-dd-ee-ff`, `aaaa.bbbb.cccc`.
@@ -73,7 +73,7 @@
 - Клиентские MAC: `.34592.1.3.100.12.2.1.1.3.<...>.<vlan>` = `Gauge32: <onuIfIndex>` + CLI fallback.
 
 ### 3.3. Инциденты (`incidents.py`)
-- Расширить `port_offline_summary()` ([incidents.py](file:///home/alegzz/olt-m/incidents.py#L455)) и `_snmp_summary()` на `bdcom_10f` (`.3320.101.11.4.1.5` + `.101.10.1.1.26`) и `cdata_epon` (`.17409.2.3.4.1.1.8`).
+- Расширить `port_offline_summary()` ([incidents.py](../incidents.py#L455)) и `_snmp_summary()` на `bdcom_10f` (`.3320.101.11.4.1.5` + `.101.10.1.1.26`) и `cdata_epon` (`.17409.2.3.4.1.1.8`).
 
 ---
 

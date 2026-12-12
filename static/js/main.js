@@ -2,49 +2,7 @@
 // THEME
 // ════════════════════════════════════
 
-function themeApply(t) {
-  const theme = t || localStorage.getItem('theme') || 'dark';
-  // Avoid writing to S before it's defined (called very early)
-  //S.theme = theme;
-  document.documentElement.setAttribute('data-theme', theme);
-  localStorage.setItem('theme', theme);
-  const btn = document.getElementById('btn-theme');
-  if(btn) btn.textContent = theme === 'light' ? '☀️' : '🌙';
-}
-
-// Apply theme immediately from localStorage — before any network request
-// This prevents flash of wrong theme on page load
-(function(){ themeApply(localStorage.getItem('theme') || 'dark'); })();
-
-async function themeToggle() {
-  const cur = localStorage.getItem('theme') || 'dark';
-  const next = cur === 'dark' ? 'light' : 'dark';
-  themeApply(next);
-  POST('/auth/prefs', {key: 'theme', value: next}).catch(()=>{});
-}
-
-async function themeLoad() {
-  // Already applied from localStorage — just sync from server in background
-  try {
-    const d = await GET('/auth/prefs');
-    const serverTheme = d.theme || 'dark';
-    if(serverTheme !== (localStorage.getItem('theme') || 'dark')) {
-      themeApply(serverTheme);
-    }
-    // Merge all prefs into S.settings.user_prefs
-    if(typeof S !== 'undefined') {
-      if(!S.settings) S.settings = {};
-      S.settings.user_prefs = d;
-      // Request notification permission if user enabled it
-      if(d.notify_uncfg && 'Notification' in window && Notification.permission === 'default') {
-        Notification.requestPermission();
-      }
-      if(typeof _syncNotifyChecks === 'function') _syncNotifyChecks();
-    }
-  } catch(e) {
-    // 401 or network error — keep localStorage value, already applied
-  }
-}
+const THEMES = ['dark', 'marine', 'light'];
 
 // ════════════════════════════════════
 // STATE
@@ -56,10 +14,71 @@ const S = {
   copyOnus: [], editIdx: null,
   migPage: 1,
   regPollTimer: null, regOnuIface: null, regOlt: null,
-  theme: localStorage.getItem('theme') || 'dark',
+  theme: 'dark',
   pwTarget: null,
   gemRowCount: 0,
 };
+
+function themeApply(t) {
+  const theme = THEMES.includes(t) ? t : 'dark';
+  document.documentElement.setAttribute('data-theme', theme);
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if(meta) meta.content = theme === 'light' ? 'light' : 'dark';
+  try { localStorage.setItem('theme', theme); } catch(e) {}
+  if(typeof S !== 'undefined') S.theme = theme;
+  const el = document.getElementById('btn-theme');
+  if(el) {
+    if(el.tagName === 'SELECT') el.value = theme;
+    else el.textContent = theme === 'light' ? '☀️' : theme === 'marine' ? '🌊' : '🌙';
+  }
+}
+
+// Apply theme immediately from localStorage — before any network request
+// This prevents flash of wrong theme on page load
+(function(){
+  let t = 'dark';
+  try { t = localStorage.getItem('theme') || 'dark'; } catch(e) {}
+  themeApply(t);
+})();
+
+function themeSelect(next) {
+  const theme = THEMES.includes(next) ? next : 'dark';
+  themeApply(theme);
+  POST('/auth/prefs', {key: 'theme', value: theme}).catch(()=>{});
+}
+
+async function themeToggle() {
+  let cur = 'dark';
+  try { cur = localStorage.getItem('theme') || 'dark'; } catch(e) {}
+  const idx = THEMES.indexOf(cur);
+  const next = THEMES[(idx + 1) % THEMES.length];
+  themeSelect(next);
+}
+
+window.addEventListener('storage', e => {
+  if(e.key === 'theme' && e.newValue) themeApply(e.newValue);
+});
+
+async function themeLoad() {
+  // Already applied from localStorage — just sync from server in background
+  try {
+    const d = await GET('/auth/prefs');
+    const serverTheme = THEMES.includes(d.theme) ? d.theme : 'dark';
+    let cur = 'dark';
+    try { cur = localStorage.getItem('theme') || 'dark'; } catch(e) {}
+    if(serverTheme !== cur) {
+      themeApply(serverTheme);
+    }
+    // Merge all prefs into S.settings.user_prefs
+    if(typeof S !== 'undefined') {
+      if(!S.settings) S.settings = {};
+      S.settings.user_prefs = d;
+      if(typeof _syncNotifyChecks === 'function') _syncNotifyChecks();
+    }
+  } catch(e) {
+    // 401 or network error — keep localStorage value, already applied
+  }
+}
 
 // ════════════════════════════════════
 // Hot-reload: poll /api/version every 30s
@@ -92,7 +111,7 @@ const S = {
     if(document.getElementById(id)) return;
     const el = document.createElement('div');
     el.id = id;
-    el.style.cssText = 'position:fixed;bottom:70px;right:16px;z-index:9999;background:var(--acc);color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.4)';
+    el.style.cssText = 'position:fixed;bottom:70px;right:16px;z-index:9999;background:var(--acc);color:var(--acc-txt, #fff);padding:10px 16px;border-radius:8px;font-size:13px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.4)';
     el.innerHTML = '🔄 Доступно обновление — нажмите для применения';
     el.onclick = () => location.reload();
     document.body.appendChild(el);
@@ -156,11 +175,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     sock.on('rogue_update', (data) => {
       // Use data from socket directly — avoids extra round-trip
       if(data && data.results !== undefined) {
+        _notifyNewUncfg(data.results);
         renderRogue(data.results, data.total);
       } else {
         rogueLoad();
       }
-      _notifyNewUncfg(data);
     });
 
     sock.on('bad_signal', d => _notifyBadSignal(d));
@@ -172,11 +191,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     window._sock = sock;
   } catch(e) {
     console.warn('SocketIO init failed:', e);
-  }
-
-  // Request browser notification permission early
-  if('Notification' in window && Notification.permission === 'default') {
-    Notification.requestPermission();
   }
 
   // Add default gem row
@@ -248,6 +262,9 @@ function _handleUrlParams() {
       const q = p.get('q') || p.get('sn') || '';
       if(q) { gv2('rf-sn', q); regHistLoad(1); }
     }
+    else if(mod === 'mon') {
+      await monLoad();
+    }
   }, 400);
 }
 
@@ -260,7 +277,7 @@ function nav(id, el) {
   document.getElementById('p-'+id)?.classList.add('act');
   el?.classList.add('act');
   if(id === 'users') usersLoad();
-  if(id === 'rogue' || id === 'inc' || id === 'mon') _syncNotifyChecks();
+  if(id === 'rogue' || id === 'inc' || id === 'mon' || id === 'reg') _syncNotifyChecks();
 }
 
 
@@ -301,7 +318,8 @@ async function api(method, path, body) {
   })();
   if(method === 'GET') {
     _pendingGets.set(path, promise);
-    promise.finally(() => _pendingGets.delete(path));
+    const _clearPending = () => { _pendingGets.delete(path); };
+    promise.then(_clearPending, _clearPending);
   }
   return promise;
 }
@@ -343,8 +361,6 @@ function renderCfg() {
   gv2('c-rcd', s.reg_auto_cooldown_min ?? 5);
   _incCfgRender(s);
   document.getElementById('c-ren').checked = !!s.rogue_enabled;
-  const _ncu = document.getElementById('c-notify-uncfg');
-  if(_ncu) _ncu.checked = !!(s.user_prefs?.notify_uncfg);
   gv2('c-bras-pool', s.bras_pool_size||1);
   gv2('c-olt-pool',  s.olt_pool_size||1);
   const _kaEl = document.getElementById('c-ka-reconnect');
@@ -570,22 +586,6 @@ async function cfgSave() {
   { const v = parseInt(gv('c-rcd')); s.reg_auto_cooldown_min = isNaN(v) ? 5 : Math.min(60, Math.max(0, v)); }
   if(!_incCfgCollect(s)) return;
   s.rogue_enabled = document.getElementById('c-ren').checked;
-  // Per-user notification pref (saved via prefs API, not global settings)
-  const _ncuEl = document.getElementById('c-notify-uncfg');
-  if(_ncuEl) {
-    const notifyVal = _ncuEl.checked;
-    if(!s.user_prefs) s.user_prefs = {};
-    s.user_prefs.notify_uncfg = notifyVal;
-    POST('/auth/prefs', {key:'notify_uncfg', value:notifyVal}).catch(()=>{});
-    // Also save to localStorage as fallback for when prefs haven't loaded yet
-    localStorage.setItem('notify_uncfg', notifyVal ? 'true' : 'false');
-    if(notifyVal && 'Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission().then(perm => {
-        if(perm !== 'granted')
-          toast('Разрешите уведомления в браузере для получения оповещений', 'warn');
-      });
-    }
-  }
   s.bras_pool_size = parseInt(gv('c-bras-pool'))||1;
   s.olt_pool_size  = parseInt(gv('c-olt-pool'))||2;
   { const _ka = document.getElementById('c-ka-reconnect'); if (_ka) s.olt_keepalive_reconnect = _ka.checked; }
@@ -3054,7 +3054,7 @@ function renderCopyTable(){
 }
 
 function extractVlan(o){
-  const lines=[...(o.pon_mng_lines||[]),...(o.interface_lines||[])];
+  const lines=[...(o.pon_mng_lines||[]),...(o.interface_lines||[]),...(o.vport_lines||[])];
   for(const l of lines){
     const m=l.match(/vlan\s+(\d+)/i)||l.match(/def-vlan\s+(\d+)/i)||l.match(/user-vlan\s+(\d+)/i);
     if(m)return m[1];
@@ -3068,16 +3068,9 @@ function cpAllGlobVlan(){openModal('gvlan-modal');}
 function gvlanApply(){
   const nv=gv('gvlan-val').trim();
   if(!nv){toast('Введите VLAN','warn');return;}
+  if(!/^\d{1,4}$/.test(nv)||+nv<1||+nv>4094){toast('VLAN должен быть от 1 до 4094','warn');return;}
   S.copyOnus.forEach((o,i)=>{
     if(!o.checked)return;
-    // replace vlan numbers in lines
-    const replVlan=line=>line.replace(/\b\d{2,4}\b/g, m=>{
-      // Only replace if it looks like a VLAN (100-4094 range ish)
-      const n=parseInt(m);
-      if(n>=1&&n<=4094&&m.length>=2)return nv;
-      return m;
-    });
-    // Actually safer: replace specific patterns
     const rep=line=>line
       .replace(/(vlan\s+)\d+/gi,`$1${nv}`)
       .replace(/(def-vlan\s+)\d+/gi,`$1${nv}`)
@@ -3085,6 +3078,7 @@ function gvlanApply(){
       .replace(/(up-vlan\s+)\d+/gi,`$1${nv}`);
     S.copyOnus[i].interface_lines=(o.interface_lines||[]).map(rep);
     S.copyOnus[i].pon_mng_lines=(o.pon_mng_lines||[]).map(rep);
+    S.copyOnus[i].vport_lines=(o.vport_lines||[]).map(rep);
   });
   closeModal('gvlan-modal');
   renderCopyTable();
@@ -3403,8 +3397,12 @@ async function rogueNow(){
 }
 
 async function rogueLoad(){
-  if(document.hidden) return;  // don't poll when tab not visible
-  try{const d=await GET('/rogue/status');renderRogue(d.results, d.total);}catch(e){}
+  if(document.hidden && !_uncfgNotifyOn()) return;
+  try{
+    const d=await GET('/rogue/status');
+    _notifyNewUncfg(d.results);
+    renderRogue(d.results, d.total);
+  }catch(e){}
 }
 
 // Poll uncfg status periodically as fallback if SocketIO not firing
@@ -5607,7 +5605,7 @@ async function oxdDeleteAllChecked() {
         `<div style="width:${Math.round((i+1)/oltList.length*100)}%;height:100%;background:var(--ok);border-radius:2px;transition:width .3s"></div></div>`;
     } catch(e) {
       totalFail += items.length;
-      progressEl.innerHTML += `<div style="color:var(--err)">${E(olt)}: ${e.message}</div>`;
+      progressEl.innerHTML += `<div style="color:var(--err)">${E(olt)}: ${E(e.message)}</div>`;
     }
     // Small pause to let UI update
     await new Promise(r => setTimeout(r, 100));
@@ -5830,27 +5828,31 @@ async function oxdSyncIPs() {
 // ════════════════════════════════════
 
 // Track previously seen uncfg SNs to detect new ones
-const _seenUncfg = new Set();
+const _seenUncfg = new Map();
+try {
+  for (const [host, sns] of JSON.parse(localStorage.getItem('uncfg_seen_v2') || '[]'))
+    _seenUncfg.set(host, new Set(sns));
+} catch(e) {}
 
 function _notifyNewUncfg(results) {
   if (!results || typeof results !== 'object') return;
-
-  // Check user pref — from S.settings or localStorage fallback
-  const notifyEnabled = S.settings?.user_prefs?.notify_uncfg
-    || localStorage.getItem('notify_uncfg') === 'true';
-  if (!notifyEnabled) return;
-
+  const notifyEnabled = _uncfgNotifyOn();
   const newOnus = [];
   for (const [olt, data] of Object.entries(results)) {
-    for (const r of (data.rogues || [])) {
-      const key = `${olt}:${r.sn}`;
-      if (!_seenUncfg.has(key)) {
-        _seenUncfg.add(key);
-        newOnus.push({olt, ...r});
-      }
+    if (!data || data.error || !Array.isArray(data.rogues)) continue;
+    const host = data.host || olt;
+    const prev = _seenUncfg.get(host);
+    const current = new Set();
+    for (const r of data.rogues) {
+      const sn = String(r.sn || '').trim().toUpperCase();
+      if (!sn || current.has(sn)) continue;
+      current.add(sn);
+      if (notifyEnabled && prev && !prev.has(sn)) newOnus.push({olt, ...r});
     }
+    _seenUncfg.set(host, current);
   }
-  if (!newOnus.length) return;
+  try { localStorage.setItem('uncfg_seen_v2', JSON.stringify([..._seenUncfg].map(([h,v]) => [h,[...v]]))); } catch(e) {}
+  if (!notifyEnabled || !newOnus.length) return;
 
   const msg = newOnus.length === 1
     ? `📡 Незарег. ONU: ${newOnus[0].sn} на ${newOnus[0].olt}`
@@ -5867,46 +5869,41 @@ function _notifyNewUncfg(results) {
 // BAD SIGNAL NOTIFICATION
 // ════════════════════════════════════
 
+function _badSignalNotifyOn() {
+  const v = localStorage.getItem('notify_bad_signal');
+  return v === 'true' || (v === null && _bnOk());
+}
+function _badSignalToastOn() {
+  return localStorage.getItem('notify_bad_signal') !== 'false';
+}
+
+async function badSignalNotifyToggle(cb) {
+  if(cb.checked && !(await _bnEnable())) { cb.checked = false; return; }
+  localStorage.setItem('notify_bad_signal', cb.checked ? 'true' : 'false');
+  toast('Уведомления о плохом сигнале: ' + (cb.checked ? 'включены' : 'выключены'), 'ok', 2500);
+  if(cb.checked) _bn('🔔 Уведомления включены', 'Плохой сигнал (>31 dB)', {tag: 'test-bad-signal'});
+}
+
 function _notifyBadSignal(d) {
+  if(!_badSignalToastOn()) return;
   const atten = d.atten?.toFixed(1) ?? '?';
   const sn    = d.sn ? ` | SN: ${d.sn}` : '';
 
-  // 1. In-app toast (always)
+  // 1. In-app toast
   toast(`⚠️ Плохой сигнал: ${d.olt} ${d.onu} затухание ↓${atten} dB${sn}`, 'err');
 
-  // 2. Browser notification (if permitted and tab not focused)
-  if('Notification' in window) {
-    if(Notification.permission === 'granted') {
-      _sendBrowserNotification(d, atten, sn);
-    } else if(Notification.permission === 'default') {
-      Notification.requestPermission().then(perm => {
-        if(perm === 'granted') _sendBrowserNotification(d, atten, sn);
-      });
+  // 2. Системное уведомление через общий слой (только если включено)
+  if(_badSignalNotifyOn()) _bn(`⚠️ Плохой сигнал — ${d.olt}`, `${d.onu}${sn}\nЗатухание ↓ (OLT→ONU): ${atten} dB`, {
+    tag: `bad-signal-${d.onu}`, sticky: true,
+    onclick: () => {
+      nav('diag', document.querySelector('.ni[onclick*="diag"]'));
+      document.getElementById('d-olt').value = d.olt;
+      gv2('d-olt-search', d.olt);
+      gv2('d-onu', d.onu);
+      S.diagOlt = d.olt; S.diagOnu = d.onu;
+      toast(`Диагностика: ${d.olt} / ${d.onu}`, 'ok');
     }
-    // 'denied' — only toast
-  }
-}
-
-function _sendBrowserNotification(d, atten, sn) {
-  const title = `⚠️ Плохой сигнал — ${d.olt}`;
-  const body  = `${d.onu}${sn}\nЗатухание ↓ (OLT→ONU): ${atten} dB`;
-  const n = new Notification(title, {
-    body,
-    icon: '/static/favicon.ico',
-    tag:  `bad-signal-${d.onu}`,  // same ONU replaces previous notification
-    requireInteraction: true,     // stays until dismissed
   });
-  // Click → open diag for this ONU
-  n.onclick = () => {
-    window.focus();
-    nav('diag', document.querySelector('.ni[onclick*="diag"]'));
-    document.getElementById('d-olt').value = d.olt;
-    gv2('d-olt-search', d.olt);
-    gv2('d-onu', d.onu);
-    S.diagOlt = d.olt; S.diagOnu = d.onu;
-    toast(`Диагностика: ${d.olt} / ${d.onu}`, 'ok');
-    n.close();
-  };
 }
 
 // ════════════════════════════════════
@@ -6473,6 +6470,16 @@ function esbBatchCopy() {
 let _esbMultiRecords = [];
 let _esbMultiSort    = {col: 'User_Name', asc: true};
 
+function _esbMkBtn(text, onClick, compact) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'btn bg bsm';
+  if(compact) b.style.cssText = 'padding:1px 5px;font-size:10px';
+  b.textContent = text;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
 function esbMultiRender() {
   const {col, asc} = _esbMultiSort;
   const colKey = {login:'User_Name', sn:'onusn', olt:'_olt_real', onu:'_iface'}[col] || col;
@@ -6487,38 +6494,48 @@ function esbMultiRender() {
     return `<th style="padding:2px 6px;text-align:left;cursor:pointer;user-select:none;${active?'color:var(--acc)':''}"
       onclick="esbMultiSortBy('${EA(key)}')">${E(label)}${active?' '+arrow:''}</th>`;
   };
-  const rows = sorted.map(r => {
+  const rows = sorted.map((r, idx) => {
     const rOlt   = r._olt_real || r.olt || '';
     const rIface = r._iface || '';
     const rLogin = r.User_Name || '';
     const rSn    = r.onusn || '';
-    let btns = '';
-    if(rIface && rOlt)
-      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="nav('diag',document.querySelector('.ni[onclick*=diag]'));
-        setTimeout(()=>{ diagOltSelect('${E(rOlt)}','${E(rOlt)}'); gv2('d-onu','${E(rIface)}'); setTimeout(diagRun,300); },200)">🔍</button>`;
-    if(rLogin)
-      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${EA(rLogin)}');brasSearch()">🌐</button>`;
-    if(rSn)
-      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="cpText('${EA(rSn)}')">📋SN</button>`;
-    if(rIface)
-      btns += `<button class="btn bg bsm" style="padding:1px 5px;font-size:10px"
-        onclick="cpText('${EA(rIface)}')">📋ONU</button>`;
     return `<tr style="border-top:1px solid var(--brd)">
       <td style="padding:3px 6px">${E(rLogin||'—')}</td>
       <td style="padding:3px 6px">${E(rSn||'—')}</td>
       <td style="padding:3px 6px">${E(rOlt||'—')}</td>
       <td style="padding:3px 6px">${E(rIface||'—')}</td>
-      <td style="padding:3px 4px;white-space:nowrap">${btns}</td>
+      <td class="esb-m-acts" data-idx="${idx}" style="padding:3px 4px;white-space:nowrap"></td>
     </tr>`;
   }).join('');
-  document.getElementById('esb-result-grid').innerHTML =
+  const grid = document.getElementById('esb-result-grid');
+  grid.innerHTML =
     `<div class="dk" style="grid-column:1/-1;color:var(--acc);margin-bottom:4px">Найдено записей: ${_esbMultiRecords.length}</div>` +
     `<div style="grid-column:1/-1"><table style="font-size:11px;border-collapse:collapse;width:100%">` +
     `<tr style="color:var(--txt3)">${th('login','ЛОГИН')}${th('sn','SN')}${th('olt','OLT')}${th('onu','ONU')}<th></th></tr>` +
     rows + `</table></div>`;
+  grid.querySelectorAll('td.esb-m-acts').forEach(td => {
+    const r = sorted[Number(td.dataset.idx)];
+    if(!r) return;
+    const rOlt   = r._olt_real || r.olt || '';
+    const rIface = r._iface || '';
+    const rLogin = r.User_Name || '';
+    const rSn    = r.onusn || '';
+    if(rIface && rOlt) {
+      td.append(_esbMkBtn('🔍', () => {
+        nav('diag', document.querySelector('.ni[onclick*=diag]'));
+        setTimeout(() => { diagOltSelect(rOlt, rOlt); gv2('d-onu', rIface); setTimeout(diagRun, 300); }, 200);
+      }, true));
+    }
+    if(rLogin) {
+      td.append(_esbMkBtn('🌐', () => {
+        nav('bras', document.querySelector('.ni[onclick*=bras]'));
+        gv2('bq', rLogin);
+        brasSearch();
+      }, true));
+    }
+    if(rSn) td.append(_esbMkBtn('📋SN', () => cpText(rSn), true));
+    if(rIface) td.append(_esbMkBtn('📋ONU', () => cpText(rIface), true));
+  });
 }
 
 function esbMultiSortBy(col) {
@@ -6583,8 +6600,8 @@ async function esbSearch(force=false) {
     // BRAS block hidden — use BRAS button to look up session
     hide('esb-bras-wrap');
 
-    // Action buttons — only for single record mode
-    let actions = '';
+    // Action buttons — only for single record mode (DOM listeners, no inline JS string interpolation)
+    const actionBtns = [];
     if(!(d.count > 1 && d.all)) {
       const sn      = data.onusn || '';
       const login   = data.User_Name || '';
@@ -6592,23 +6609,27 @@ async function esbSearch(force=false) {
       const llid    = data.llid || '';
       const onuAddr = (data.port && llid) ? `gpon-onu_${data.port}:${llid}` : '';
       if(onuAddr && olt) {
-        actions += `<button class="btn bg bsm"
-          onclick="nav('diag',document.querySelector('.ni[onclick*=diag]'));
-          setTimeout(()=>{ diagOltSelect('${E(olt)}','${E(olt)}'); gv2('d-onu','${E(onuAddr)}'); setTimeout(diagRun, 300); }, 200)">
-          🔍 Диагностика</button>`;
+        actionBtns.push(_esbMkBtn('🔍 Диагностика', () => {
+          nav('diag', document.querySelector('.ni[onclick*=diag]'));
+          setTimeout(() => { diagOltSelect(olt, olt); gv2('d-onu', onuAddr); setTimeout(diagRun, 300); }, 200);
+        }));
       } else if(sn) {
-        actions += `<button class="btn bg bsm"
-          onclick="nav('diag',document.querySelector('.ni[onclick*=diag]'));
-          setTimeout(()=>{ gv2('d-sn','${E(sn)}'); document.getElementById('d-sn').dispatchEvent(new Event('input')); }, 150)">
-          🔍 Диагностика</button>`;
+        actionBtns.push(_esbMkBtn('🔍 Диагностика', () => {
+          nav('diag', document.querySelector('.ni[onclick*=diag]'));
+          setTimeout(() => { gv2('d-sn', sn); document.getElementById('d-sn').dispatchEvent(new Event('input')); }, 150);
+        }));
       }
-      if(login) actions += `<button class="btn bg bsm"
-        onclick="nav('bras',document.querySelector('.ni[onclick*=bras]'));gv2('bq','${EA(login)}');brasSearch()">
-        🌐 BRAS</button>`;
-      if(sn) actions += `<button class="btn bg bsm" onclick="cpText('${EA(sn)}')">📋 SN</button>`;
-      if(onuIface !== '—') actions += `<button class="btn bg bsm" onclick="cpText('${EA(onuIface)}')">📋 ONU</button>`;
+      if(login) {
+        actionBtns.push(_esbMkBtn('🌐 BRAS', () => {
+          nav('bras', document.querySelector('.ni[onclick*=bras]'));
+          gv2('bq', login);
+          brasSearch();
+        }));
+      }
+      if(sn) actionBtns.push(_esbMkBtn('📋 SN', () => cpText(sn)));
+      if(onuIface !== '—') actionBtns.push(_esbMkBtn('📋 ONU', () => cpText(onuIface)));
     }
-    document.getElementById('esb-actions').innerHTML = actions;
+    document.getElementById('esb-actions').replaceChildren(...actionBtns);
 
     show('esb-result-card');
   } catch(e) {
@@ -6619,20 +6640,22 @@ async function esbSearch(force=false) {
   }
 }
 
-// ESB settings — load/save token
+// ESB settings — load/save url & token
 function _esbRenderCfg(s) {
+  const url = s?.esb?.url || '';
+  gv2('c-esb-url', url.startsWith('***') ? '' : url);
   const token = s?.esb?.token || '';
   // Show placeholder if token exists but masked
   gv2('c-esb-token', token.startsWith('***') ? '' : token);
-  if(token) {
-    const inp = document.getElementById('c-esb-token');
-    if(inp) inp.placeholder = '(сохранён)';
-  }
+  const inp = document.getElementById('c-esb-token');
+  if(inp) inp.placeholder = token ? '(сохранён)' : 'Bearer токен ESB API';
 }
 
 function _esbCollectCfg(s) {
+  const url = gv('c-esb-url').trim().replace(/\/+$/, '');
   const token = gv('c-esb-token').trim();
   if(!s.esb) s.esb = {};
+  s.esb.url = url;
   if(token) s.esb.token = token;
   // If empty — keep existing token (don't overwrite with empty)
 }
@@ -6642,6 +6665,7 @@ function _esbCollectCfg(s) {
 // АВАРИИ
 // ════════════════════════════════════
 let _incArchive = 0;
+let _incList = [];
 const _INC_ST = {active:'🔴 Активна', partial:'🟠 Частично восстановлена', recovered:'🟢 Восстановлена',
                  closed:'⚪ Закрыта', merged:'↳ В составе'};
 const _INC_TAG = {mass_dying_gasp:'⚡ Массовый DyingGasp', mass_los:'✂️ Массовый LOS',
@@ -6649,7 +6673,12 @@ const _INC_TAG = {mass_dying_gasp:'⚡ Массовый DyingGasp', mass_los:'�
                   uplink_down:'🔌 Аплинк/коммутатор', power_outage:'⚡ Питание узла', olt_ports:'🧩 Много портов OLT', switch_ports:'🧩 Много интерфейсов коммутатора'};
 
 // по умолчанию включено; хранится в этом браузере
-function _incNotifyOn(){ return localStorage.getItem('notify_inc') !== 'false'; }
+// без явного выбора: включено, если разрешение уже выдано (галка и логика совпадают)
+function _incNotifyOn(){        // системное уведомление
+  const v = localStorage.getItem('notify_inc');
+  return v === 'true' || (v === null && _bnOk());
+}
+function _incToastOn(){ return localStorage.getItem('notify_inc') !== 'false'; }   // toast в приложении
 
 async function incNotifyToggle(cb){
   if(cb.checked && !(await _bnEnable())){ cb.checked = false; return; }
@@ -6659,30 +6688,25 @@ async function incNotifyToggle(cb){
 }
 
 async function _incStatusNotify(d){
-  if(!_incNotifyOn() || !d || (d.status !== 'recovered' && d.status !== 'partial')) return;
+  if(!_incToastOn() || !d || (d.status !== 'recovered' && d.status !== 'partial')) return;
   let title = '';
   try{ title = (await GET('/incidents/'+d.id)).title || ''; }catch(e){}
   const rec = d.status === 'recovered';
   const head = (rec ? '✅ Авария #' : '🟡 Авария #') + d.id + (rec ? ' восстановлена' : ' восстанавливается');
   toast(head + (title ? ' — ' + title : ''), rec ? 'ok' : 'warn', 10000);
-  _bn(head, title, {tag: 'incident-'+d.id+'-'+d.status,
+  if(_incNotifyOn()) _bn(head, title, {tag: 'incident-'+d.id+'-'+d.status,
        onclick: () => { nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); }});
 }
 
 function _incNotify(d){
   incLoad();
-  if(!_incNotifyOn()) return;
+  if(!_incToastOn()) return;
   // Браузерное уведомление — всем подключённым пользователям (socket.io broadcast)
   toast('🚨 '+d.text.replace(/\n/g,' · '), 'err', 20000);
-  _bn('🚨 Авария #'+d.id+' — '+(d.olt||'')+' '+(d.port||''), d.text,
+  if(_incNotifyOn()) _bn('🚨 Авария #'+d.id+' — '+(d.olt||'')+' '+(d.port||''), d.text,
       {tag: 'incident-'+d.id, sticky: true,
        onclick: () => { nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); }});
 }
-// разрешение на уведомления просим при первом клике (требование браузеров)
-document.addEventListener('click', function _r(){
-  if('Notification' in window && Notification.permission === 'default') Notification.requestPermission();
-  document.removeEventListener('click', _r);
-}, {once:true});
 
 function incTab(a){
   _incArchive = a;
@@ -6696,24 +6720,63 @@ function _incBadges(i){
   if(i.olt_reach === 'down') h += '<span class="badge berr2">узел недоступен</span> ';
   return h || '—';
 }
+function _incRecovery(i){
+  const pct = Number(i.recovery_pct);
+  if(Number.isFinite(pct) && pct >= 0)
+    return `${pct}% (${i.sessions_recovered||0}/${i.sessions_total||0})`;
+  if(i.status === 'recovered') return i.closed_at ? E(i.closed_at) : 'Восстановлена';
+  return 'Нет данных RADIUS';
+}
+function incRender(){
+  const el = document.getElementById('inc-out');
+  if(!el) return;
+  const q = (document.getElementById('inc-filter')?.value || '').trim().toLowerCase();
+  const from = document.getElementById('inc-date-from')?.value || '';
+  const to = document.getElementById('inc-date-to')?.value || '';
+  const list = _incList.filter(i => {
+    const text = [i.id, i.title, i.olt, i.port, i.status, i.cause_tag].join(' ').toLowerCase();
+    const day = String(i.started_at || '').slice(0, 10);
+    return (!q || text.includes(q)) && (!from || day >= from) && (!to || day <= to);
+  });
+  if(!list.length){
+    el.innerHTML = `<div class="empty"><div class="ei">${_incList.length ? '🔎' : '✅'}</div>${_incList.length ? 'По фильтру ничего не найдено' : 'Нет аварий'}</div>`;
+    return;
+  }
+  el.innerHTML = '<div class="tw"><table><thead><tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th><th></th></tr></thead><tbody>' +
+    list.map(i => `<tr style="cursor:pointer" onclick="incOpen(${i.id})">
+      <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
+      <td>${E(i.started_at)}</td><td>${i.peak_stops}</td>
+      <td>${_incRecovery(i)}</td><td>${_incBadges(i)}</td><td>${_INC_ST[i.status]||E(i.status)}</td>
+      <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
+}
+let _incRequest = 0;
 async function incLoad(){
-  try{
-    const d = await GET('/incidents' + (_incArchive ? '?archive=1' : ''));
-    const list = d.incidents || [];
-    if(!_incArchive){
+  const seq = ++_incRequest;
+  const params = new URLSearchParams({archive: _incArchive ? '1' : '0'});
+  for (const [key,id] of [['from','inc-date-from'],['to','inc-date-to']]) {
+    const v = document.getElementById(id)?.value;
+    if(v) params.set(key,v);
+  }
+  try {
+    const d = await GET('/incidents?' + params);
+    if(seq !== _incRequest) return;
+    _incList = d.incidents || [];
+    incRender();
+    if(!_incArchive && !params.has('from') && !params.has('to')) {
       const b = document.getElementById('inc-badge');
-      if(b){ b.textContent = list.length; b.classList.toggle('h', !list.length); }
+      if(b){ b.textContent = _incList.length; b.classList.toggle('h', !_incList.length); }
     }
-    const el = document.getElementById('inc-out');
-    if(!el) return;
-    if(!list.length){ el.innerHTML = '<div class="empty"><div class="ei">✅</div>Нет аварий</div>'; return; }
-    el.innerHTML = '<div class="tw"><table><thead><tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th></tr></thead><tbody>' +
-      list.map(i => `<tr style="cursor:pointer" onclick="incOpen(${i.id})">
-        <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':(i.affected_ports.length>1?' <span class="badge">+'+(i.affected_ports.length-1)+'</span>':'')}</td>
-        <td>${E(i.started_at)}</td><td>${i.peak_stops}</td>
-        <td>${i.recovery_pct>=0 ? i.recovery_pct+'% ('+i.sessions_recovered+'/'+i.sessions_total+')' : '—'}</td>
-        <td>${_incBadges(i)}</td><td>${_INC_ST[i.status]||E(i.status)}</td></tr>`).join('') + '</tbody></table></div>';
-  }catch(e){}
+  } catch(e) { if(seq === _incRequest) toast(e.message || 'Ошибка загрузки аварий','err'); }
+}
+async function incDiag(id){
+  try {
+    const i = await GET('/incidents/'+id);
+    if(['switch','rca'].includes(i.scope)) { await incOpen(id); toast('Выберите дочернюю аварию OLT','warn'); return; }
+    const p = new URLSearchParams({module:'diag',olt:i.olt});
+    const port = _parsePort(i.port || '');
+    if(port) p.set('port',port); else p.set('check','olt');
+    location.href = location.pathname + '?' + p;
+  } catch(e) { toast(e.message || 'Ошибка','err'); }
 }
 async function incOpen(id){
   const i = await GET('/incidents/'+id);
@@ -6736,6 +6799,7 @@ async function incOpen(id){
       ${i.closed_at ? 'Закрыта: '+E(i.closed_at)+' ('+E(i.closed_by)+') '+E(i.close_reason) : ''}
     </div>
     <div style="margin-top:8px;display:flex;gap:8px">
+      <button class="btn bg bsm" onclick="incDiag(${i.id})">🔍 Диагностика</button>
       ${['active','partial','merged'].includes(i.status) ? `<button class="btn bg bsm" onclick="incRefresh(${i.id})">🔄 Обновить данные</button>` : ''}
       ${['active','partial'].includes(i.status) ? `<button class="btn be bsm" onclick="incClose(${i.id})">Закрыть аварию</button>` : ''}
     </div>
@@ -6779,6 +6843,7 @@ const _INC_FIELDS = [
   ['telegram_token','Telegram bot token','','password'],
   ['telegram_chat_id','Telegram chat id','','text'],
   ['notify_url','Webhook-URL уведомлений','','text'],
+  ['notify_health','Telegram/webhook: недоступность OLT/BRAS (1=да, 0=нет)',0,'number'],
   ['VictoriaLogs', null],
   ['vlogs_url','URL (http://host:9428)','','text'],
   ['vlogs_user','Пользователь','','text'],
@@ -6837,9 +6902,10 @@ function _incCfgCollect(s){
 // ════════════════════════════════════
 let _monData = null, _monTimer = null;
 
+const _monDur = s => s == null ? '—' : s < 60 ? s + 'с' : s < 3600 ? Math.floor(s / 60) + 'м' : Math.floor(s / 3600) + 'ч ' + Math.floor(s % 3600 / 60) + 'м';
+
 function _monState(o) {
-  const dur = s => s == null ? '' : s < 60 ? s+'с' : s < 3600 ? Math.floor(s/60)+'м' : Math.floor(s/3600)+'ч';
-  if(o.health?.dead) return ['err', 'DEAD ' + dur(o.health.dead_s)];
+  if(o.health?.dead) return ['err', 'DEAD ' + _monDur(o.health.dead_s)];
   if(o.tcp_error)    return ['err', 'TCP недоступен'];
   if(o.down_reason)  return ['err', 'Недоступен'];
   const pool = o.pool || [];
@@ -6849,6 +6915,13 @@ function _monState(o) {
   if(ok === pool.length) return ['ok', 'OK'];
   if(ok > 0) return ['warn', `Частично ${ok}/${pool.length}`];
   return ['err', 'Нет соединения'];
+}
+
+function _brasState(b) {
+  if(b.health?.dead) return ['err', 'DEAD ' + _monDur(b.health.dead_s)];
+  if(b.tcp_error)    return ['err', 'TCP недоступен'];
+  if(!b.client)      return ['na', 'Не инициализирован'];
+  return b.client.connected ? ['ok', 'OK'] : ['err', 'Нет соединения'];
 }
 
 let _monPrev = null;   // host -> true (down) / false (up) — предыдущее состояние
@@ -6912,11 +6985,16 @@ function _monNotify(olts) {
 async function monLoad(silent) {
   if(silent !== true) { _monEnsureTimer(); setBtnLoad('btn-mon', true, '🔄 Обновить'); }
   try {
-    _monData = await GET('/monitor/connections');
+    const probe = silent !== true && document.getElementById('mon-probe')?.checked ? '?probe=1' : '';
+    _monData = await GET('/monitor/connections' + probe);
     _monNotify(_monData.olts || []);
     monRender();
   } catch(e) {
-    if(silent !== true) document.getElementById('mon-tbody').innerHTML = `<tr><td colspan="7" style="color:var(--err)">❌ ${E(e.message)}</td></tr>`;
+    if(silent !== true) {
+      document.getElementById('mon-tbody').innerHTML = `<tr><td colspan="9" style="color:var(--err)">❌ ${E(e.message)}</td></tr>`;
+      const bt = document.getElementById('mon-bras-tbody');
+      if(bt) bt.innerHTML = `<tr><td colspan="6" style="color:var(--err)">❌ ${E(e.message)}</td></tr>`;
+    }
   } finally { if(silent !== true) setBtnLoad('btn-mon', false, '🔄 Обновить'); }
 }
 
@@ -6925,22 +7003,52 @@ function monRender() {
   const q = (document.getElementById('mon-q')?.value || '').toLowerCase();
   const onlyBad = document.getElementById('mon-bad')?.checked;
   const cnt = {ok:0, warn:0, err:0, na:0};
+  const emptyMsg = onlyBad ? 'Проблемных узлов нет (снимите галку «только проблемные» для просмотра всех)' : '—';
   let rows = '';
   for(const o of _monData.olts || []) {
     const [c, t] = _monState(o); cnt[c]++;
     if(q && !((o.name||'') + ' ' + o.host).toLowerCase().includes(q)) continue;
     if(onlyBad && c !== 'err' && c !== 'warn') continue;
-    const errs = [...new Set([o.tcp_error, o.health?.reason, o.down_reason, ...(o.pool||[]).map(x => x.error)].filter(Boolean))];
+    const pool = o.pool || [];
+    const idleVals = pool.map(x => x.idle_s).filter(x => x != null);
+    const lastVals = pool.map(x => x.last_ok_s).filter(x => x != null);
+    const idleStr = idleVals.length ? _monDur(Math.min(...idleVals)) : '—';
+    const lastStr = lastVals.length ? _monDur(Math.min(...lastVals)) + ' назад' : '—';
+    const errs = [...new Set([o.tcp_error, o.health?.reason, o.down_reason, ...pool.map(x => x.error)].filter(Boolean))];
     const cls = c === 'ok' ? 'bok2' : c === 'err' ? 'berr2' : c === 'warn' ? 'bwarn2' : '';
     rows += `<tr style="cursor:pointer" title="Открыть диагностику" onclick="monOpenDiag('${EA(o.name || o.host)}')">
       <td><span class="badge ${cls}">${E(t)}</span></td>
       <td>${E(o.name||'')}</td><td class="mono" style="font-size:11px">${E(o.host)}</td><td>${E(o.vendor||'')}</td>
-      <td>${(o.pool||[]).map(x => x.connected ? (x.busy ? '🟡' : '🟢') : '🔴').join(' ') || '—'}</td>
+      <td>${pool.map(x => x.connected ? (x.busy ? '🟡' : '🟢') : '🔴').join(' ') || '—'}</td>
+      <td class="mono" style="font-size:11px">${E(idleStr)}</td>
+      <td class="mono" style="font-size:11px">${E(lastStr)}</td>
       <td style="font-size:11px;color:var(--txt3);white-space:normal">${E(errs.join('; '))}</td>
       <td>${S.role === 'admin' ? `<button class="btn bg bsm" onclick="event.stopPropagation();monReset('${EA(o.host)}')">Сброс</button>` : ''}</td>
     </tr>`;
   }
-  document.getElementById('mon-tbody').innerHTML = rows || '<tr><td colspan="7" style="color:var(--txt3)">—</td></tr>';
+  document.getElementById('mon-tbody').innerHTML = rows || `<tr><td colspan="9" style="color:var(--txt3)">${emptyMsg}</td></tr>`;
+
+  let brasRows = '';
+  for(const b of _monData.bras || []) {
+    const [c, t] = _brasState(b); cnt[c]++;
+    if(q && !((b.name||'') + ' ' + (b.host||'')).toLowerCase().includes(q)) continue;
+    if(onlyBad && c !== 'err' && c !== 'warn') continue;
+    const x = b.client || {};
+    const idleStr = _monDur(x.idle_s);
+    const lastStr = x.last_ok_s != null ? _monDur(x.last_ok_s) + ' назад' : '—';
+    const errs = [...new Set([b.tcp_error, b.health?.reason, x.error].filter(Boolean))];
+    const cls = c === 'ok' ? 'bok2' : c === 'err' ? 'berr2' : c === 'warn' ? 'bwarn2' : '';
+    brasRows += `<tr>
+      <td><span class="badge ${cls}">${E(t)}</span></td>
+      <td>${E(b.name||'')}</td><td class="mono" style="font-size:11px">${E(b.host||'')}</td>
+      <td class="mono" style="font-size:11px">${E(idleStr)}</td>
+      <td class="mono" style="font-size:11px">${E(lastStr)}</td>
+      <td style="font-size:11px;color:var(--txt3);white-space:normal">${E(errs.join('; '))}</td>
+    </tr>`;
+  }
+  const brasBody = document.getElementById('mon-bras-tbody');
+  if(brasBody) brasBody.innerHTML = brasRows || `<tr><td colspan="6" style="color:var(--txt3)">${emptyMsg}</td></tr>`;
+
   document.getElementById('mon-sum').innerHTML =
     `<span class="badge bok2">✅ OK: ${cnt.ok}</span>` +
     (cnt.warn ? `<span class="badge bwarn2">⚠️ Частично: ${cnt.warn}</span>` : '') +
@@ -7004,18 +7112,13 @@ function _bn(title, body, o = {}) {
 }
 
 function _uncfgNotifyOn() {
-  return !!(S.settings?.user_prefs?.notify_uncfg || localStorage.getItem('notify_uncfg') === 'true');
+  return localStorage.getItem('notify_uncfg') === 'true';
 }
 
 async function uncfgNotifyToggle(cb) {
   const on = cb.checked;
   if(on && !(await _bnEnable())) { cb.checked = false; return; }
   localStorage.setItem('notify_uncfg', on ? 'true' : 'false');
-  if(!S.settings) S.settings = {};
-  if(!S.settings.user_prefs) S.settings.user_prefs = {};
-  S.settings.user_prefs.notify_uncfg = on;
-  POST('/auth/prefs', {key: 'notify_uncfg', value: on}).catch(() => {});
-  const c = document.getElementById('c-notify-uncfg'); if(c) c.checked = on;
   toast('Уведомления о незарег. ONU: ' + (on ? 'включены' : 'выключены'), 'ok', 2500);
   if(on) _bn('🔔 Уведомления включены', 'Unconfigured ONU', {tag: 'test-uncfg'});
 }
@@ -7026,4 +7129,5 @@ function _syncNotifyChecks() {
   set('rogue-notify', _uncfgNotifyOn() && ok);
   set('inc-notify', _incNotifyOn() && ok);
   set('mon-notify', localStorage.getItem('notify_mon') === 'true' && ok);
+  set('reg-bad-signal-notify', _badSignalNotifyOn() && ok);
 }

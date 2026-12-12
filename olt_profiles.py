@@ -5,6 +5,7 @@ Extracted to avoid circular imports between routes/oxidized.py and routes/reg.py
 import re as _re
 import time as _time
 import logging
+from timeutil import utcnow
 
 log = logging.getLogger(__name__)
 
@@ -68,11 +69,10 @@ def parse_oxd_profiles(raw: str) -> dict:
 
 
 def save_profiles_to_db(olt_name: str, profiles: dict) -> None:
-    import datetime as _dt
     from db import get_db, execute
     # Resolve to canonical app name if possible (Oxidized may use different node name)
     canonical = _resolve_canonical_name(olt_name)
-    now = _dt.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+    now = utcnow().isoformat(sep=' ', timespec='seconds')
     db = get_db()
     try:
         execute(db, 'DELETE FROM olt_profiles WHERE olt_name=?', (canonical,))
@@ -112,7 +112,6 @@ def _resolve_canonical_name(olt_name: str) -> str:
 
 def load_profiles_from_db(olt_name: str) -> dict | None:
     """Load from DB. Tries canonical name and Oxidized node name variants."""
-    import datetime as _dt
     from db import get_db, fetchall
     db = get_db()
     try:
@@ -262,12 +261,13 @@ def _oxd_get_nodes(oxd_url: str, headers: dict) -> list:
     """Fetch and briefly cache /nodes.json to resolve Oxidized node name and group."""
     import json as _json
     import urllib.request as _ur
+    from urlguard import safe_urlopen
     hit = _oxd_nodes_cache.get(oxd_url)
     if hit and _time.monotonic() - hit[0] < _OXD_NODES_TTL:
         return hit[1]
     try:
         req = _ur.Request(f'{oxd_url}/nodes.json', headers=headers)
-        with _ur.urlopen(req, timeout=5) as resp:
+        with safe_urlopen(req, timeout=5) as resp:
             nodes = _json.loads(resp.read().decode('utf-8', errors='replace'))
         if isinstance(nodes, list):
             _oxd_nodes_cache[oxd_url] = (_time.monotonic(), nodes)
@@ -283,6 +283,7 @@ def _fetch_oxd_config(olt_name: str) -> str:
     from olt_driver import get_olt_config
     import urllib.parse as _up
     import urllib.request as _ur
+    from urlguard import safe_urlopen
     s = load_settings()
     _ox = s.get('oxidized') or {}
     oxd_url   = (_ox.get('url') or s.get('oxidized_url', '')).rstrip('/')
@@ -305,7 +306,7 @@ def _fetch_oxd_config(olt_name: str) -> str:
     def _try_path(path: str) -> str:
         try:
             req = _ur.Request(f'{oxd_url}{path}', headers=headers)
-            with _ur.urlopen(req, timeout=10) as resp:
+            with safe_urlopen(req, timeout=10) as resp:
                 text = resp.read().decode('utf-8', errors='replace')
             if text.strip() and '<html' not in text.lower():
                 return text

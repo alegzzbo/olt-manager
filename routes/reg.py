@@ -388,7 +388,6 @@ def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = ''
     Emits 'bad_signal' via SocketIO if attenuation > 31 dB.
     """
     import asyncio
-    from parsers import parse_signals
     from connection_manager import cm
     from db import db_conn, execute as db_exec
 
@@ -924,12 +923,11 @@ def lookup_by_sn():
     if not sn:
         return jsonify({'error': 'sn required'}), 400
     try:
-        from db import get_db, fetchall
-        db = get_db()
-        rows = fetchall(db,
-            'SELECT * FROM registrations WHERE sn=? ORDER BY timestamp DESC',
-            (sn,))
-        db.close()
+        from db import db_conn, fetchall
+        with db_conn() as db:
+            rows = fetchall(db,
+                'SELECT * FROM registrations WHERE sn=? ORDER BY timestamp DESC',
+                (sn,))
         return jsonify({'sn': sn, 'registrations': [dict(r) for r in rows]})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -979,13 +977,12 @@ def registered_list():
     ws = ('WHERE ' + ' AND '.join(where)) if where else ''
 
     try:
-        from db import get_db, fetchall
-        db = get_db()
-        total = fetchall(db, f'SELECT COUNT(*) AS n FROM registrations {ws}', params)[0]['n']
-        rows  = fetchall(db,
-            f'SELECT * FROM registrations {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
-            params + [per, (page - 1) * per])
-        db.close()
+        from db import db_conn, fetchall
+        with db_conn() as db:
+            total = fetchall(db, f'SELECT COUNT(*) AS n FROM registrations {ws}', params)[0]['n']
+            rows  = fetchall(db,
+                f'SELECT * FROM registrations {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+                params + [per, (page - 1) * per])
         return jsonify({'rows': [dict(r) for r in rows], 'total': total, 'page': page, 'per_page': per})
     except Exception as e:
         return jsonify({'error': str(e)}), 500

@@ -4,6 +4,7 @@ import logging
 from os import PathLike
 import re
 from typing import BinaryIO
+from timeutil import utcnow
 
 log = logging.getLogger(__name__)
 
@@ -127,7 +128,13 @@ def parse_telegram(path: str | PathLike[str] | BinaryIO, since_id: int = 0) -> t
         data = json.load(path)
 
     messages = data.get('messages', [])
-    max_id = max((m['id'] for m in messages), default=0)
+    batch_max = max((m['id'] for m in messages), default=None)
+    if batch_max is None:
+        max_id = since_id
+    elif since_id == 0:
+        max_id = batch_max
+    else:
+        max_id = max(since_id, batch_max)
     log.info(f'telegram_parser: {len(messages)} messages, max_id={max_id}, since_id={since_id}')
 
     sn_db        = {}
@@ -236,8 +243,7 @@ def save_address_book(db: dict) -> int:
     if not db:
         return 0
     from db import db_conn, executemany, upsert_sql
-    import datetime
-    now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+    now = utcnow().isoformat(sep=' ', timespec='seconds')
     sql = upsert_sql('address_book', ['sn', 'login', 'address', 'updated_at'], 'sn')
     rows = ((sn, login, address, now) for sn, (login, address) in db.items())
     with db_conn() as conn:
@@ -262,12 +268,11 @@ def lookup_address(sn: str) -> dict:
 def lookup_addresses(sns: list) -> dict:
     if not sns:
         return {}
-    from db import db_conn, fetchall
+    from db import db_conn, fetchall_in
     try:
-        placeholders = ','.join('?' * len(sns))
         with db_conn() as conn:
-            rows = fetchall(conn,
-                f'SELECT sn, login, address FROM address_book WHERE sn IN ({placeholders})',
+            rows = fetchall_in(conn,
+                'SELECT sn, login, address FROM address_book WHERE sn IN ({ph})',
                 [s.upper() for s in sns])
         return {r['sn']: {'login': r['login'], 'address': r['address']} for r in rows}
     except Exception:

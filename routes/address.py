@@ -9,6 +9,7 @@ try:
 except ImportError:
     def safe_error(e): return str(e)
 from logger import audit, get_current_user
+from timeutil import utcnow
 
 log = logging.getLogger(__name__)
 address_bp = Blueprint('address', __name__, url_prefix='/api/address')
@@ -22,21 +23,21 @@ def import_telegram():
     Full import (force_full=True) is admin-only."""
     from flask import session
     _role = session.get('role', '') or ''
-    force_full = request.form.get('full', '') == '1'
-    # Non-admins can only do incremental import
-    if force_full and _role != 'admin':
-        return jsonify({'error': 'Полный сброс доступен только администратору'}), 403
-    if 'file' not in request.files:
-        return jsonify({'error': 'file required'}), 400
-    f = request.files['file']
-    if not f.filename.endswith('.json'):
-        return jsonify({'error': 'json file required'}), 400
-
     if not _telegram_import_lock.acquire(blocking=False):
         return jsonify({'error': 'Импорт Telegram уже выполняется'}), 409
     try:
+        force_full = request.form.get('full', '') == '1'
+        # Non-admins can only do incremental import
+        if force_full and _role != 'admin':
+            return jsonify({'error': 'Полный сброс доступен только администратору'}), 403
+        if 'file' not in request.files:
+            return jsonify({'error': 'file required'}), 400
+        f = request.files['file']
+        if not f.filename.endswith('.json'):
+            return jsonify({'error': 'json file required'}), 400
+
         from telegram_parser import parse_telegram, save_address_book
-        from db import load_settings, save_settings
+        from db import load_settings, save_setting_key
 
         # Get last imported message_id
         s = load_settings()
@@ -45,9 +46,8 @@ def import_telegram():
         db, max_id = parse_telegram(f.stream, since_id=since_id)
         count = save_address_book(db)
 
-        # Save new max_id
-        s['tg_last_msg_id'] = max_id
-        save_settings(s)
+        # Save only tg_last_msg_id so concurrent settings/API-key edits are never overwritten
+        save_setting_key('tg_last_msg_id', max_id)
 
         user = get_current_user()
         audit(user, 'address_import', '',
@@ -77,21 +77,18 @@ def autofix_sn():
     if not logins:
         return jsonify({'error': 'Список логинов пуст'}), 400
 
-    from db import db_conn, fetchall, executemany
+    from db import db_conn, fetchall_in, executemany
     from connection_manager import cm
     from routes.bras import enrich_session
     from db import load_settings
-    import datetime
 
     try:
         olts_cfg = load_settings().get('olts', [])
 
         # Lookup current SNs in address book for these logins
-        placeholders = ','.join('?' * len(logins))
         with db_conn() as conn:
-            rows = fetchall(conn,
-                f'SELECT sn, login, address FROM address_book WHERE login IN ({placeholders})',
-                logins)
+            rows = fetchall_in(conn,
+                'SELECT sn, login, address FROM address_book WHERE login IN ({ph})', logins)
         by_login = {r['login']: {'sn': r['sn'], 'address': r['address']} for r in rows}
 
         fixes  = []
@@ -133,7 +130,7 @@ def autofix_sn():
             })
 
         # Apply
-        now   = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+        now   = utcnow().isoformat(sep=' ', timespec='seconds')
         fixed = 0
         from db import upsert_sql
         with db_conn() as conn:
@@ -176,17 +173,14 @@ def autofix_progress():
             from routes.bras import enrich_session
         except ImportError:
             from bras import enrich_session
-        from db import load_settings, db_conn, fetchall, executemany
-        import datetime
+        from db import load_settings, db_conn, fetchall_in, executemany
 
         olts_cfg = load_settings().get('olts', [])
         by_login = {}
         try:
-            ph = ','.join(['?'] * len(logins))
             with db_conn() as conn:
-                rows = fetchall(conn,
-                    'SELECT sn,login,address FROM address_book WHERE login IN (' + ph + ')',
-                    logins)
+                rows = fetchall_in(conn,
+                    'SELECT sn,login,address FROM address_book WHERE login IN ({ph})', logins)
             by_login = {r['login']: {'sn': r['sn'], 'address': r['address']} for r in rows}
         except Exception as e:
             yield _sse({'error': str(e)})
@@ -217,7 +211,7 @@ def autofix_progress():
             yield _sse({'progress': i + 1, 'total': total, 'fixes': len(fixes)})
 
         if not dry_run:
-            now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+            now = utcnow().isoformat(sep=' ', timespec='seconds')
             fixed = 0
             from db import upsert_sql
             with db_conn() as conn:
@@ -272,9 +266,8 @@ def update():
     address = d.get('address', '').strip()
     if not sn:
         return jsonify({'error': 'sn required'}), 400
-    import datetime
     from db import db_conn, execute, upsert_sql
-    now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+    now = utcnow().isoformat(sep=' ', timespec='seconds')
     try:
         with db_conn() as conn:
             execute(conn,

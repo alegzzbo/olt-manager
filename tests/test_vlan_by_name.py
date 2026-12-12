@@ -1,3 +1,4 @@
+import tests  # noqa: F401  (герметичная среда: tests/__init__.py)
 import importlib.machinery
 import importlib.util
 import json
@@ -103,7 +104,7 @@ class VlanByNameTests(unittest.TestCase):
              patch('db.get_db', side_effect=RuntimeError('no db')), \
              patch('olt_driver.load_settings_with_version', return_value=(settings, 1)), \
              patch('olt_driver.settings_version', return_value=1), \
-             patch('urllib.request.urlopen', side_effect=fake_urlopen):
+             patch('urlguard.safe_urlopen', side_effect=fake_urlopen):
             raw = _fetch_oxd_config('OLT_Gubernsky_MKD')
 
         self.assertIn('vlan 1415', raw)

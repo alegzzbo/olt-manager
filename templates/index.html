@@ -3,6 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="light dark">
+<script>
+(function(){try{var t=localStorage.getItem('theme');if(t!=='dark'&&t!=='light'&&t!=='marine')t='dark';document.documentElement.setAttribute('data-theme',t);var m=document.querySelector('meta[name="color-scheme"]');if(m)m.content=t==='light'?'light':'dark';}catch(e){}})();
+</script>
 <title>OLT Manager</title>
 <link href="{{ url_for('static', filename='fonts/fonts.css') }}" rel="stylesheet">
 <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v={{ ver_css }}">
@@ -19,8 +23,12 @@
     <span id="bras-st" style="font-size:10px"></span>
     <span style="color:var(--b2)">|</span>
     <span id="cur-user" style="font-size:10px;color:var(--txt2)"></span>
-    <button class="btn bg bsm" id="btn-theme" onclick="themeToggle()"
-      title="Переключить тему" style="font-size:14px;padding:3px 8px">🌙</button>
+    <select class="fc theme-sel" id="btn-theme" onchange="themeSelect(this.value)"
+      aria-label="Тема оформления" title="Тема оформления">
+      <option value="dark">🌙 Тёмная</option>
+      <option value="marine">🌊 Океан</option>
+      <option value="light">☀️ Светлая</option>
+    </select>
     <button class="btn bg bsm" onclick="logout()">Выйти</button>
   </div>
 </header>
@@ -561,7 +569,9 @@
 
 <!-- ═══ REG ═══ -->
 <div class="panel" id="p-reg">
-  <div class="sh"><div class="st">Регистрация ONU</div></div>
+  <div class="sh"><div class="st">Регистрация ONU</div>
+    <label class="chk-row" style="margin-left:auto" title="Уведомления о плохом сигнале (&gt;31 dB) после регистрации (в этом браузере)"><input type="checkbox" id="reg-bad-signal-notify" onchange="badSignalNotifyToggle(this)"> 🔔 плохой сигнал</label>
+  </div>
   <div class="g2">
     <div>
       <div class="card">
@@ -864,27 +874,37 @@
     <label style="font-size:11px;margin-left:auto" title="Уведомления о новых авариях и восстановлении (в этом браузере)"><input type="checkbox" id="inc-notify" onchange="incNotifyToggle(this)"> 🔔 уведомления</label>
     <button class="btn bg bsm" onclick="incLoad()">🔄</button>
   </div></div>
+  <div class="card"><div class="fr" style="align-items:center;gap:8px;flex-wrap:wrap">
+    <input class="fc" id="inc-filter" placeholder="Фильтр по аварии, OLT или порту" oninput="incRender()" style="min-width:220px;flex:1">
+    <label style="font-size:11px">с <input class="fc" type="date" id="inc-date-from" onchange="incLoad()"></label>
+    <label style="font-size:11px">по <input class="fc" type="date" id="inc-date-to" onchange="incLoad()"></label>
+  </div></div>
   <div id="inc-out"></div>
   <div id="inc-card"></div>
 </div>
 
-<!-- ═══ MON (статус всех OLT) ═══ -->
+<!-- ═══ MON (статус всех OLT и BRAS) ═══ -->
 <div class="panel" id="p-mon">
-  <div class="sh"><div class="st">Статус OLT</div></div>
+  <div class="sh"><div class="st">Статус OLT и BRAS</div></div>
   <div class="card">
     <div class="fr" style="align-items:center;gap:10px;flex-wrap:wrap">
       <input class="fc" id="mon-q" placeholder="Фильтр по имени/IP" style="max-width:220px" oninput="monRender()">
-      <label style="font-size:11px"><input type="checkbox" id="mon-bad" onchange="monRender()"> только проблемные</label>
+      <label style="font-size:11px"><input type="checkbox" id="mon-bad" checked onchange="monRender()"> только проблемные</label>
+      <label style="font-size:11px"><input type="checkbox" id="mon-probe" onchange="monLoad()"> TCP/23 проверка</label>
       <label style="font-size:11px"><input type="checkbox" id="mon-auto" checked> авто 15с</label>
-      <label style="font-size:11px" title="Уведомление при падении/восстановлении OLT, пока открыта вкладка приложения"><input type="checkbox" id="mon-notify" onchange="monNotifyToggle(this)"> 🔔 уведомления</label>
+      <label style="font-size:11px" title="Браузерное уведомление — только пока открыта вкладка. Серверное (Telegram/webhook из настроек аварий) не зависит от вкладки; включается: Настройки → Аварии → notify_health=1"><input type="checkbox" id="mon-notify" onchange="monNotifyToggle(this)"> 🔔 уведомления</label>
       <span id="mon-ts" style="font-size:11px;color:var(--txt3)"></span>
       <button class="btn bw" id="btn-mon" onclick="monLoad()" style="margin-left:auto">🔄 Обновить</button>
     </div>
   </div>
   <div id="mon-sum" style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;font-size:11px"></div>
   <div class="card"><div class="tw"><table><thead><tr>
-    <th>Статус</th><th>OLT</th><th>Host</th><th>Vendor</th><th>Сессии</th><th>Ошибка</th><th></th>
-  </tr></thead><tbody id="mon-tbody"><tr><td colspan="7" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
+    <th>Статус</th><th>OLT</th><th>Host</th><th>Vendor</th><th>Сессии</th><th>Простой</th><th>Последний вход</th><th>Ошибка</th><th></th>
+  </tr></thead><tbody id="mon-tbody"><tr><td colspan="9" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
+  <div class="sh" style="margin-top:16px"><div class="st">BRAS</div></div>
+  <div class="card"><div class="tw"><table><thead><tr>
+    <th>Статус</th><th>BRAS</th><th>Host</th><th>Простой</th><th>Последний вход</th><th>Ошибка</th>
+  </tr></thead><tbody id="mon-bras-tbody"><tr><td colspan="6" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
 </div>
 
 <!-- ═══ ROGUE ═══ -->
@@ -1146,12 +1166,6 @@
         <div class="fg"><label class="fl">Интервал (сек)</label><input class="fc" type="number" id="c-ri" min="60" step="30" value="300"></div>
         <div style="margin-top:14px"><label class="chk-row"><input type="checkbox" id="c-ren"> Автопроверка</label></div>
       </div>
-      <div style="margin-top:8px">
-        <label class="chk-row" style="font-size:11px">
-          <input type="checkbox" id="c-notify-uncfg">
-          Браузерное уведомление при появлении новых незарег. ONU
-        </label>
-      </div>
     </div>
     <div class="card"><div class="ct">Регистрация через API (register-auto)</div>
       <div class="fr">
@@ -1173,7 +1187,15 @@
       <div class="ct">ESB — биллинговая интеграция</div>
       <div style="font-size:10px;color:var(--txt3);margin-bottom:10px">
         Внешний API для поиска абонентов по логину и серийному номеру ONU.
-        Токен доступен только администраторам.
+        Настройки доступны только администраторам.
+      </div>
+      <div class="fg" style="margin-bottom:9px">
+        <label class="fl">URL webhook</label>
+        <input class="fc" id="c-esb-url" placeholder="https://esb.example.com/webhook/..."
+               autocomplete="off">
+        <div style="font-size:10px;color:var(--txt3);margin-top:3px">
+          Базовый URL без <code>/cpe</code> и <code>/loginbycpe</code>. Если не задан — используется <code>OLT_ESB_URL</code>.
+        </div>
       </div>
       <div class="fg">
         <label class="fl">Bearer токен</label>
@@ -1466,7 +1488,8 @@
   </div>
 
   <div class="card h" id="esb-error-card" style="max-width:500px;padding:8px;border-color:var(--err)">
-    <div id="esb-error-text" style="color:var(--err);font-size:11px"></div>
+    <div id="esb-error-text" style="color:var(--err);font-size:11px;white-space:pre-line"></div>
+    <button class="btn bg bsm" style="margin-top:6px" onclick="esbSearch(true)">🔄 Повторить без кэша</button>
   </div>
 
   <!-- Batch MAC lookup -->

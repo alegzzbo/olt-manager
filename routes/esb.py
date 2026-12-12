@@ -8,6 +8,8 @@ import urllib.error
 import urllib.parse
 import json
 
+from urlguard import safe_urlopen
+
 from flask import Blueprint, jsonify, request
 from auth import login_required, admin_required
 
@@ -21,6 +23,7 @@ MEM_TTL    = 600    # seconds: in-process cache in front of the DB
 
 import time as _time
 import threading as _threading
+from timeutil import utcnow
 _mem: dict = {}
 _mem_lock = _threading.Lock()
 
@@ -64,7 +67,7 @@ def _cache_get(q: str) -> dict | None:
         if not row:
             return None
         cached_at = (row['cached_at'] if isinstance(row['cached_at'], datetime.datetime) else datetime.datetime.fromisoformat(row['cached_at']))
-        if (datetime.datetime.utcnow() - cached_at).total_seconds() > CACHE_TTL:
+        if (utcnow() - cached_at).total_seconds() > CACHE_TTL:
             return None
         res = json.loads(row['result_json'])
         _mem_set('one', key, res)
@@ -108,13 +111,12 @@ def _cache_set(result: dict) -> None:
     """Store one row keyed by login (PRIMARY KEY); sn indexed separately."""
     try:
         from db import db_conn, execute
-        import datetime
         login = (result.get('User_Name') or '').strip().lower()
         sn    = (result.get('onusn') or '').strip().lower()
         if not login and not sn:
             return
         key = login or sn
-        now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+        now = utcnow().isoformat(sep=' ', timespec='seconds')
         for k in {login, sn}:
             if k:
                 _mem_set('one', k, result)
@@ -145,7 +147,7 @@ def _cache_list_get(q: str) -> list | None:
         if not row:
             return None
         cached_at = (row['cached_at'] if isinstance(row['cached_at'], datetime.datetime) else datetime.datetime.fromisoformat(row['cached_at']))
-        if (datetime.datetime.utcnow() - cached_at).total_seconds() > CACHE_TTL:
+        if (utcnow() - cached_at).total_seconds() > CACHE_TTL:
             return None
         res = json.loads(row['list_json'])
         _mem_set('list', key, res)
@@ -159,9 +161,8 @@ def _cache_list_set(q: str, results: list) -> None:
     """Store list of ESB records under lklogin key."""
     try:
         from db import db_conn, execute
-        import datetime
         key = q.strip().lower()
-        now = datetime.datetime.utcnow().isoformat(sep=' ', timespec='seconds')
+        now = utcnow().isoformat(sep=' ', timespec='seconds')
         _mem_set('list', key, results)
         with db_conn() as conn:
             execute(conn,
@@ -189,48 +190,87 @@ def _get_esb_token() -> str:
     """Get ESB Bearer token from settings."""
     try:
         from db import load_settings
-        return load_settings().get('esb', {}).get('token', '')
+        tok = load_settings().get('esb', {}).get('token', '')
+        if isinstance(tok, str) and tok.startswith('enc:'):
+            log.warning('ESB token could not be decrypted — check OLT_ENCRYPT_KEY or re-save token in Настройки → ESB')
+        return tok
     except Exception:
         return ''
 
 
-_ESB_DEFAULT = 'https://esb.ccs.ru/webhook/d58bec74-706e-4c5c-9dfa-7923ec91529d'
+# URL webhook содержит секретный токен — в исходниках не хранится.
+# Задаётся в Настройки → ESB → URL или переменной окружения OLT_ESB_URL.
+_ESB_DEFAULT = __import__('os').environ.get('OLT_ESB_URL', '').strip()
 
 
 def _get_esb_base() -> str:
-    """Get ESB base URL from settings, fallback to default."""
+    """Get ESB base URL from settings, fallback to OLT_ESB_URL."""
+    import os, re
     try:
         from db import load_settings
-        return load_settings().get('esb', {}).get('url', '') or _ESB_DEFAULT
+        cfg_url = load_settings().get('esb', {}).get('url', '')
     except Exception:
-        return _ESB_DEFAULT
+        cfg_url = ''
+    base = (cfg_url or os.environ.get('OLT_ESB_URL', '') or _ESB_DEFAULT).strip().rstrip('/')
+    #base = re.sub(r'/(?:cpe|loginbycpe)$', '', base, flags=re.I)
+    if base.startswith('enc:'):
+        log.warning('ESB URL could not be decrypted — check OLT_ENCRYPT_KEY or re-save URL in Настройки → ESB')
+    return base
 
 
-def _esb_get(path: str, token: str, timeout: int = 10) -> dict | None:
-    """Perform ESB API GET request. Returns parsed JSON or None on error."""
+class EsbUnavailable(RuntimeError):
+    """Сбой обращения к ESB (не пустой результат поиска)."""
+
+
+def _esb_get(path: str, token: str, timeout: int = 10) -> list:
+    """Perform ESB API GET request. Returns list (possibly empty) or raises EsbUnavailable."""
     base = _get_esb_base()
     if not base:
         log.warning('ESB base URL not configured (Настройки → ESB → URL)')
-        return None
+        raise EsbUnavailable('ESB URL не настроен')
     url = f'{base}{path}'
     req = urllib.request.Request(url, headers={
         'Authorization': f'Bearer {token}',
         'Accept': 'application/json',
     })
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read())
-            # Normalize to list
-            items = data if isinstance(data, list) else ([data] if data else [])
+        with safe_urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            if isinstance(raw, (bytes, bytearray)):
+                text = raw.decode('utf-8-sig', errors='replace').strip()
+            elif raw is None:
+                text = ''
+            else:
+                text = str(raw).lstrip('\ufeff').strip()
+            if not text:
+                log.debug(f'ESB {path}: empty response body')
+                return []
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError as e:
+                snippet = ' '.join(text.split())[:100]
+                log.warning(f'ESB {url}: invalid JSON ({e}): {text[:200]}')
+                raise EsbUnavailable(f'ESB вернула некорректный JSON: {snippet}') from e
+            # Normalize to list of dicts
+            if isinstance(data, list):
+                items = [r for r in data if isinstance(r, dict)]
+            elif isinstance(data, dict) and data:
+                items = [data]
+            else:
+                items = []
             log.debug(f'ESB {path}: {len(items)} record(s)')
             return items
+    except EsbUnavailable:
+        raise
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors='replace')[:200]
         log.warning(f'ESB {url}: HTTP {e.code}: {body}')
-        return None
+        if e.code == 404:
+            return []
+        raise EsbUnavailable(f'ESB вернула HTTP {e.code}') from e
     except Exception as e:
         log.warning(f'ESB {url}: {e}')
-        return None
+        raise EsbUnavailable(f'ESB недоступна: {e}') from e
 
 
 def _best(items: list) -> dict | None:
@@ -378,17 +418,20 @@ def esb_search():
     result = None
     source = None
 
-    if mode == 'sn':
-        result = _search_by_sn(q, token)
-        source = 'sn'
-        if not result:
-            result = _search_by_login(q, token)
-            source = 'login_fallback'
-        results_all = [result] if result else []
-    else:
-        results_all = _search_by_login_all(q, token)
-        result = _best(results_all)
-        source = 'login'
+    try:
+        if mode == 'sn':
+            result = _search_by_sn(q, token)
+            source = 'sn'
+            if not result:
+                result = _search_by_login(q, token)
+                source = 'login_fallback'
+            results_all = [result] if result else []
+        else:
+            results_all = _search_by_login_all(q, token)
+            result = _best(results_all)
+            source = 'login'
+    except EsbUnavailable as e:
+        return jsonify({'error': str(e)}), 502
 
     if not result:
         _mem_set('neg', cache_key, True, NEG_TTL)
@@ -484,7 +527,10 @@ def esb_batch():
 
     def _fetch(t):
         i, raw, norm = t
-        result = _search_by_sn(norm, token)
+        try:
+            result = _search_by_sn(norm, token)
+        except EsbUnavailable as e:
+            return i, {'mac': raw, 'login': '', 'found': False, 'error': str(e)}
         if not result:
             _mem_set('neg', norm, True, NEG_TTL)
             return i, {'mac': raw, 'login': '', 'found': False}
@@ -514,7 +560,7 @@ def cache_clear():
         with _mem_lock:
             _mem.clear()
         return jsonify({'deleted': True})
-    except Exception as e:
+    except Exception:
         return jsonify({'error': 'Ошибка очистки кэша'}), 500
 
 

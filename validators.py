@@ -9,6 +9,9 @@ from flask import request, jsonify
 from functools import wraps
 from typing import Any
 
+from cli_safe import (UnsafeCommand, check_cli_line, check_cli_lines,
+                      RE_SVC_NAME, RE_ONU_TYPE)
+
 # ── Validation error ──────────────────────────────────────────────────────────
 
 class ValidationError(Exception):
@@ -104,6 +107,68 @@ def _list_of_str(val: Any, max_items: int = 256, name: str = '',
     return result
 
 
+def const_eq(a: Any, b: Any) -> bool:
+    """Сравнение секретов за постоянное время; не падает на не-ASCII и не-строках."""
+    import hmac
+    try:
+        return hmac.compare_digest(str(a).encode('utf-8'), str(b).encode('utf-8'))
+    except Exception:
+        return False
+
+
+def _vlan_id(val: Any, name: str) -> str:
+    v = str(val).strip()
+    if not _RE_VLAN.fullmatch(v) or not (1 <= int(v) <= 4094):
+        raise ValueError(f'{name}: VLAN — число от 1 до 4094')
+    return v
+
+
+def _clean_gem_services(val: Any) -> list[dict]:
+    """gem_services: [{name, vlan}] — значения попадают в CLI, поэтому строго по шаблону."""
+    if val in (None, ''):
+        return []
+    if not isinstance(val, list) or len(val) > 16:
+        raise ValueError('gem_services: ожидается список (максимум 16)')
+    out = []
+    for i, g in enumerate(val):
+        if not isinstance(g, dict):
+            raise ValueError(f'gem_services[{i}]: ожидается объект')
+        name = str(g.get('name') or '').strip()
+        vlan = g.get('vlan')
+        item = {'name': '', 'vlan': ''}
+        if name:
+            if not RE_SVC_NAME.fullmatch(name):
+                raise ValueError(f'gem_services[{i}].name: неверный формат')
+            item['name'] = name
+        if vlan not in (None, ''):
+            item['vlan'] = _vlan_id(vlan, f'gem_services[{i}].vlan')
+        out.append(item)
+    return out
+
+
+def _clean_eth_vlans(val: Any) -> dict:
+    if val in (None, ''):
+        return {}
+    if not isinstance(val, dict) or len(val) > 8:
+        raise ValueError('eth_vlans: ожидается объект')
+    out = {}
+    for k, v in val.items():
+        if not re.fullmatch(r'eth[1-8]', str(k)):
+            raise ValueError(f'eth_vlans: неверный ключ {str(k)[:12]!r}')
+        if v not in (None, ''):
+            out[str(k)] = _vlan_id(v, f'eth_vlans.{k}')
+    return out
+
+
+def _cli_block(val: Any, name: str, max_len: int) -> str:
+    """Свободный многострочный CLI-ввод: длина, управляющие символы, запрещённые команды."""
+    s = _opt_str(val, max_len, name=name)
+    try:
+        return check_cli_lines(s, name)
+    except UnsafeCommand as e:
+        raise ValidationError({name: str(e)})
+
+
 # ── Validated request parsers ─────────────────────────────────────────────────
 
 def parse_reg_register(d: dict) -> dict:
@@ -136,18 +201,23 @@ def parse_reg_register(d: dict) -> dict:
     out['line_profile']      = _opt_line(d.get('line_profile'),    128, name='line_profile')
     out['service_profile']   = _opt_line(d.get('service_profile'), 128, name='service_profile')
     out['replace']           = bool(d.get('replace', False))
-    out['eth_vlans']         = d.get('eth_vlans', {}) if isinstance(d.get('eth_vlans'), dict) else {}
-    out['gem_services']      = d.get('gem_services', []) if isinstance(d.get('gem_services'), list) else []
+    for key, fn in (('eth_vlans', _clean_eth_vlans), ('gem_services', _clean_gem_services)):
+        try:
+            out[key] = fn(d.get(key))
+        except ValueError as e:
+            errors[key] = str(e)
 
     # Pass-through fields read by routes/reg.py:register()
     out['type']              = _opt_line(d.get('type'),            32,   name='type')
     out['onu_type']          = _opt_line(d.get('onu_type'),        32,   name='onu_type')
     out['description']       = _opt_line(d.get('description'),     256,  name='description')
     out['replace_sn']        = _opt_line(d.get('replace_sn'),      64,   name='replace_sn')
-    out['pon_mng_extra']     = _opt_str(d.get('pon_mng_extra'),   2048, name='pon_mng_extra')
-    out['interface_extra']   = _opt_str(d.get('interface_extra'), 2048, name='interface_extra')
-    out['interface_cmds']    = _opt_str(d.get('interface_cmds'),  4096, name='interface_cmds')
-    out['pon_mng_cmds']      = _opt_str(d.get('pon_mng_cmds'),    4096, name='pon_mng_cmds')
+    for key, limit in (('pon_mng_extra', 2048), ('interface_extra', 2048),
+                       ('interface_cmds', 4096), ('pon_mng_cmds', 4096)):
+        try:
+            out[key] = _cli_block(d.get(key), key, limit)
+        except ValidationError as e:
+            errors.update(e.errors)
 
     # Whether the user explicitly edited (and possibly cleared) the textarea.
     # If True and the value is empty — send no default commands for that section.
@@ -172,6 +242,45 @@ def parse_free_lead(d: dict) -> dict:
     return out
 
 
+_COPY_LINE_SECTIONS = ('interface_lines', 'pon_mng_lines', 'vport_lines')
+
+
+def _clean_copy_onus(val: Any) -> list[dict]:
+    """ONU из тела /api/copy/write: sn/type/profile и строки конфигурации уходят в CLI."""
+    if val in (None, ''):
+        return []
+    if not isinstance(val, list) or len(val) > 128:
+        raise ValueError('onus: ожидается список (максимум 128)')
+    out = []
+    for i, onu in enumerate(val):
+        if not isinstance(onu, dict):
+            raise ValueError(f'onus[{i}]: ожидается объект')
+        o = dict(onu)
+        o['sn'] = _str(o.get('sn'), pattern=_RE_SN, name=f'onus[{i}].sn')
+        if o.get('type') not in (None, ''):
+            t = str(o['type']).strip()
+            if not RE_ONU_TYPE.fullmatch(t):
+                raise ValueError(f'onus[{i}].type: неверный формат')
+            o['type'] = t
+        if o.get('profile') not in (None, ''):
+            try:
+                o['profile'] = check_cli_line(o['profile'], f'onus[{i}].profile')
+            except UnsafeCommand as e:
+                raise ValueError(str(e))
+        for sec in _COPY_LINE_SECTIONS:
+            lines = o.get(sec)
+            if lines in (None, ''):
+                continue
+            if not isinstance(lines, list) or len(lines) > 512:
+                raise ValueError(f'onus[{i}].{sec}: ожидается список (максимум 512)')
+            try:
+                o[sec] = [c for c in (check_cli_line(l, f'onus[{i}].{sec}') for l in lines) if c]
+            except UnsafeCommand as e:
+                raise ValueError(str(e))
+        out.append(o)
+    return out
+
+
 def parse_copy_write(d: dict) -> dict:
     errors = {}
     out = {}
@@ -180,7 +289,10 @@ def parse_copy_write(d: dict) -> dict:
             out[key] = _str(d.get(key), pattern=pat, name=label)
         except ValueError as e:
             errors[key] = str(e)
-    out['onus']       = d.get('onus', [])   if isinstance(d.get('onus'), list)    else []
+    try:
+        out['onus'] = _clean_copy_onus(d.get('onus', []))
+    except (ValueError, ValidationError) as e:
+        errors['onus'] = str(e.errors if isinstance(e, ValidationError) else e)
     out['vlan_rules'] = d.get('vlan_rules', []) if isinstance(d.get('vlan_rules'), list) else []
     out['operator']   = _opt_str(d.get('operator'), 128, name='operator')
     out['notes']      = _opt_str(d.get('notes'),    512, name='notes')

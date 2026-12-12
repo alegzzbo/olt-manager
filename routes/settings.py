@@ -6,7 +6,7 @@ try:
     from app import safe_error
 except ImportError:
     def safe_error(e): return str(e)
-from db import load_settings, save_settings, invalidate_settings_cache, get_db, fetchall, test_db_connection
+from db import load_settings, save_settings, invalidate_settings_cache, db_conn, fetchall, test_db_connection
 
 settings_bp = Blueprint('settings', __name__)
 
@@ -16,8 +16,7 @@ settings_bp = Blueprint('settings', __name__)
 def settings_get():
     from flask import session
     from db import load_users
-    import json as _j
-    s = _j.loads(_j.dumps(load_settings()))  # deep copy — avoid mutating cache
+    s = load_settings()  # load_settings() already returns an isolated deep copy
     # Never expose secret key to anyone
     s.pop('_secret_key', None)
     # Non-admins get masked passwords and no SNMP community
@@ -34,8 +33,11 @@ def settings_get():
             if b.get('password'): b['password'] = '***'
         for integration in ('zabbix', 'oxidized', 'esb'):
             block = s.get(integration)
-            if isinstance(block, dict) and block.get('token'):
-                block['token'] = '***'
+            if isinstance(block, dict):
+                fields = ('token', 'api_token', 'url') if integration == 'esb' else ('token', 'api_token')
+                for field in fields:
+                    if block.get(field):
+                        block[field] = '***'
         if s.get('incidents'):
             s['incidents'] = dict(s['incidents'])
             for k in ('telegram_token', 'vlogs_password'):
@@ -71,6 +73,13 @@ def settings_post():
         d['api_keys'] = old.get('api_keys', [])  # keep originals from DB
     save_settings(d)
     invalidate_settings_cache()
+    if d.get('esb') != old.get('esb'):
+        try:
+            from routes.esb import _mem, _mem_lock
+            with _mem_lock:
+                _mem.clear()
+        except Exception:
+            pass
 
     # Reset pools for OLTs whose credentials changed
     old_creds_global = old.get('olt_credentials', {})
@@ -87,7 +96,8 @@ def settings_post():
         # Check if per-OLT or global credentials changed
         pw_changed = olt.get('password') != old_olt.get('password')
         user_changed = olt.get('username') != old_olt.get('username')
-        if pw_changed or user_changed or (global_changed and not olt.get('password')):
+        if (pw_changed or user_changed or (global_changed and not olt.get('password'))
+                or (olt.get('pool_size') or d.get('olt_pool_size', 1)) != (old_olt.get('pool_size') or old.get('olt_pool_size', 1))):
             cm.reset_olt_pool(host)
 
     # Close pools for OLTs removed from settings
@@ -156,13 +166,12 @@ def audit_list():
     ws = ('WHERE ' + ' AND '.join(where)) if where else ''
 
     try:
-        db    = get_db()
-        total_row = fetchall(db, f'SELECT COUNT(*) AS n FROM audit_log {ws}', params)
-        total = total_row[0]['n'] if total_row else 0
-        rows  = fetchall(db,
-            f'SELECT * FROM audit_log {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
-            params + [per, (page - 1) * per])
-        db.close()
+        with db_conn() as db:
+            total_row = fetchall(db, f'SELECT COUNT(*) AS n FROM audit_log {ws}', params)
+            total = total_row[0]['n'] if total_row else 0
+            rows  = fetchall(db,
+                f'SELECT * FROM audit_log {ws} ORDER BY timestamp DESC LIMIT ? OFFSET ?',
+                params + [per, (page - 1) * per])
         return jsonify({'total': total, 'page': page, 'per_page': per, 'items': rows})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500

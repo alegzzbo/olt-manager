@@ -382,13 +382,15 @@ def read():
         return jsonify({'error': 'olt required'}), 400
 
     from connection_manager import cm
+    user = get_current_user()
+    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {}
 
     def _emit(msg, done=False, error='', onus=None, errors=None):
         payload = {'task_id': task_id, 'msg': msg, 'done': done, 'error': error}
         if onus is not None: payload['onus'] = onus
         if errors is not None: payload['errors'] = errors
         try:
-            cm._sio.emit('copy_read_progress', payload)
+            cm._sio.emit('copy_read_progress', payload, **sio_kw)
         except Exception:
             pass
 
@@ -397,7 +399,7 @@ def read():
 
         async def _run(commands, timeout=30):
             """Run olt_run in executor to avoid blocking the event loop."""
-            loop = _asyncio.get_event_loop()
+            loop = _asyncio.get_running_loop()
             return await loop.run_in_executor(
                 None, lambda: olt_run(olt_name, commands, timeout))
 
@@ -473,7 +475,7 @@ def read():
                     [(k, v) for k, v in sn_map.items() if k in allowed_ids], 1):
                 _emit(f'[{i}/{total}] {info["sn"]}...')
                 profile = prof_map.get(onu_id, 'line simple')
-                loop = _asyncio.get_event_loop()
+                loop = _asyncio.get_running_loop()
                 config = await loop.run_in_executor(
                     None, lambda oid=onu_id, inf=info, pr=profile:
                         _get_onu_full_config(olt_name, cfg, olt_port, oid,
@@ -648,19 +650,20 @@ def _start_copy(data, cfg, port_key, cleanup):
 
     # Return task_id immediately — execution streams via Socket.IO
     from connection_manager import cm
+    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {}
 
     def _emit(msg: str, done: bool = False, error: str = ''):
         try:
             from connection_manager import cm as _cm
             _cm._sio.emit('copy_progress', {
                 'task_id': task_id, 'msg': msg, 'done': done, 'error': error
-            })
+            }, **sio_kw)
         except Exception:
             pass
 
     async def _run_copy():
         import asyncio
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         async def _run_write(commands, timeout=30):
             return await loop.run_in_executor(

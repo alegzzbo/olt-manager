@@ -5,7 +5,12 @@ Settings and users are stored in the DB itself.
 """
 import logging
 import os
-import logging
+
+try:
+    from envutil import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
 BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
 SECRET_KEY = os.environ.get('OLT_SECRET', 'olt-mgr-change-me')

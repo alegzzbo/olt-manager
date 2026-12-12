@@ -1,12 +1,13 @@
 """Аварии: webhook Alertmanager (/webhook/alertmanager) и UI API (/api/incidents)."""
-import hmac
 import logging
+from datetime import date
 
 from flask import Blueprint, jsonify, request
 
 import incidents as inc
 from auth import login_required
 from logger import audit, get_current_user
+from validators import const_eq
 
 log = logging.getLogger(__name__)
 incidents_bp = Blueprint('incidents', __name__)
@@ -21,7 +22,7 @@ def _webhook_auth_ok() -> bool:
         tok = h[7:].strip()
     if not tok:
         return False
-    return any(k.get('enabled', True) and hmac.compare_digest(k['key'], tok)
+    return any(k.get('enabled', True) and const_eq(k.get('key', ''), tok)
                for k in load_settings().get('api_keys', []))
 
 
@@ -42,7 +43,16 @@ def alertmanager_webhook():
 @incidents_bp.get('/api/incidents')
 @login_required
 def list_():
-    return jsonify({'incidents': inc.list_incidents(request.args.get('archive') == '1')})
+    start, end = request.args.get('from', ''), request.args.get('to', '')
+    try:
+        for v in (start, end):
+            if v and date.fromisoformat(v).isoformat() != v:
+                raise ValueError()
+        if start and end and start > end:
+            raise ValueError()
+    except ValueError:
+        return jsonify({'error': 'Некорректный диапазон дат'}), 400
+    return jsonify({'incidents': inc.list_incidents(request.args.get('archive') == '1', date_from=start, date_to=end)})
 
 
 @incidents_bp.get('/api/incidents/<int:iid>')
