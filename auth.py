@@ -315,7 +315,7 @@ def prefs_set():
     if not key:
         return jsonify({'error': 'key required'}), 400
     # Whitelist of allowed pref keys
-    allowed = {'theme', 'notify_uncfg'}
+    allowed = {'theme'}
     if key not in allowed:
         return jsonify({'error': f'Unknown pref key: {key}'}), 400
     set_user_pref(session['user'], key, val)

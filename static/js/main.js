@@ -361,8 +361,6 @@ function renderCfg() {
   gv2('c-rcd', s.reg_auto_cooldown_min ?? 5);
   _incCfgRender(s);
   document.getElementById('c-ren').checked = !!s.rogue_enabled;
-  const _ncu = document.getElementById('c-notify-uncfg');
-  if(_ncu) _ncu.checked = !!(s.user_prefs?.notify_uncfg);
   gv2('c-bras-pool', s.bras_pool_size||1);
   gv2('c-olt-pool',  s.olt_pool_size||1);
   const _kaEl = document.getElementById('c-ka-reconnect');
@@ -588,22 +586,6 @@ async function cfgSave() {
   { const v = parseInt(gv('c-rcd')); s.reg_auto_cooldown_min = isNaN(v) ? 5 : Math.min(60, Math.max(0, v)); }
   if(!_incCfgCollect(s)) return;
   s.rogue_enabled = document.getElementById('c-ren').checked;
-  // Per-user notification pref (saved via prefs API, not global settings)
-  const _ncuEl = document.getElementById('c-notify-uncfg');
-  if(_ncuEl) {
-    const notifyVal = _ncuEl.checked;
-    if(!s.user_prefs) s.user_prefs = {};
-    s.user_prefs.notify_uncfg = notifyVal;
-    POST('/auth/prefs', {key:'notify_uncfg', value:notifyVal}).catch(()=>{});
-    // Also save to localStorage as fallback for when prefs haven't loaded yet
-    localStorage.setItem('notify_uncfg', notifyVal ? 'true' : 'false');
-    if(notifyVal && 'Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission().then(perm => {
-        if(perm !== 'granted')
-          toast('Разрешите уведомления в браузере для получения оповещений', 'warn');
-      });
-    }
-  }
   s.bras_pool_size = parseInt(gv('c-bras-pool'))||1;
   s.olt_pool_size  = parseInt(gv('c-olt-pool'))||2;
   { const _ka = document.getElementById('c-ka-reconnect'); if (_ka) s.olt_keepalive_reconnect = _ka.checked; }
@@ -5847,9 +5829,8 @@ const _seenUncfg = new Set();
 function _notifyNewUncfg(results) {
   if (!results || typeof results !== 'object') return;
 
-  // Check user pref — from S.settings or localStorage fallback
-  const notifyEnabled = S.settings?.user_prefs?.notify_uncfg
-    || localStorage.getItem('notify_uncfg') === 'true';
+  // This notification is stored per browser, like the other browser notifications.
+  const notifyEnabled = localStorage.getItem('notify_uncfg') === 'true';
   if (!notifyEnabled) return;
 
   const newOnus = [];
@@ -7081,18 +7062,13 @@ function _bn(title, body, o = {}) {
 }
 
 function _uncfgNotifyOn() {
-  return !!(S.settings?.user_prefs?.notify_uncfg || localStorage.getItem('notify_uncfg') === 'true');
+  return localStorage.getItem('notify_uncfg') === 'true';
 }
 
 async function uncfgNotifyToggle(cb) {
   const on = cb.checked;
   if(on && !(await _bnEnable())) { cb.checked = false; return; }
   localStorage.setItem('notify_uncfg', on ? 'true' : 'false');
-  if(!S.settings) S.settings = {};
-  if(!S.settings.user_prefs) S.settings.user_prefs = {};
-  S.settings.user_prefs.notify_uncfg = on;
-  POST('/auth/prefs', {key: 'notify_uncfg', value: on}).catch(() => {});
-  const c = document.getElementById('c-notify-uncfg'); if(c) c.checked = on;
   toast('Уведомления о незарег. ONU: ' + (on ? 'включены' : 'выключены'), 'ok', 2500);
   if(on) _bn('🔔 Уведомления включены', 'Unconfigured ONU', {tag: 'test-uncfg'});
 }
