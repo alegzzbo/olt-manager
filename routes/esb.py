@@ -205,13 +205,21 @@ _ESB_DEFAULT = __import__('os').environ.get('OLT_ESB_URL', '').strip()
 
 def _get_esb_base() -> str:
     """Get ESB base URL from settings, fallback to OLT_ESB_URL."""
+<<<<<<< HEAD
+    import os, re
+=======
     import os
+>>>>>>> origin/main
     try:
         from db import load_settings
         cfg_url = load_settings().get('esb', {}).get('url', '')
     except Exception:
         cfg_url = ''
     base = (cfg_url or os.environ.get('OLT_ESB_URL', '') or _ESB_DEFAULT).strip().rstrip('/')
+<<<<<<< HEAD
+    #base = re.sub(r'/(?:cpe|loginbycpe)$', '', base, flags=re.I)
+=======
+>>>>>>> origin/main
     if base.startswith('enc:'):
         log.warning('ESB URL could not be decrypted — check OLT_ENCRYPT_KEY or re-save URL in Настройки → ESB')
     return base
@@ -266,6 +274,9 @@ def _esb_get(path: str, token: str, timeout: int = 10) -> list:
         log.warning(f'ESB {url}: HTTP {e.code}: {body}')
         if e.code == 404:
             return []
+<<<<<<< HEAD
+        raise EsbUnavailable(f'ESB вернула HTTP {e.code}') from e
+=======
         detail = ''
         try:
             err_json = json.loads(body)
@@ -274,6 +285,7 @@ def _esb_get(path: str, token: str, timeout: int = 10) -> list:
         except Exception:
             pass
         raise EsbUnavailable(f'ESB вернула HTTP {e.code}{detail}') from e
+>>>>>>> origin/main
     except Exception as e:
         log.warning(f'ESB {url}: {e}')
         raise EsbUnavailable(f'ESB недоступна: {e}') from e
