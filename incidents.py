@@ -204,6 +204,19 @@ def _now() -> str:
     return datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
 
+_LEGACY_VL_DEFAULTS = {
+    'vl_radius_filter': '',
+    'vl_f_status': 'Acct-Status-Type',
+    'vl_stop_value': 'Stop',
+    'vl_start_value': 'Start',
+    'vl_f_login': 'User-Name',
+    'vl_f_mac': 'Calling-Station-Id',
+    'vl_f_cause': 'Acct-Terminate-Cause',
+    'vl_f_circuit': 'Agent-Circuit-Id',
+    'vl_syslog_filter': '',
+    'vl_f_host': 'hostname',
+}
+
 DEFAULTS = {
     'label_olt': 'olt', 'label_port': 'pon_port',
     'label_switch': 'switch,device', 'label_iface': 'ifname,interface', 'skip_alertname_re': 'start|recover',
@@ -214,12 +227,14 @@ DEFAULTS = {
     'notify_delay_sec': 15, 'enrich_throttle_sec': 120, 'recheck_sec': 120,
     'enrich_before_min': 2, 'syslog_before_min': 10,
     'recovery_full_pct': 100,
-    # VictoriaLogs
+    # VictoriaLogs (схема docs/victorialogs-guide.md; legacy Agent-Circuit-Id поддержан при пустом vl_f_node)
     'vlogs_url': '', 'vlogs_user': '', 'vlogs_password': '', 'vlogs_timeout': 20,
-    'vl_radius_filter': '', 'vl_f_status': 'Acct-Status-Type', 'vl_stop_value': 'Stop',
-    'vl_start_value': 'Start', 'vl_f_login': 'User-Name', 'vl_f_mac': 'Calling-Station-Id',
+    'vl_radius_filter': 'log_source:radius_accounting circuit_node:*',
+    'vl_f_status': 'status', 'vl_stop_value': 'Stop',
+    'vl_start_value': 'Start', 'vl_f_login': 'radius_user', 'vl_f_mac': 'client_mac',
+    'vl_f_node': 'circuit_node', 'vl_f_port': 'circuit_port', 'vl_f_llid': 'circuit_llid',
     'vl_f_cause': 'Acct-Terminate-Cause', 'vl_f_circuit': 'Agent-Circuit-Id',
-    'vl_syslog_filter': '', 'vl_f_host': 'hostname',
+    'vl_syslog_filter': 'log_source:network_equipment', 'vl_f_host': 'host',
     'vl_syslog_re': (r'link.?down|dying.?gasp|\blos\b|loss of signal|sfp|transceiver|'
                      r'power|reboot|restart|boot|fan|temperat|uplink|port.*down|lacp|stp'),
     # RCA
@@ -227,10 +242,36 @@ DEFAULTS = {
 }
 
 
+def normalize_vl_settings(saved: dict | None) -> dict:
+    """
+    Автоперевод нетронутых старых дефолтов VictoriaLogs на актуальную схему
+    (если в сохранённых настройках ещё нет vl_f_node).
+    """
+    src = dict(saved or {})
+    if 'vl_f_node' not in src and src:
+        untouched_legacy = all(
+            src.get(k, v) == v
+            for k, v in _LEGACY_VL_DEFAULTS.items()
+            if k in src
+        )
+        if untouched_legacy:
+            for k in _LEGACY_VL_DEFAULTS:
+                src.pop(k, None)
+        elif any(k in src for k in _LEGACY_VL_DEFAULTS):
+            # Пользователь уже настраивал legacy-поля вручную — сохраняем regex-режим
+            src['vl_f_node'] = ''
+    return src
+
+
 def cfg() -> dict:
     d = dict(DEFAULTS)
-    d.update({k: v for k, v in (load_settings().get('incidents') or {}).items()
-              if v not in (None, '')})
+    saved = normalize_vl_settings(load_settings().get('incidents') or {})
+    for k, v in saved.items():
+        if v is None:
+            continue
+        if v == '' and k not in ('vl_f_node', 'vl_f_port', 'vl_f_llid', 'vl_radius_filter', 'vl_syslog_filter', 'vl_f_cause'):
+            continue
+        d[k] = v
     for k in ('mass_ratio',):
         d[k] = float(d[k])
         if d[k] > 1:                       # в UI вводят проценты
@@ -848,7 +889,8 @@ def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict) -> dict:
         execute(cn, 'UPDATE incidents SET sessions_total=?, sessions_recovered=?, recovery_pct=? '
                     'WHERE id=?', (n, r, int(r * 100 / n) if n else -1, inc['id']))
     dg = sum(1 for r in logs if re.search(r'dying.?gasp', r['msg'], re.I))
-    return {'terminate': {(r['cause'] or '—'): r['n'] for r in rows}, '_dg': dg}
+    term = {r['cause']: r['n'] for r in rows if r.get('cause')}
+    return {'terminate': term, '_dg': dg}
 
 
 def _store_sessions(iid: int, sessions: list[dict]) -> None:
@@ -879,7 +921,13 @@ def check_recovery(iid: int) -> None:
     is_sw = inc['scope'] == 'switch'
     if not vl.enabled(c) and not is_sw:
         return
-    if not inc['sessions_total'] and vl.enabled(c):
+    need_stop_catchup = (
+        vl.enabled(c)
+        and inc['status'] in ACTIVE
+        and inc.get('started_at', '') > _ago(300)
+        and inc['sessions_total'] < inc.get('peak_stops', 0)
+    )
+    if (not inc['sessions_total'] or need_stop_catchup) and vl.enabled(c):
         enrich(iid, force=False)
         inc = _get(iid)
         if not inc or inc['status'] not in DEDUP:
@@ -1044,6 +1092,9 @@ def start_background() -> bool:
         def loop():
             while not _bg_stop.wait(max(30, cfg()['recheck_sec'])):
                 try:
+                    # Pick up vlogs/incidents settings saved by Flask in this worker process.
+                    from db import invalidate_settings_cache
+                    invalidate_settings_cache()
                     _close_expired_incidents()
                     with db_conn() as cn:
                         ids = [r['id'] for r in fetchall(
@@ -1166,9 +1217,15 @@ def get_incident(inc_id: int) -> dict | None:
         alerts = fetchall(c, 'SELECT id,incident_id,am_status,alertname,starts_at,stops,labels,'
                              f'received_at FROM incident_alerts WHERE incident_id IN ({ph}) '
                              'ORDER BY id DESC LIMIT 100', tuple(ids))
-        sessions = fetchall(c, 'SELECT incident_id,login,mac,onu,port,cause,stopped_at,started_at,'
-                               f'recovered FROM incident_sessions WHERE incident_id IN ({ph}) '
-                               'ORDER BY recovered ASC, stopped_at LIMIT 1000', tuple(ids))
+        raw_sessions = fetchall(c, 'SELECT incident_id,skey,login,mac,onu,port,cause,stopped_at,started_at,'
+                                f'recovered FROM incident_sessions WHERE incident_id IN ({ph}) '
+                                'ORDER BY recovered DESC, stopped_at LIMIT 2000', tuple(ids))
+        deduped: dict[str, dict] = {}
+        for s in raw_sessions:
+            k = s.get('skey') or f"{s.get('login','')}|{s.get('mac','')}|{s.get('onu','')}"
+            if k not in deduped:
+                deduped[k] = dict(s)
+        sessions = sorted(deduped.values(), key=lambda x: (int(bool(x.get('recovered'))), x.get('stopped_at', '')))[:1000]
         logs = fetchall(c, f'SELECT incident_id,ts,host,msg FROM incident_logs '
                            f'WHERE incident_id IN ({ph}) ORDER BY ts DESC LIMIT 300', tuple(ids))
         kids = fetchall(c, 'SELECT * FROM incidents WHERE parent_id=? ORDER BY id', (inc_id,))
@@ -1191,13 +1248,14 @@ def _row(r: dict) -> dict:
 
 
 def close_incident(inc_id: int, user: str, reason: str = '') -> bool:
+    reason_clean = str(reason or '').strip()[:500]
     with _lock, db_conn() as c:
         inc = fetchone(c, 'SELECT status, parent_id FROM incidents WHERE id=?', (inc_id,))
         if not inc or inc['status'] not in DEDUP:
             return False
         execute(c, "UPDATE incidents SET status='closed', closed_at=?, closed_by=?, "
-                   "close_reason=? WHERE id=?", (_now(), user, reason[:500], inc_id))
-        _close_children(c, inc_id, 'closed', user, reason[:500])
+                   "close_reason=? WHERE id=?", (_now(), user, reason_clean, inc_id))
+        _close_children(c, inc_id, 'closed', user, reason_clean)
     if inc['parent_id']:
         _refresh_master(inc['parent_id'])
     _emit('incident_closed', {'id': inc_id})

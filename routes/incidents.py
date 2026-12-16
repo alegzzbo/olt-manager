@@ -65,7 +65,7 @@ def get_(iid):
 @incidents_bp.post('/api/incidents/<int:iid>/close')
 @login_required
 def close_(iid):
-    reason = (request.json or {}).get('reason', '')
+    reason = str((request.json or {}).get('reason') or '').strip()
     if not inc.close_incident(iid, get_current_user() or '', reason):
         return jsonify({'error': 'Авария не найдена или уже закрыта'}), 404
     try:

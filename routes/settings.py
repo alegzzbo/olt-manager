@@ -19,6 +19,17 @@ def settings_get():
     s = load_settings()  # load_settings() already returns an isolated deep copy
     # Never expose secret key to anyone
     s.pop('_secret_key', None)
+    if s.get('incidents'):
+        try:
+            from incidents import DEFAULTS as _INC_DEFAULTS, normalize_vl_settings
+            norm_inc = normalize_vl_settings(s['incidents'])
+            for k in ('vl_radius_filter', 'vl_f_status', 'vl_stop_value', 'vl_start_value',
+                      'vl_f_login', 'vl_f_mac', 'vl_f_node', 'vl_f_port', 'vl_f_llid',
+                      'vl_syslog_filter', 'vl_f_host'):
+                norm_inc.setdefault(k, _INC_DEFAULTS[k])
+            s['incidents'] = norm_inc
+        except Exception:
+            pass
     # Non-admins get masked passwords and no SNMP community
     user = load_users().get(session.get('user', ''), {})
     if user.get('role') != 'admin':

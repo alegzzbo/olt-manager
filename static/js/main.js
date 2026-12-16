@@ -6798,7 +6798,8 @@ function incRender(){
   const from = document.getElementById('inc-date-from')?.value || '';
   const to = document.getElementById('inc-date-to')?.value || '';
   const list = _incList.filter(i => {
-    const text = [i.id, i.title, i.olt, i.port, i.status, i.cause_tag].join(' ').toLowerCase();
+    const text = [i.id, i.title, i.olt, i.port, i.status, i.cause_tag, i.close_reason, i.closed_by, i.closed_at]
+      .join(' ').toLowerCase();
     const day = String(i.started_at || '').slice(0, 10);
     return (!q || text.includes(q)) && (!from || day >= from) && (!to || day <= to);
   });
@@ -6806,11 +6807,20 @@ function incRender(){
     el.innerHTML = `<div class="empty"><div class="ei">${_incList.length ? '🔎' : '✅'}</div>${_incList.length ? 'По фильтру ничего не найдено' : 'Нет аварий'}</div>`;
     return;
   }
-  el.innerHTML = '<div class="tw"><table><thead><tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th><th></th></tr></thead><tbody>' +
+  const hdr = _incArchive
+    ? '<tr><th>#</th><th>Объект</th><th>Начало</th><th>Закрыта</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Причина закрытия</th><th>Статус</th><th></th></tr>'
+    : '<tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th><th></th></tr>';
+  const closeCell = i => {
+    const reason = (i.close_reason || '').trim();
+    const by = (i.closed_by || '').trim();
+    if(!reason && !by) return '—';
+    return (reason ? E(reason) : '—') + (by ? ` <span style="font-size:10px;color:var(--txt3)">(${E(by)})</span>` : '');
+  };
+  el.innerHTML = `<div class="tw"><table><thead>${hdr}</thead><tbody>` +
     list.map(i => `<tr style="cursor:pointer" onclick="incOpen(${i.id})">
       <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
-      <td>${E(i.started_at)}</td><td>${i.peak_stops}</td>
-      <td>${_incRecovery(i)}</td><td>${_incBadges(i)}</td><td>${_INC_ST[i.status]||E(i.status)}</td>
+      <td>${E(i.started_at)}</td>${_incArchive ? `<td>${E(i.closed_at || '—')}</td>` : ''}<td>${i.peak_stops}</td>
+      <td>${_incRecovery(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_INC_ST[i.status]||E(i.status)}</td>
       <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
 }
 let _incRequest = 0;
@@ -6848,8 +6858,13 @@ async function incOpen(id){
   const off = sess.filter(x => !x.recovered), on = sess.filter(x => x.recovered);
   const snmp = i.cause ? Object.entries(i.cause.causes).map(([k,v])=>k+': '+v).join(', ') : '';
   const term = i.terminate ? Object.entries(i.terminate).map(([k,v])=>k+': '+v).join(', ') : '';
-  const row = x => `<tr><td>${E(x.login||x.mac)}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td><td>${E(x.stopped_at)}</td><td>${E(x.started_at||'')}</td></tr>`;
+  const row = x => `<tr><td><b>${E(x.login||x.mac)}</b>${x.login && x.mac ? ` <span style="font-size:10px;color:var(--txt3)">${E(x.mac)}</span>` : ''}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td><td>${E(x.stopped_at)}</td><td>${E(x.started_at||'')}</td></tr>`;
   const ev = i.rca?.evidence;
+  const closedInfo = i.closed_at
+    ? `Закрыта: <b>${E(i.closed_at)}</b>` +
+      (i.closed_by ? ` (${E(i.closed_by)})` : '') +
+      (i.close_reason ? ` · <b>Причина закрытия:</b> ${E(i.close_reason)}` : '')
+    : '';
   document.getElementById('inc-card').innerHTML = `<div class="card"><div class="ct">Авария #${i.id} — ${E(i.title)}</div>
     <div style="font-size:12px;line-height:1.8">
       ${_INC_ST[i.status]||E(i.status)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
@@ -6860,7 +6875,7 @@ async function incOpen(id){
       ${term ? 'Acct-Terminate-Cause: '+E(term)+'<br>' : ''}
       ${i.enrich_error ? '<span style="color:var(--err)">'+E(i.enrich_error)+'</span><br>' : ''}
       ${i.affected_ports.length ? 'Затронуто: '+E(i.affected_ports.join(', '))+'<br>' : ''}
-      ${i.closed_at ? 'Закрыта: '+E(i.closed_at)+' ('+E(i.closed_by)+') '+E(i.close_reason) : ''}
+      ${closedInfo}
     </div>
     <div style="margin-top:8px;display:flex;gap:8px">
       <button class="btn bg bsm" onclick="incDiag(${i.id})">🔍 Диагностика</button>
@@ -6909,19 +6924,22 @@ const _INC_FIELDS = [
   ['notify_url','Webhook-URL уведомлений','','text'],
   ['notify_health','Telegram/webhook: недоступность OLT/BRAS (1=да, 0=нет)',0,'number'],
   ['VictoriaLogs', null],
-  ['vlogs_url','URL (http://host:9428)','','text'],
+  ['vlogs_url','URL (https://logs.svc.ccs.ru)','','text'],
   ['vlogs_user','Пользователь','','text'],
   ['vlogs_password','Пароль','','password'],
-  ['vl_radius_filter','Доп. фильтр Radius (LogsQL)','','text'],
-  ['vl_f_status','Поле статуса Acct','Acct-Status-Type','text'],
+  ['vl_radius_filter','Фильтр Radius (LogsQL)','log_source:radius_accounting circuit_node:*','text'],
+  ['vl_f_status','Поле статуса Acct','status','text'],
   ['vl_stop_value','Значение Stop','Stop','text'],
   ['vl_start_value','Значение Start','Start','text'],
-  ['vl_f_login','Поле логина','User-Name','text'],
-  ['vl_f_mac','Поле MAC','Calling-Station-Id','text'],
-  ['vl_f_cause','Поле Terminate-Cause','Acct-Terminate-Cause','text'],
-  ['vl_f_circuit','Поле Circuit-ID','Agent-Circuit-Id','text'],
-  ['vl_syslog_filter','Доп. фильтр syslog (LogsQL)','','text'],
-  ['vl_f_host','Поле hostname в syslog','hostname','text'],
+  ['vl_f_login','Поле логина','radius_user','text'],
+  ['vl_f_mac','Поле MAC','client_mac','text'],
+  ['vl_f_node','Поле OLT/узла (пусто = regex по Circuit-ID)','circuit_node','text'],
+  ['vl_f_port','Поле порта OLT','circuit_port','text'],
+  ['vl_f_llid','Поле LLID / ONU ID','circuit_llid','text'],
+  ['vl_f_cause','Поле Terminate-Cause (если есть)','Acct-Terminate-Cause','text'],
+  ['vl_f_circuit','Legacy поле Circuit-ID','Agent-Circuit-Id','text'],
+  ['vl_syslog_filter','Фильтр syslog (LogsQL)','log_source:network_equipment','text'],
+  ['vl_f_host','Поле host в syslog','host','text'],
   ['RCA / группировка', null],
   ['rca_window_min','Окно группировки, мин',15,'number'],
   ['rca_port_min','Портов на OLT для «OLT-аварии»',3,'number'],
