@@ -287,15 +287,17 @@ function nav(id, el) {
 // ════════════════════════════════════
 const _pendingGets = new Map();  // dedup identical in-flight GET requests
 
-async function api(method, path, body) {
-  // Dedup identical GET requests — if same URL is already in-flight, reuse promise
-  if(method === 'GET' && _pendingGets.has(path)) {
+async function api(method, path, body, opts = {}) {
+  const signal = opts?.signal;
+  // Dedup identical GET requests — skip when caller supplies its own AbortSignal
+  if(method === 'GET' && !signal && _pendingGets.has(path)) {
     return _pendingGets.get(path);
   }
   const promise = (async () => {
     const r = await fetch('/api'+path, {
       method, headers: {'Content-Type':'application/json', 'X-Requested-With':'XMLHttpRequest'},
-      body: body ? JSON.stringify(body) : undefined
+      body: body ? JSON.stringify(body) : undefined,
+      signal,
     });
     if (r.status === 401) { window.location.href = '/login'; throw new Error('Unauthorized'); }
   // Parse JSON safely — server may return HTML on unexpected errors
@@ -317,14 +319,14 @@ async function api(method, path, body) {
   if (!r.ok) throw new Error(d.error || r.statusText);
     return d;
   })();
-  if(method === 'GET') {
+  if(method === 'GET' && !signal) {
     _pendingGets.set(path, promise);
     const _clearPending = () => { _pendingGets.delete(path); };
     promise.then(_clearPending, _clearPending);
   }
   return promise;
 }
-const GET  = p => api('GET', p);
+const GET  = (p, opts) => api('GET', p, undefined, opts);
 const POST = (p,b) => api('POST', p, b);
 const DEL  = p => api('DELETE', p);
 
@@ -5287,6 +5289,19 @@ async function auditReverse() {
 // ════════════════════════════════════
 
 let _oxdSearchTimer = null;
+let _oxdSearchCtrl = null;
+let _oxdSearchSeq = 0;
+
+function _oxdCancelSearch() {
+  clearTimeout(_oxdSearchTimer);
+  _oxdSearchTimer = null;
+  _oxdSearchSeq++;
+  if(_oxdSearchCtrl) {
+    _oxdSearchCtrl.abort();
+    _oxdSearchCtrl = null;
+  }
+  setBtnLoad('btn-oxd-search', false, '🔍 Найти');
+}
 
 function oxdTab(id, el) {
   // Correct scope: use el.querySelectorAll on the parent container
@@ -5382,38 +5397,69 @@ async function oxdCopyLogins(olt_name) {
 }
 
 function oxdSearchDebounced() {
-  clearTimeout(_oxdSearchTimer);
+  _oxdCancelSearch();
   const q = gv('oxd-sn-q').trim();
   if(q.length >= 4) {
-    _oxdSearchTimer = setTimeout(oxdSearch, 400);
-  } else if(q.length === 0) {
-    // Cleared — show OLT list again, hide results
+    _oxdSearchTimer = setTimeout(() => oxdSearch(false), 450);
+  } else {
     document.getElementById('oxd-search-results')?.classList.add('h');
-    const listWrapEl = document.getElementById('oxd-olt-list-wrap');
-    if(listWrapEl && _oxdOltCounts.length) listWrapEl.classList.remove('h');
+    document.getElementById('oxd-search-meta')?.classList.add('h');
+    if(q.length === 0) {
+      // Cleared — show OLT list again, hide results
+      const listWrapEl = document.getElementById('oxd-olt-list-wrap');
+      if(listWrapEl && _oxdOltCounts.length) listWrapEl.classList.remove('h');
+    }
   }
 }
 
-async function oxdSearch() {
+async function oxdSearch(manual = true) {
+  _oxdCancelSearch();
   const q = gv('oxd-sn-q').trim();
-  if(q.length < 4) { toast('Минимум 4 символа', 'warn'); return; }
+  if(q.length < 4) {
+    if(manual) toast('Минимум 4 символа', 'warn');
+    return;
+  }
 
   // Hide OLT list while searching
   document.getElementById('oxd-olt-list-wrap')?.classList.add('h');
 
+  const ctrl = new AbortController();
+  _oxdSearchCtrl = ctrl;
+  const reqSeq = ++_oxdSearchSeq;
+
   setBtnLoad('btn-oxd-search', true, '🔍 Найти');
   try {
-    const d = await GET(`/oxidized/search?q=${encodeURIComponent(q)}`);
+    const d = await GET(`/oxidized/search?q=${encodeURIComponent(q)}`, {signal: ctrl.signal});
+    if(reqSeq !== _oxdSearchSeq || ctrl.signal.aborted) return;
+
     const tbody = document.getElementById('oxd-search-tbody');
     const res   = document.getElementById('oxd-search-results');
+    const meta  = document.getElementById('oxd-search-meta');
+    const rows  = d.results || [];
+    const total = d.total ?? rows.length;
 
-    if(!d.results?.length) {
+    if(meta) {
+      if(!rows.length) {
+        meta.textContent = '';
+        meta.classList.add('h');
+      } else if(d.truncated && total > rows.length) {
+        meta.textContent = `Показаны первые ${rows.length} из ${total} совпадений — уточните SN для полного списка`;
+        meta.style.color = 'var(--warn)';
+        meta.classList.remove('h');
+      } else {
+        meta.textContent = `Найдено: ${rows.length} ONU`;
+        meta.style.color = 'var(--txt3)';
+        meta.classList.remove('h');
+      }
+    }
+
+    if(!rows.length) {
       tbody.innerHTML = `<tr><td colspan="6"><div class="empty"><div class="ei">🔎</div>Не найдено в кэше Oxidized</div></td></tr>`;
       res.classList.remove('h');
       return;
     }
 
-    tbody.innerHTML = d.results.map(r => {
+    tbody.innerHTML = rows.map(r => {
       const inSettings = r.in_settings;
       // canonical_name = resolved OLT name via aliases; olt_name = Oxidized name
       const cname = r.canonical_name || r.olt_name;
@@ -5437,11 +5483,22 @@ async function oxdSearch() {
       </tr>`;
     }).join('');
     res.classList.remove('h');
-    toast(`Найдено ${d.total} ONU`, 'ok');
+    if(manual) {
+      toast(
+        d.truncated && total > rows.length
+          ? `Показаны ${rows.length} из ${total} ONU — уточните SN`
+          : `Найдено ${total} ONU`,
+        d.truncated ? 'warn' : 'ok',
+      );
+    }
   } catch(e) {
+    if(e?.name === 'AbortError' || ctrl.signal.aborted || reqSeq !== _oxdSearchSeq) return;
     toast('Ошибка: ' + e.message, 'err');
   } finally {
-    setBtnLoad('btn-oxd-search', false, '🔍 Найти');
+    if(reqSeq === _oxdSearchSeq) {
+      if(_oxdSearchCtrl === ctrl) _oxdSearchCtrl = null;
+      setBtnLoad('btn-oxd-search', false, '🔍 Найти');
+    }
   }
 }
 

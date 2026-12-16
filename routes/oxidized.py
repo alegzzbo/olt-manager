@@ -522,31 +522,66 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
         log.warning(f'Oxidized _sync_olts_from_nodes error: {e}')
 
 
+_SEARCH_DEFAULT_LIMIT = 200
+_SEARCH_MAX_LIMIT = 500
+
+
+def _escape_like(value: str, escape: str = '!') -> str:
+    """Escape SQL LIKE wildcard characters using the given escape character."""
+    return (value
+            .replace(escape, escape + escape)
+            .replace('%', escape + '%')
+            .replace('_', escape + '_'))
+
+
+def _parse_search_limit(raw_limit: str | None) -> int:
+    """Parse and clamp the Oxidized search page limit to [1, _SEARCH_MAX_LIMIT]."""
+    if raw_limit is None or raw_limit == '':
+        return _SEARCH_DEFAULT_LIMIT
+    try:
+        limit = int(raw_limit)
+    except (TypeError, ValueError):
+        return _SEARCH_DEFAULT_LIMIT
+    return max(1, min(limit, _SEARCH_MAX_LIMIT))
+
+
 @oxidized_bp.get('/search')
 @login_required
 def search():
     """
     Search ONU by SN (full or partial) in Oxidized cache.
-    Query: q=ZTEGC1025  (min 4 chars)
+    Query: q=ZTEGC1025  (min 4 chars), optional limit (default 200, max 500)
     Returns matching ONU with OLT info and link to diag.
     """
     q = request.args.get('q', '').strip().upper()
     if len(q) < 4:
         return jsonify({'error': 'Минимум 4 символа'}), 400
 
+    limit = _parse_search_limit(request.args.get('limit'))
+    like_pat = f'%{_escape_like(q)}%'
     settings = load_settings()
 
     try:
         with db_conn() as db:
             rows = fetchall(db,
-                'SELECT * FROM oxidized_cache WHERE sn LIKE ? ORDER BY olt_name, onu_iface',
-                (f'%{q}%',))
+                "SELECT * FROM oxidized_cache WHERE sn LIKE ? ESCAPE '!' "
+                'ORDER BY olt_name, onu_iface LIMIT ?',
+                (like_pat, limit))
+            if len(rows) >= limit:
+                total = int(fetchall(db,
+                    "SELECT COUNT(*) AS n FROM oxidized_cache WHERE sn LIKE ? ESCAPE '!'",
+                    (like_pat,))[0]['n'])
+            else:
+                total = len(rows)
 
+        olt_cache: dict[str, dict | None] = {}
         results = []
         for r in rows:
             d = dict(r)
             oxd_name = d['olt_name']  # name as stored in Oxidized
-            olt = _find_olt(oxd_name, settings)
+            if oxd_name not in olt_cache:
+                olt_cache[oxd_name] = _find_olt(oxd_name, settings)
+            olt = olt_cache[oxd_name]
             d['in_settings']  = olt is not None
             # Use canonical name from settings for diag/copy links
             d['canonical_name'] = olt['name'] if olt else oxd_name
@@ -554,7 +589,13 @@ def search():
                 d['olt_ip'] = olt.get('host', '')
             results.append(d)
 
-        return jsonify({'results': results, 'total': len(results), 'query': q})
+        return jsonify({
+            'results': results,
+            'total': total,
+            'limit': limit,
+            'truncated': total > len(results),
+            'query': q,
+        })
     except Exception as e:
         return jsonify({'error': str(e)}), 500
 

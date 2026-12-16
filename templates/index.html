@@ -1410,10 +1410,10 @@
           <label class="fl">Серийный номер (полный или часть, мин. 4 символа)</label>
           <div style="position:relative">
             <input class="fc" id="oxd-sn-q" placeholder="ZTEGC1025A2C или ZTEGC..."
-              onkeydown="if(event.key==='Enter')oxdSearch()"
+              onkeydown="if(event.key==='Enter'){event.preventDefault();oxdSearch()}"
               oninput="oxdSearchDebounced()"
               style="padding-right:24px">
-            <span onclick="gv2('oxd-sn-q','');document.getElementById('oxd-search-results').classList.add('h')"
+            <span onclick="gv2('oxd-sn-q','');oxdSearchDebounced()"
               style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px">✕</span>
           </div>
         </div>
@@ -1427,6 +1427,7 @@
       <div id="oxd-olt-list" style="max-height:360px;overflow-y:auto;padding:0 4px"></div>
     </div>
     <div class="card h" id="oxd-search-results">
+      <div class="h" id="oxd-search-meta" style="font-size:11px;color:var(--txt3);margin-bottom:8px"></div>
       <div class="tw"><table><thead><tr>
         <th>SN</th><th>OLT</th><th>ONU</th><th>Тип</th><th>Обновлено</th><th></th>
       </tr></thead>
