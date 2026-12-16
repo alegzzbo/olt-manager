@@ -4,7 +4,8 @@ body{font-family:var(--mono);background:var(--bg);color:var(--txt);min-height:10
 .shell{display:grid;grid-template-rows:52px 1fr;grid-template-columns:200px 1fr;height:100vh}
 /* HEADER */
 .hdr{grid-column:1/-1;background:var(--s1);border-bottom:1px solid var(--b1);display:flex;align-items:center;padding:0 18px;gap:12px}
-.logo{font-family:var(--disp);font-size:16px;font-weight:800;display:flex;align-items:center;gap:8px}
+.logo{font-family:var(--disp);font-size:16px;font-weight:800;display:flex;align-items:center;gap:8px;color:var(--txt);text-decoration:none;cursor:pointer;border-radius:6px;transition:opacity .15s}
+.logo:hover{opacity:.85}
 .logo-ic{width:24px;height:24px;background:linear-gradient(135deg,var(--acc),var(--acc2));border-radius:5px;display:flex;align-items:center;justify-content:center;font-size:12px}
 .hdr-r{margin-left:auto;display:flex;align-items:center;gap:10px;font-size:11px;color:var(--txt3)}
 .dot{width:6px;height:6px;border-radius:50%;background:var(--txt3);flex-shrink:0;transition:background .3s}
@@ -202,7 +203,7 @@ tr.sel td{background:rgba(79,142,247,.1);color:var(--txt)}
   .panel,.toast,.modal{animation:none}
   .dot.ld{animation:none}
   .sp{animation-duration:1.4s}
-  .ni,.btn,.stab,.fc,.sig-fill,.dot,.theme-sel{transition-duration:0s}
+  .logo,.ni,.btn,.stab,.fc,.sig-fill,.dot,.theme-sel{transition-duration:0s}
 }
 @media (forced-colors:active){
   .card,.modal,.toast,.tw,.btn,.fc{border:1px solid ButtonText}
