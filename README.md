@@ -14,15 +14,16 @@
 
 ## Что умеет
 
-- **BRAS** — найти сессию абонента по MAC/логину/IP, сбросить её, перейти к диагностике.
+- **BRAS** — найти сессию абонента по MAC/логину/IP, проверить трафик, сбросить сессию, перейти к диагностике (включая кликабельные ссылки из аварий и адресной книги).
 - **Диагностика ONU** — состояние, уровни сигнала, MAC-адреса, ETH-порты; перезагрузка, отключение, удаление; поиск по SN и по MAC; ссылка «Поделиться».
 - **Регистрация ONU** — выбрал серийник из списка, программа заполнила порт, тип, номер, VLAN; осталось нажать «Зарегистрировать».
 - **Unconfigured ONU** — список ONU, которые подключили к сети, но ещё не зарегистрировали (по всем OLT).
 - **Перенос ONU** с порта на порт, **журнал** всех регистраций и переносов.
 - **Мобильная страница монтажника** (`/installer`) — упрощённая регистрация обнаруженных ONU и замер сигнала с телефона для роли `installer`.
 - **Мониторинг соединений** (вкладка **«Статус OLT»**, `/monitor` перенаправляет на `/?module=mon`) — живой статус Telnet-пулов OLT и сессий BRAS, TCP/23 heartbeat и сброс пулов OLT.
-- **Аварии** из Alertmanager, **Rogue ONU**, **Oxidized**, адресная книга.
+- **Аварии** (Alertmanager + обогащение из VictoriaLogs/SNMP + RCA-группировка, фильтр абонентов и причина закрытия), **Rogue ONU**, **Oxidized** (поиск по SN и очистка дубликатов), адресная книга.
 - **REST API** для автоматизации и интеграций (например, с NetBox): поиск OLT по IP управления, список физических GPON-портов, состояния портов и ONU с меткой `X-Observed-At`, диагностика и регистрация одним полем (`sn`). Подробности — в [API.md](API.md).
+- **Выделенный сервис соединений (`OLT_CONNECTION_OWNER=service`)** — при необходимости все Telnet/SNMP/BRAS-сессии, фоновые пробы и воркеры аварий выносятся в `olt_connection_service.py` + `olt_event_bridge.py` + Redis, а Gunicorn/Flask работает через Unix-сокет RPC.
 
 ## Быстрый старт (для администратора)
 
@@ -32,6 +33,7 @@
 python3 -m venv venv
 venv/bin/pip install -r requirements.txt gunicorn
 cp config.py.example config.py        # пароли и ключи задайте через переменные окружения
+cp .env.example .env                  # параметры БД, секреты и режим Connection Service
 venv/bin/gunicorn -c gunicorn.conf.py 'app:create_app()'
 ```
 
@@ -41,12 +43,18 @@ venv/bin/gunicorn -c gunicorn.conf.py 'app:create_app()'
 ## Структура проекта
 
 ```
-app.py, auth.py, db.py, config.py(.example), gunicorn.conf.py
-connection_manager.py   # постоянные Telnet-соединения с OLT, фоновые проверки
-olt_driver.py           # команды для каждого вендора, перевод имён портов
-snmp.py, snmp_first.py  # быстрый опрос OLT по SNMP (с Telnet fallback)
+app.py, auth.py, db.py, config.py(.example), .env.example, gunicorn.conf.py
+connection_manager.py      # постоянные Telnet-соединения с OLT/BRAS, фоновые проверки
+olt_connection_service.py  # выделенный процесс-владелец соединений (Unix-socket RPC)
+olt_event_bridge.py        # мост Redis Streams -> Flask-SocketIO (при OLT_CONNECTION_OWNER=service)
+olt_service_ownership.py   # политика владения и маршрутизации RPC
+olt_rpc_*.py               # RPC-клиент, сервер и адаптеры для OLT/BRAS/диагностики/переноса
+olt_driver.py              # команды для каждого вендора, перевод имён портов
+snmp.py, snmp_first.py     # быстрый опрос OLT по SNMP (с Telnet fallback)
+incidents.py, incident_vlogs.py, incident_rca.py  # аварии, VictoriaLogs и RCA
 parsers.py, validators.py, olt_profiles.py
-routes/                 # страницы и API (diag, reg, copy_onu, api_v1, bras, monitor, ...)
-templates/, static/     # внешний вид (index.html, installer.html, login.html)
-docs/                   # документация
+routes/                    # страницы и API (diag, reg, copy_onu, api_v1, bras, monitor, ...)
+templates/, static/        # внешний вид (index.html, installer.html, login.html)
+deploy/                    # примеры systemd-юнитов (olt-man, olt-connection, olt-event-bridge)
+docs/                      # документация
 ```

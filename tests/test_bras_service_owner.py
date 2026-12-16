@@ -357,5 +357,99 @@ class MonitorAsyncProbeTargetKindTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[1].args, ("192.0.2.20", [{"kind": "bras"}]))
 
 
+class ApiV1BrasRpcTests(unittest.TestCase):
+    def test_api_v1_health_and_bras_routes_use_rpc_when_service_owns(self):
+        cfg = _base_settings()
+        cfg["api_keys"] = [{"key": "k_v1_bras", "role": "admin", "enabled": True}]
+        service_cm = Mock()
+        service_cm.bras_status.return_value = {"BRAS-1": True}
+        service_cm.bras_search.return_value = (
+            [{"username": "sub1", "bras": "BRAS-1", "interface": "ppp0.1"}],
+            [],
+        )
+        service_cm.bras_cmd.side_effect = (
+            lambda _n, cmd, _t=60: "12 packets input, 1200 bytes\n6 packets output, 600 bytes\n"
+            if "show interfaces" in cmd else "Cleared"
+        )
+
+        token = "v" * 40
+        with tempfile.TemporaryDirectory(prefix="tv1b_") as tmp:
+            sock_path = str(Path(tmp) / "rpc.sock")
+            stop_box: dict = {}
+            ready = threading.Event()
+
+            def run_server():
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                stop_ev = asyncio.Event()
+                stop_box["loop"] = loop
+                stop_box["stop"] = stop_ev
+                with patch("db.load_settings", return_value=cfg):
+                    handlers = ocs.build_handlers(service_cm)
+                srv = RpcServer(sock_path, token, handlers)
+                loop.run_until_complete(srv.start())
+                ready.set()
+                try:
+                    loop.run_until_complete(stop_ev.wait())
+                finally:
+                    loop.run_until_complete(srv.close())
+                    loop.close()
+
+            th = threading.Thread(target=run_server, daemon=True)
+            th.start()
+            self.assertTrue(ready.wait(timeout=5.0))
+            try:
+                env = {
+                    "OLT_CONNECTION_OWNER": "service",
+                    "OLT_CONNECTION_PROCESS": "flask",
+                    "OLT_RPC_SOCKET": sock_path,
+                    "OLT_RPC_TOKEN": token,
+                }
+                local_cm = Mock()
+                local_cm.bras_status.side_effect = AssertionError("Flask cm must not be used")
+                local_cm.bras_search.side_effect = AssertionError("Flask cm must not be used")
+                local_cm.bras_cmd.side_effect = AssertionError("Flask cm must not be used")
+                with patch.dict(os.environ, env, clear=False), \
+                     patch("routes.api_v1.cm", local_cm), \
+                     patch("db.load_settings", return_value=cfg), \
+                     patch("routes.api_v1.load_settings", return_value=cfg):
+                    flask_app = _make_app()
+                    client = flask_app.test_client()
+                    hdrs = {"X-API-Key": "k_v1_bras"}
+
+                    rh = client.get("/api/v1/health")
+                    self.assertEqual(rh.status_code, 200)
+                    self.assertEqual(rh.json["data"]["bras_connected"], {"BRAS-1": True})
+
+                    rs = client.get("/api/v1/bras/sessions?q=sub1", headers=hdrs)
+                    self.assertEqual(rs.status_code, 200)
+                    self.assertEqual(rs.json["count"], 1)
+
+                    rc = client.delete("/api/v1/bras/sessions/ppp0.1", json={"bras": "BRAS-1"}, headers=hdrs)
+                    self.assertEqual(rc.status_code, 200)
+                    self.assertEqual(rc.json["result"], "Cleared")
+
+                    rt = client.get("/api/v1/bras/traffic?bras=BRAS-1&interface=ppp0.1", headers=hdrs)
+                    self.assertEqual(rt.status_code, 200)
+                    self.assertEqual(rt.json["data"]["input_bytes"], 600)
+                    self.assertEqual(rt.json["data"]["output_bytes"], 1200)
+
+                    service_cm.bras_cmd.side_effect = None
+                    service_cm.bras_cmd.return_value = ""
+                    re = client.get("/api/v1/bras/traffic?bras=BRAS-1&interface=ppp0.1", headers=hdrs)
+                    self.assertEqual(re.status_code, 502)
+                    self.assertIn("Нет ответа от BRAS", re.json["error"])
+
+                dead_env = {**env, "OLT_RPC_SOCKET": str(Path(tmp) / "missing.sock")}
+                with patch.dict(os.environ, dead_env, clear=False), \
+                     patch("routes.api_v1.cm", local_cm):
+                    r_down = client.get("/api/v1/health")
+                    self.assertEqual(r_down.status_code, 503)
+                    self.assertIn("OLT Connection Service is unavailable", r_down.json["error"])
+            finally:
+                stop_box["loop"].call_soon_threadsafe(stop_box["stop"].set)
+                th.join(timeout=5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

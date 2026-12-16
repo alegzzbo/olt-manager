@@ -4,7 +4,7 @@
 
 ## Установка
 
-1. Распакуйте архив в `/opt/olt-man` и установите Python 3.11+, `python3-venv`, `unzip` и MariaDB (если используете MariaDB).
+1. Распакуйте архив в `/opt/olt-man` и установите Python 3.11+ (основная целевая версия — 3.14), `python3-venv`, `unzip`, MariaDB (если используете MariaDB) и `redis-server` (если включаете выделенный сервис соединений).
 2. Создайте системного пользователя и установите приложение:
 
 ```bash
@@ -36,7 +36,7 @@ openssl rand -hex 32
 
 Защитите файл окружения: `sudo chown olt-man:olt-man /opt/olt-man/.env && sudo chmod 640 /opt/olt-man/.env`.
 
-4. Проверьте `/opt/olt-man/olt-man.service`: он запускает один Gunicorn worker и загружает переменные из `/opt/olt-man/.env`. Если сайт обслуживается через HTTPS, добавьте `OLT_HTTPS=1` в `.env`. Затем установите и запустите службу:
+4. Проверьте `/opt/olt-man/olt-man.service`: он запускает один Gunicorn worker и загружает переменные из `/opt/olt-man/.env`. Для базовой установки (`OLT_CONNECTION_OWNER` не задан или `flask`) установите и запустите одну службу:
 
 ```bash
 sudo install -m 644 /opt/olt-man/olt-man.service /etc/systemd/system/olt-man.service
@@ -44,6 +44,14 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now olt-man
 sudo journalctl -u olt-man -f
 ```
+
+### Режим с выделенным Connection Service (`OLT_CONNECTION_OWNER=service`)
+
+Если все Telnet/SNMP/BRAS-сессии, TCP health-пробы и фоновые воркеры выносятся в отдельный процесс:
+
+1. Установите и запустите `redis-server`.
+2. В `/opt/olt-man/.env` задайте `OLT_CONNECTION_OWNER=service`, `OLT_ENABLE_SERVICE_MONITORS=1`, `OLT_RPC_SOCKET=/run/olt-connection/rpc.sock`, `OLT_CONNECTION_LOCK=/run/olt-connection/owner.lock`, случайный `OLT_RPC_TOKEN` (от 32 символов), `OLT_REDIS_STREAM_URL`, `OLT_SOCKETIO_REDIS_URL` (см. `.env.example`).
+3. Скопируйте и адаптируйте под путь/пользователя юниты из `deploy/olt-connection.service.example`, `deploy/olt-event-bridge.service.example` и `deploy/olt-man.service.example`. Запускайте в порядке: `olt-connection` (дождаться создания `/run/olt-connection/rpc.sock`) → `olt-event-bridge` → `olt-man`.
 
 Перед открытием доступа проверьте настройки сети, БД и пароли оборудования. На чистой установке задайте `OLT_INITIAL_ADMIN_PASSWORD` (12–1024 символа) в защищённом окружении сервиса. После первого запуска и входа удалите переменную и смените пароль. Существующие пользователи не изменяются.
 

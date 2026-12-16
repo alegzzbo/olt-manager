@@ -22,21 +22,28 @@ receivers:
 сверку сессий через VictoriaLogs.
 
 ## LogsQL (генерируются в incident_vlogs.py)
-```
-# Radius Stop на порту (circuit содержит алиас OLT и gpon-onu_1/5/3:N)
-"Acct-Status-Type":="Stop" "Agent-Circuit-Id":~"(?i)(OLT1|olt1\\-a).*gpon-onu_1/5/3:"
-# Причины разрыва
-... | stats by ("Acct-Terminate-Cause") count()
-# Start для сверки — то же с "Start"
-# Syslog OLT/коммутатора
-"hostname":in("OLT1","10.1.1.1") _msg:~"(?i)link.?down|dying.?gasp|\\blos\\b|sfp|power|reboot"
-```
-API: `POST /select/logsql/query` (`query`, `start`, `end`, `limit`).
 
-## Статусы
-active → partial (часть сессий поднялась) → recovered (≥ recovery_full_pct, авто).
-closed — вручную. merged — авария внутри мастера (RCA), закрывается вместе с ним.
-Теги причины: olt_unreachable, mass_dying_gasp, mass_los, power_outage, switch_down, uplink_down, olt_ports.
+По умолчанию используются структурированные поля VictoriaLogs (`incidents.py`, `DEFAULTS`):
+```
+# Radius Stop на порту (log_source:radius_accounting)
+log_source:radius_accounting circuit_node:* "status":="Stop" "circuit_node":~"(?i)^(OLT1|olt1\\-a)$" "circuit_port":in("1/5/3","gpon-olt_1/5/3")
+# Поля абонента: radius_user (логин), client_mac (MAC), circuit_llid (номер ONU -> gpon-onu_<port>:<llid>)
+# Start для сверки — то же с "status":="Start"
+# Syslog OLT/коммутатора
+log_source:network_equipment "host":in("OLT1","10.1.1.1") _msg:~"(?i)link.?down|dying.?gasp|\\blos\\b|sfp|power|reboot"
+```
+Legacy-режим по `Agent-Circuit-Id` (`"Acct-Status-Type":="Stop" "Agent-Circuit-Id":~...`) включается автоматически, если в настройках аварий очистить поле `vl_f_node`. Нетронутые старые дефолты из прежних версий автоматически обновляются на новую схему при чтении настроек (`normalize_vl_settings`).
+
+API: `POST /select/logsql/query` (`query`, `start`, `end`, `limit`, базовые учётные данные при заданных `vlogs_user`/`vlogs_password`).
+
+## Статусы, закрытие, уведомления и фоновый воркер
+- `active` → `partial` (часть сессий поднялась) → `recovered` (`≥ recovery_full_pct`, авто).
+- `closed` — вручную через UI (`POST /api/incidents/<id>/close` с необязательным `reason`; причина и автор сохраняются в `close_reason`/`closed_by` и показываются в карточке и в таблице **Архив**) либо автоматически по истечении `timeout` Alertmanager.
+- `merged` — авария внутри мастера (RCA), закрывается вместе с ним.
+- Теги причины: `olt_unreachable`, `mass_dying_gasp`, `mass_los`, `power_outage`, `switch_down`, `uplink_down`, `olt_ports`.
+- В карточке аварии поддерживаются фильтр абонентов (по логину, MAC, ONU и порту) и переход в **BRAS** по клику на логин/MAC.
+- Уведомления на странице (`incident_new` / `incident_update`) содержат OLT/порт/объект, число Stop и прогресс восстановления; клик по уведомлению открывает вкладку **Аварии** и нужную карточку.
+- Фоновый цикл сверки (`start_background()` в `incidents.py`) запускается только в процессе-владельце соединений (`olt-connection.service` при `OLT_CONNECTION_OWNER=service`). Записи в `incident_sessions`/`incident_logs`/`incidents` защищены от гонок `INSERT IGNORE`/`INSERT OR IGNORE` (с детерминированной сортировкой) и повтором транзакции при MariaDB deadlock `1213`.
 
 ## Аварии коммутаторов (их нет в OLTman)
 Алерт с label `switch` (или `device`) вместо `olt`; интерфейс — `ifname`/`interface`; IP — `ip`/`instance`

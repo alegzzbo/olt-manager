@@ -3670,14 +3670,20 @@ function termPrint(id,text,cls){
   el.appendChild(span);el.scrollTop=el.scrollHeight;
 }
 
-function toast(msg, type='ok', duration=4500, copyText=''){
+function toast(msg, type='ok', duration=4500, copyText='', opts=null){
   const el=document.createElement('div');
-  el.className=`toast ${type}`;
-  el.style.cursor = copyText ? 'pointer' : '';
-  el.title = copyText ? 'Нажмите чтобы скопировать' : '';
-  el.innerHTML=`<span>${{ok:'✅',err:'❌',warn:'⚠️'}[type]||'•'}</span><span>${E(msg)}</span>`;
-  if(copyText) {
-    el.onclick = () => { cpText(copyText); el.remove(); };
+  el.className=`toast ${type}${opts?.wide ? ' toast-wide' : ''}`;
+  const onClick = opts?.onClick || (copyText ? () => cpText(copyText) : null);
+  el.style.cursor = onClick ? 'pointer' : '';
+  el.title = opts?.title || (copyText ? 'Нажмите чтобы скопировать' : '');
+  const icon = document.createElement('span');
+  icon.textContent = {ok:'✅',err:'❌',warn:'⚠️'}[type] || '•';
+  const body = document.createElement('span');
+  body.style.whiteSpace = 'pre-line';
+  body.textContent = String(msg ?? '');
+  el.append(icon, body);
+  if(onClick) {
+    el.onclick = () => { try { onClick(); } finally { el.remove(); } };
   }
   document.getElementById('toasts').appendChild(el);
   setTimeout(()=>el.remove(), duration);
@@ -6767,27 +6773,88 @@ async function incNotifyToggle(cb){
   if(cb.checked) _bn('🔔 Уведомления включены', 'Аварии', {tag: 'test-inc'});
 }
 
+const _incSeenToast = new Set();
+function _incMarkSeen(key) {
+  if(!key) return false;
+  if(_incSeenToast.has(key)) return true;
+  _incSeenToast.add(key);
+  if(_incSeenToast.size > 200) {
+    const first = _incSeenToast.values().next().value;
+    _incSeenToast.delete(first);
+  }
+  return false;
+}
+
+function _incOpenFromToast(id) {
+  const navEl = document.querySelector(".ni[onclick*=\"nav('inc'\"]");
+  if(navEl) nav('inc', navEl);
+  incLoad();
+  if(id) incOpen(id);
+}
+
+function _incTargetText(d) {
+  if(!d) return '';
+  if(d.title) return String(d.title);
+  const parts = [d.olt, d.port].filter(Boolean);
+  if(parts.length) return (d.scope === 'switch' ? 'Коммутатор ' : '') + parts.join(' ');
+  const cached = _incList.find(x => x.id === d.id);
+  return cached?.title || [cached?.olt, cached?.port].filter(Boolean).join(' ') || '';
+}
+
 async function _incStatusNotify(d){
   if(!_incToastOn() || !d || (d.status !== 'recovered' && d.status !== 'partial')) return;
-  let title = d.title || (_incList.find(x => x.id === d.id)?.title) || '';
-  if(!title) {
-    try{ title = (await GET('/incidents/'+d.id)).title || ''; }catch(e){}
+  if(d._relay_event_id && _incMarkSeen('relay:' + d._relay_event_id)) return;
+  let info = d;
+  let target = _incTargetText(d);
+  if((!target || info.sessions_total == null) && d.id) {
+    try{
+      const fetched = await GET('/incidents/'+d.id);
+      if(fetched) info = {...d, ...fetched};
+      if(!target) target = _incTargetText(info);
+    }catch(e){}
   }
   const rec = d.status === 'recovered';
-  const head = (rec ? '✅ Авария #' : '🟡 Авария #') + d.id + (rec ? ' восстановлена' : ' восстанавливается');
-  toast(head + (title ? ' — ' + title : ''), rec ? 'ok' : 'warn', 10000);
-  if(_incNotifyOn()) _bn(head, title, {tag: 'incident-'+d.id+'-'+d.status,
-       onclick: () => { nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); }});
+  const head = 'Авария #' + d.id + (rec ? ' восстановлена' : ' восстанавливается') + (target ? ' — ' + target : '');
+  const lines = [head];
+  if(Number(info.sessions_total) > 0) {
+    const pct = Number(info.recovery_pct);
+    const pctTxt = Number.isFinite(pct) && pct >= 0 ? ` (${pct}%)` : '';
+    lines.push(`Сессии: ${info.sessions_recovered || 0}/${info.sessions_total}${pctTxt}`);
+  }
+  if(info.cause_note) lines.push(info.cause_note);
+  toast(lines.join('\n'), rec ? 'ok' : 'warn', 12000, '', {
+    wide: true,
+    title: 'Нажмите чтобы открыть аварию',
+    onClick: () => _incOpenFromToast(d.id),
+  });
+  if(_incNotifyOn()) _bn((rec ? '✅ ' : '🟡 ') + head, lines.slice(1).join('\n') || target, {
+    tag: 'incident-'+d.id+'-'+d.status,
+    onclick: () => _incOpenFromToast(d.id),
+  });
 }
 
 function _incNotify(d){
   _incScheduleLoad(300);
-  if(!_incToastOn()) return;
-  // Браузерное уведомление — всем подключённым пользователям (socket.io broadcast)
-  toast('🚨 '+d.text.replace(/\n/g,' · '), 'err', 20000);
-  if(_incNotifyOn()) _bn('🚨 Авария #'+d.id+' — '+(d.olt||'')+' '+(d.port||''), d.text,
+  if(!_incToastOn() || !d) return;
+  if(d._relay_event_id && _incMarkSeen('relay:' + d._relay_event_id)) return;
+  const target = _incTargetText(d);
+  const head = 'Авария #' + d.id + (target ? ' — ' + target : '');
+  const lines = [head];
+  if(d.cause_note) lines.push(d.cause_note);
+  else if(d.cause_tag) lines.push(_INC_TAG[d.cause_tag] || d.cause_tag);
+  const meta = [];
+  if(d.stops != null) meta.push('Stop: ' + d.stops);
+  if(d.started_at) meta.push(d.started_at);
+  if(meta.length) lines.push(meta.join(' · '));
+  else if(d.text) lines.push(String(d.text).replace(/^🚨\s*Авария\s*#\d+[^:\n]*:?\s*/u, '').replace(/\n+/g, ' · '));
+  toast(lines.join('\n'), 'err', 20000, '', {
+    wide: true,
+    title: 'Нажмите чтобы открыть аварию',
+    onClick: () => _incOpenFromToast(d.id),
+  });
+  if(_incNotifyOn()) _bn('🚨 ' + head, d.text || lines.slice(1).join('\n'),
       {tag: 'incident-'+d.id, sticky: true,
-       onclick: () => { nav('inc', document.querySelector("[onclick*=\"nav('inc'\"]")); incOpen(d.id); }});
+       onclick: () => _incOpenFromToast(d.id)});
 }
 
 function incTab(a){

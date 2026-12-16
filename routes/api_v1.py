@@ -308,12 +308,25 @@ def _olt_cmd(olt_name, commands, timeout=30):
 
 # ─── HEALTH ──────────────────────────────────────────────────────────────────
 
+def _bras_rpc_enabled():
+    return olt_rpc_route_enabled("OLT_RPC_ROUTING")
+
+
+def _bras_rpc():
+    from olt_rpc_adapter import OltReadOnlyRpcAdapter
+    return OltReadOnlyRpcAdapter()
+
+
 @api_v1.get('/health')
 def v1_health():
     """Health check — no auth required."""
+    try:
+        bras_connected = _bras_rpc().bras_status() if _bras_rpc_enabled() else cm.bras_status()
+    except Exception as e:
+        return _safe_err(e)
     return ok(data={
         'version': '1',
-        'bras_connected': cm.bras_status(),
+        'bras_connected': bras_connected,
         'time': datetime.datetime.now().isoformat(),
     })
 
@@ -331,11 +344,17 @@ def v1_bras_sessions():
     if not q:
         return err('q parameter required')
     try:
-        sessions, errors = cm.bras_search(q)
+        if _bras_rpc_enabled():
+            result = _bras_rpc().bras_search(q)
+            sessions, errors = result.get('sessions', []), result.get('errors', [])
+        else:
+            sessions, errors = cm.bras_search(q)
         olts_cfg = load_settings()['olts']
         for s in sessions:
             enrich_session(s, olts_cfg)
         return ok(data=sessions, errors=errors, count=len(sessions))
+    except ValueError as e:
+        return err(str(e))
     except Exception as e:
         return _safe_err(e)
 
@@ -353,7 +372,9 @@ def v1_bras_clear(interface):
     try:
         bras = safe_bras_name(bras, load_settings())
         interface = safe_bras_interface(interface)
-        out = cm.bras_cmd(bras, f'clear subscriber session identifier interface {interface}')
+        out = (_bras_rpc().bras_clear(bras, interface).get('result', '')
+               if _bras_rpc_enabled() else
+               cm.bras_cmd(bras, f'clear subscriber session identifier interface {interface}'))
         return ok(result=out or '')
     except ValueError as e:
         return err(str(e))
@@ -375,6 +396,12 @@ def v1_bras_traffic():
     try:
         bras = safe_bras_name(bras, load_settings())
         interface = safe_bras_interface(interface)
+        if _bras_rpc_enabled():
+            from olt_rpc_adapter import OltRpcOltUnreachable
+            try:
+                return ok(data=_bras_rpc().bras_traffic(bras, interface))
+            except OltRpcOltUnreachable as e:
+                return err(str(e), 502)
         from parsers import parse_traffic
         out = cm.bras_cmd(bras, f'show interfaces {interface}', 60)
         if not out:

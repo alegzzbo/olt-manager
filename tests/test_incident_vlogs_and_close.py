@@ -186,3 +186,99 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
             auth_codes = [client.get('/api/version', environ_base={'REMOTE_ADDR': '198.51.100.11'}).status_code
                           for _ in range(80)]
         self.assertNotIn(429, auth_codes)
+
+    def test_store_sessions_deduplicates_and_retries_mariadb_1213_deadlock(self):
+        cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.svc.ccs.ru', vlogs_user='oltman',
+                   vlogs_password='pw', notify_delay_sec=0)
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('incidents.threading.Thread'):
+            res = incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {
+                        'alertname': 'RadiusMassDisconnects',
+                        'severity': 'warning',
+                        'instance': 'OLT_Pokrov-1/2/7',
+                        'service': 'radius',
+                    },
+                    'annotations': {},
+                    'fingerprint': 'fp-deadlock',
+                }]
+            })
+        iid = res['created'][0]
+
+        stop_rows = [
+            {'_time': '2026-12-16T12:00:02Z', 'circuit_node': 'OLT_Pokrov', 'circuit_port': '1/2/7',
+             'circuit_llid': '9', 'radius_user': 'sub_z', 'client_mac': '00:11:22:33:44:99'},
+            {'_time': '2026-12-16T12:00:01Z', 'circuit_node': 'OLT_Pokrov', 'circuit_port': '1/2/7',
+             'circuit_llid': '2', 'radius_user': 'sub_a', 'client_mac': '00:11:22:33:44:22'},
+        ]
+        import db as dbmod
+        real_executemany = dbmod.executemany
+        attempts = {'n': 0}
+
+        def flaky_executemany(cn, sql, params_seq):
+            if 'incident_sessions' in sql and attempts['n'] == 0:
+                attempts['n'] += 1
+                raise RuntimeError(1213, 'Deadlock found when trying to get lock; try restarting transaction')
+            return real_executemany(cn, sql, params_seq)
+
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('incidents.load_settings', return_value={'olts': [{'name': 'OLT_Pokrov', 'host': '10.21.108.2', 'vendor': 'zte'}]}), \
+             patch('incidents.host_alive', return_value=True), \
+             patch('db.executemany', side_effect=flaky_executemany), \
+             patch('incident_vlogs.run_query', side_effect=lambda _c, q, *_a, **_kw: stop_rows if '"status":="Stop"' in q else []):
+            incidents.enrich(iid, force=True)
+            # Second overlapping enrichment must cleanly ignore duplicates
+            incidents.enrich(iid, force=True)
+
+        self.assertEqual(attempts['n'], 1)
+        detail = incidents.get_incident(iid)
+        self.assertEqual(detail['enrich_error'], '')
+        self.assertEqual(detail['sessions_total'], 2)
+        self.assertEqual({s['login'] for s in detail['sessions']}, {'sub_a', 'sub_z'})
+
+    def test_incident_socket_notifications_carry_olt_and_clickable_toast(self):
+        cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.svc.ccs.ru', vlogs_user='oltman',
+                   vlogs_password='pw', notify_delay_sec=0)
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('incidents.threading.Thread'):
+            res = incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {
+                        'alertname': 'RadiusMassDisconnects',
+                        'severity': 'warning',
+                        'instance': 'OLT_Pokrov-1/2/7',
+                        'service': 'radius',
+                    },
+                    'annotations': {},
+                    'fingerprint': 'fp-notify',
+                }]
+            })
+        iid = res['created'][0]
+
+        emitted = []
+        with patch('incidents._emit', side_effect=lambda ev, data: emitted.append((ev, dict(data)))), \
+             patch('incidents._send'):
+            incidents._notify_new(iid)
+            incidents._mark_recovered(iid, 'Alertmanager recovery')
+
+        ev_new, data_new = emitted[0]
+        self.assertEqual(ev_new, 'incident_new')
+        self.assertEqual(data_new['olt'], 'OLT_Pokrov')
+        self.assertEqual(data_new['port'], 'gpon-olt_1/2/7')
+        self.assertEqual(data_new['title'], 'OLT_Pokrov gpon-olt_1/2/7')
+
+        ev_upd, data_upd = emitted[1]
+        self.assertEqual(ev_upd, 'incident_update')
+        self.assertEqual(data_upd['status'], 'recovered')
+        self.assertEqual(data_upd['olt'], 'OLT_Pokrov')
+        self.assertEqual(data_upd['port'], 'gpon-olt_1/2/7')
+        self.assertEqual(data_upd['title'], 'OLT_Pokrov gpon-olt_1/2/7')
+
+        with open(os.path.join(_ROOT, 'static', 'js', 'main.js'), encoding='utf-8') as f:
+            js = f.read()
+        self.assertIn('function _incTargetText(', js)
+        self.assertIn('function _incOpenFromToast(', js)
+        self.assertIn('toast-wide', js)

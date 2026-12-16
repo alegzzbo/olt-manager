@@ -2,24 +2,30 @@
 
 ## 1. Установка
 
-Нужны: Python 3.11+, MariaDB (или SQLite для пробного запуска), сетевой доступ к OLT (Telnet и SNMP) и BRAS.
+Нужны: Python 3.11+ (целевая версия — 3.14), MariaDB (или SQLite для пробного запуска), Redis (для выделенного сервиса соединений), сетевой доступ к OLT (Telnet и SNMP) и BRAS.
 
 ```bash
 git clone <репозиторий> olt-man && cd olt-man
 python3 -m venv venv && venv/bin/pip install -r requirements.txt gunicorn
 cp config.py.example config.py
-cp .env.example .env                           # заполните секреты и параметры БД
-cp deploy/olt-man.service.example olt-man.service     # поправьте пути и пользователя
+cp .env.example .env                                   # заполните секреты и параметры БД
+cp deploy/olt-man.service.example olt-man.service      # поправьте пути и пользователя
 ```
 
-Запуск вручную: `venv/bin/gunicorn -c gunicorn.conf.py 'app:create_app()'` (порт 5000).
-Как служба: `sudo cp olt-man.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now olt-man`.
+Поддерживаются два режима работы:
 
-Воркер **только один** (`workers = 1` в `gunicorn.conf.py`): в нём живут постоянные Telnet-соединения с OLT. Не увеличивайте.
+1. **Один процесс (`OLT_CONNECTION_OWNER=flask`, по умолчанию):** всё работает внутри `olt-man.service`. В `gunicorn.conf.py` допускается **только один worker** (`workers = 1`), так как постоянные Telnet-пулы OLT, сессии BRAS и фоновые воркеры живут в памяти процесса.
+   - Запуск вручную: `venv/bin/gunicorn -c gunicorn.conf.py 'app:create_app()'` (порт 5000).
+   - Служба: `sudo cp olt-man.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now olt-man`.
+2. **Выделенный сервис соединений (`OLT_CONNECTION_OWNER=service`, рекомендуемый для продакшена):**
+   - [deploy/olt-connection.service.example](../deploy/olt-connection.service.example) (`olt_connection_service.py`, `OLT_CONNECTION_PROCESS=service`) — единственный владелец Telnet-пулов OLT, сессий BRAS, фонового TCP-мониторинга (`OLT_HEALTH`, `OLT_ENABLE_SERVICE_MONITORS=1`), опроса Unconfigured ONU и фонового воркера аварий; отвечает Flask по Unix-сокету RPC (`OLT_RPC_SOCKET`).
+   - [deploy/olt-event-bridge.service.example](../deploy/olt-event-bridge.service.example) (`olt_event_bridge.py`) — переносит события аварий и Uncfg из Redis Streams в Socket.IO через Redis Pub/Sub.
+   - [deploy/olt-man.service.example](../deploy/olt-man.service.example) (`OLT_CONNECTION_PROCESS=flask`) — обслуживает HTTP/UI и REST API, не открывая прямых Telnet/SNMP/BRAS-соединений (без локального fallback).
+   - Порядок запуска: `redis-server` → `olt-connection` (дождаться создания `/run/olt-connection/rpc.sock`) → `olt-event-bridge` → `olt-man`.
 
 ### Переменные окружения
 
-Секреты (пароли, ключи) не храните в коде и в репозитории — задавайте через окружение (`EnvironmentFile=/opt/olt-man/.env` в службе и файл `.env` на основе `.env.example` с правами `640` для пользователя службы; при ручном запуске приложение читает `.env` автоматически, а переменные окружения процесса имеют приоритет).
+Секреты (пароли, ключи) не храните в коде и в репозитории — задавайте через окружение (`EnvironmentFile=/opt/olt-man/.env` в службе и файл [.env.example](../.env.example) → `.env` с правами `640` для пользователя службы; при ручном запуске приложение читает `.env` автоматически, а переменные окружения процесса имеют приоритет).
 
 | Переменная | Назначение |
 |---|---|
@@ -38,7 +44,14 @@ cp deploy/olt-man.service.example olt-man.service     # поправьте пу�
 | `OLT_CORS_ORIGINS` | разрешённые источники для CORS (передаются и в Socket.IO) |
 | `OLT_WARMUP=0` | не открывать Telnet-соединения заранее после запуска |
 | `OLT_HEALTH=0` | отключить фоновый TCP/23 heartbeat для OLT/BRAS (по умолчанию `1`: проверка каждые 10 с, пометка `dead` после 2 неудач) |
+| `OLT_INITIAL_ADMIN_PASSWORD` | начальный пароль `admin` при первом запуске с пустой таблицей пользователей (12–1024 символа; после входа удалите) |
 | `OLT_DEBUG` | показывать подробности ошибок в ответах API (только для отладки) |
+| `OLT_CONNECTION_OWNER` | `flask` (по умолчанию) или `service` — передача владения OLT/BRAS/Uncfg/авариями в `olt-connection.service` |
+| `OLT_CONNECTION_PROCESS` | роль процесса (`flask` в `olt-man.service`, `service` в `olt-connection.service`) |
+| `OLT_ENABLE_SERVICE_MONITORS=1` | разрешить запуск OLT/BRAS health-check и Uncfg-поллинга внутри `olt-connection.service` |
+| `OLT_RPC_SOCKET`, `OLT_CONNECTION_LOCK`, `OLT_RPC_TOKEN` | Unix-сокет RPC (`/run/olt-connection/rpc.sock`), lock-файл и общий токен ≥ 32 символов |
+| `OLT_REDIS_STREAM_URL`, `OLT_REDIS_EVENT_STREAM` | URL Redis и имя stream для событий (`redis://127.0.0.1:6379/2`, `olt:events:v1`) |
+| `OLT_SOCKETIO_REDIS_URL`, `OLT_SOCKETIO_CHANNEL` | очередь Redis для Flask-SocketIO (`redis://127.0.0.1:6379/1`, `olt-manager`) |
 
 ## 2. Первая настройка (в браузере)
 
@@ -103,7 +116,7 @@ API-вызовы для него закрыты (на сервере, а не т
 
 ## 3b. Мониторинг соединений («Статус OLT» / `/monitor`) и heartbeat
 
-Вкладка **Статус OLT** (доступна пользователям с ролями `admin` и `user`; адрес `/monitor` перенаправляет на `/?module=mon`, а `installer` перенаправляется на `/installer`) показывает состояние постоянных Telnet-соединений с OLT и BRAS:
+Вкладка **Статус OLT** (доступна пользователям с ролями `admin` и `user`; адрес `/monitor` перенаправляет на `/?module=mon`, а `installer` перенаправляется на `/installer`) показывает состояние постоянных Telnet-соединений с OLT и BRAS (в режиме `OLT_CONNECTION_OWNER=service` снимок и пробы приходят по RPC от `olt-connection.service`):
 
 - **Статус и ошибки:** `OK`, `Частично N/M`, `Нет соединения`, `TCP недоступен`, `DEAD` (устройство не отвечает на TCP/23 heartbeat), `Не проверялись` / `Не инициализирован` (пул не запускался), а также простой и время последнего успешного входа.
 - **Фильтрация и автообновление:** поиск по имени/IP, включённый по умолчанию фильтр **«только проблемные»**, автообновление раз в 15 секунд, опция **TCP/23 проверка** (`GET /api/monitor/connections?probe=1`) и браузерные уведомления.
@@ -113,8 +126,9 @@ API-вызовы для него закрыты (на сервере, а не т
 ## 4. Обновление
 
 - **Статика и шаблоны** (`static/*`, `templates/*`): замените файлы и обновите страницу. Версия статики вычисляется по содержимому файла.
-- **Python-код**: `sudo systemctl reload olt-man` (посылает gunicorn сигнал HUP, воркер заменяется без остановки). Telnet-соединения пересоздаются и заранее открываются заново (в журнале `OLT pools warmed up`). Не делайте reload во время массовых операций, например переноса ONU (запросы дольше 30 секунд прервутся).
-- Для обновления из ZIP распакуйте архив в отдельный каталог. Перенесите исходники, шаблоны и статику в каталог приложения. Сохраните конфигурацию, файл окружения службы и базу данных. Если изменились зависимости, установите их из `requirements-deploy.txt` в окружение приложения.
+- **Python-код в однопроцессном режиме (`OLT_CONNECTION_OWNER=flask`)**: `sudo systemctl reload olt-man` (посылает gunicorn сигнал HUP, воркер заменяется без остановки). Telnet-соединения пересоздаются и заранее открываются заново (в журнале `OLT pools warmed up`). Не делайте reload во время массовых операций, например переноса ONU (запросы дольше 30 секунд прервутся).
+- **Python-код с выделенным сервисом соединений (`OLT_CONNECTION_OWNER=service`)**: `reload olt-man` перезагружает только веб-приложение; при правках в `connection_manager.py`, `olt_connection_service.py`, `incidents.py` или `olt_rpc_*.py` перезапускайте службы в безопасном окне командой `sudo systemctl restart olt-connection olt-event-bridge olt-man` (в юните `olt-connection.service` должен быть задан `TimeoutStopSec=210`, чтобы все пулы успели корректно закрыться без `SIGKILL`).
+- Для обновления из ZIP распакуйте архив в отдельный каталог. Перенесите исходники, шаблоны и статику в каталог приложения. Сохраните конфигурацию, `.env` и базу данных. Если изменились зависимости, установите их из `requirements-deploy.txt` в окружение приложения.
 
 ## 5. ZTE C620/C600
 
@@ -136,8 +150,9 @@ API-вызовы для него закрыты (на сервере, а не т
 
 | Симптом | Где смотреть |
 |---|---|
-| Любая ошибка | `journalctl -u olt-man -n 200` |
-| OLT зависает или отваливается по Telnet | `/monitor` — проверить состояние пула, ошибки и при необходимости сбросить пул (`admin`) |
+| Любая ошибка | `journalctl -u olt-man -u olt-connection -u olt-event-bridge -n 200` |
+| `OLT Connection Service is unavailable` (`503`) | Проверить статус `olt-connection.service`, наличие `/run/olt-connection/rpc.sock` и совпадение `OLT_RPC_TOKEN` в `.env` |
+| OLT/BRAS зависает или отваливается по Telnet | `/monitor` — проверить состояние пула, ошибки и при необходимости сбросить пул OLT (`admin`) или переподключить BRAS (**BRAS → Переподключить**) |
 | Webhook Alertmanager отвечает 403 | 403 даёт не приложение, а nginx/WAF перед ним. Приложение без ключа отвечает 401. Проверьте `allow/deny`, basic auth и правила WAF для `/webhook/` |
 | Импорт Telegram: 413 | Лимит даёт nginx (по умолчанию 1 МБ), не приложение (там 256 МБ). В `server`/`location /api/address/import` задайте `client_max_body_size 256m;` и `proxy_read_timeout 600s;`, затем `nginx -s reload` |
 | Команда на C320 «Invalid input» | см. раздел 5 |

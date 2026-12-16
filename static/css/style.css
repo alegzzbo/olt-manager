@@ -99,6 +99,7 @@ tr.sel td{background:rgba(79,142,247,.1);color:var(--txt)}
 /* TOASTS */
 #toasts{position:fixed;bottom:18px;right:18px;display:flex;flex-direction:column;gap:5px;z-index:9999}
 .toast{background:var(--s2);border:1px solid var(--b1);border-radius:8px;padding:9px 13px;font-size:11px;max-width:300px;animation:fi .2s ease;display:flex;align-items:flex-start;gap:7px}
+.toast.toast-wide{max-width:420px;line-height:1.45}
 .toast.ok{border-left:3px solid var(--ok)}.toast.err{border-left:3px solid var(--err)}.toast.warn{border-left:3px solid var(--warn)}
 /* MODAL */
 .mbk{position:fixed;inset:0;background:rgba(0,0,0,.7);z-index:1000;display:flex;align-items:center;justify-content:center;backdrop-filter:blur(2px)}
