@@ -160,6 +160,9 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertIn('id="inc-sess-filter"', js)
         self.assertIn('_incRenderSessions()', js)
         self.assertIn('_incScheduleLoad(', js)
+        self.assertIn('function _brasLink(', js)
+        self.assertIn('addrGoToBras(', js)
+        self.assertIn('?module=bras&q=', js)
 
     def test_authenticated_api_rate_limit_allows_bursts_beyond_anon_quota(self):
         import app as appmod

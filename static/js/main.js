@@ -6328,7 +6328,7 @@ function _renderAddrTable(rows) {
     const editBtn = `<button class="btn bg bsm bic" title="Редактировать" onclick="addrEditOpen(this)" data-sn="${E(r.sn)}" data-login="${E(r.login)}" data-addr="${E(r.address)}">✏️</button>`;
     return `<tr>
       <td class="mono">${E(r.sn)}</td>
-      <td>${E(r.login)}</td>
+      <td>${r.login ? _brasLink(r.login) : ''}</td>
       <td>${E(r.address)}</td>
       <td style="white-space:nowrap">${brasBtn} ${oxdBtn} ${editBtn}</td>
     </tr>`;
@@ -6388,9 +6388,18 @@ async function addrEditDelete() {
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
 }
 
+function _brasLink(q, label, style = 'color:var(--acc);font-weight:700') {
+  const val = String(q || '').trim();
+  if(!val) return E(label ?? '');
+  const href = `/?module=bras&q=${encodeURIComponent(val)}`;
+  return `<a class="bras-link" href="${E(href)}" title="Проверить сессию на BRAS"` +
+    ` onclick="event.preventDefault();event.stopPropagation();addrGoToBras('${EA(val)}')" style="${style}">${E(label ?? val)}</a>`;
+}
+
 function addrGoToBras(login) {
   nav('bras', document.querySelector('.ni[onclick*="bras"]'));
-  document.getElementById('bq').value = login;
+  const el = document.getElementById('bq');
+  if(el) el.value = login;
   brasSearch();
 }
 
@@ -6448,7 +6457,7 @@ function addrSearch(q) {
                 data-sn="${E(r.sn)}" data-login="${E(r.login)}" data-addr="${E(r.address)}">✏️</button>`;
               return `<tr>
                 <td class="mono">${E(r.sn)}</td>
-                <td>${E(r.login)}</td>
+                <td>${r.login ? _brasLink(r.login) : ''}</td>
                 <td>${E(r.address)}</td>
                 <td style="white-space:nowrap">${brasBtn} ${oxdBtn} ${editBtn}</td>
               </tr>`;
@@ -6876,7 +6885,14 @@ function _incRenderSessions() {
   }
   const off = filtered.filter(x => !x.recovered);
   const on = filtered.filter(x => x.recovered);
-  const row = x => `<tr><td><b>${E(x.login||x.mac)}</b>${x.login && x.mac ? ` <span style="font-size:10px;color:var(--txt3)">${E(x.mac)}</span>` : ''}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td><td>${E(x.stopped_at)}</td><td>${E(x.started_at||'')}</td></tr>`;
+  const row = x => {
+    const main = x.login || x.mac || '';
+    const mainHtml = main ? _brasLink(main, main) : '—';
+    const macHtml = (x.login && x.mac)
+      ? ` ${_brasLink(x.mac, x.mac, 'font-size:10px;color:var(--txt3)')}`
+      : '';
+    return `<tr><td>${mainHtml}${macHtml}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td><td>${E(x.stopped_at)}</td><td>${E(x.started_at||'')}</td></tr>`;
+  };
   if(!filtered.length) {
     wrap.innerHTML = `<div style="margin-top:8px;font-size:11px;color:var(--txt3)">По фильтру «${E(q)}» абоненты не найдены</div>`;
     return;

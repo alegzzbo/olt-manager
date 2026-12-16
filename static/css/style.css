@@ -212,3 +212,5 @@ tr.sel td{background:rgba(79,142,247,.1);color:var(--txt)}
 
 /* Signal atten inline label */
 .sig-atten{font-size:9px;padding-left:6px;white-space:nowrap;align-self:center}
+.bras-link{text-decoration:none;border-radius:3px}
+.bras-link:hover{text-decoration:underline}
