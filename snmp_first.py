@@ -6,7 +6,7 @@ timeout, empty answer) — the caller then runs the Telnet command as before.
 """
 from __future__ import annotations
 import logging
-from read_singleflight import read_once
+from olt_service.singleflight import read_once
 
 log = logging.getLogger(__name__)
 

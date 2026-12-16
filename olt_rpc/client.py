@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 
-from olt_rpc_protocol import MAX_FRAME_BYTES, RpcProtocolError, decode_message, encode_message
+from olt_rpc.protocol import MAX_FRAME_BYTES, RpcProtocolError, decode_message, encode_message
 
 
 class RpcError(RuntimeError):

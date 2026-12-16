@@ -1,5 +1,5 @@
 """ONU diagnostics routes — /api/diag/"""
-from olt_service_ownership import olt_rpc_route_enabled
+from olt_service.ownership import olt_rpc_route_enabled
 import os
 import re
 import logging
@@ -82,7 +82,7 @@ def _onu_parts(onu_addr: str):
 
 def _diag_rpc_error(exc: Exception, *, fallback_msg: str | None = None):
     """Map typed OLT RPC errors without masking missing ONUs as service outages."""
-    from olt_rpc_adapter import OltRpcBadRequest, OltRpcNotFound, OltRpcOltUnreachable
+    from olt_rpc.adapter import OltRpcBadRequest, OltRpcNotFound, OltRpcOltUnreachable
     if isinstance(exc, OltRpcNotFound):
         return jsonify({'error': str(exc)}), 404
     if isinstance(exc, (OltRpcBadRequest, ValueError)):
@@ -112,7 +112,7 @@ def onu():
     port_path, onu_id, olt_port = _onu_parts(onu_addr)
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter(timeout=60.0).onu_aggregate(olt_name, onu_addr))
         except Exception as e:
             return _diag_rpc_error(e)
@@ -185,7 +185,7 @@ def signal_poll():
         return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter().signal_poll(olt_name, onu_addr))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
@@ -241,7 +241,7 @@ def port_delete_onu():
             return jsonify({'error': 'invalid operation_id'}), 400
         user = get_current_user()
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=90.0).onu_delete({
                 'olt': olt_name, 'olt_port': olt_port,
                 'onu_nums': [] if clear_all else onu_nums,
@@ -350,7 +350,7 @@ def port_state():
         return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=45.0).port_state(olt_name, olt_port)
             return jsonify({'states': result.get('states', [])})
         except ValueError as exc:
@@ -379,7 +379,7 @@ def port_signals():
         return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=45.0).port_signals(olt_name, olt_port)
             return jsonify({'entries': result.get('entries', []),
                             'source': result.get('source', '')})
@@ -446,7 +446,7 @@ def port_action():
                 r'[A-Za-z0-9][A-Za-z0-9_.:-]{7,95}', operation_id):
             return jsonify({'error': 'invalid operation_id'}), 400
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=120.0).onu_flap({
                 'olt': olt_name, 'onu_addr': onu_addr, 'ports': ports,
                 'user': user, 'operation_id': operation_id,
@@ -475,7 +475,7 @@ def port_action():
                 r'[A-Za-z0-9][A-Za-z0-9_.:-]{7,95}', operation_id):
             return jsonify({'error': 'invalid operation_id'}), 400
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=90.0).onu_action({
                 'olt': olt_name, 'onu_addr': onu_addr, 'action': action,
                 'user': user, 'operation_id': operation_id,
@@ -627,7 +627,7 @@ def onu_interface():
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=30.0).onu_interface(olt_name, onu_addr)
             raw = result.get('raw', '')
             return jsonify({'raw': raw, 'stats': _parse_interface_stats(raw)})
@@ -660,7 +660,7 @@ def port_interface():
         return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=30.0).port_interface(olt_name, olt_port)
             raw = result.get('raw', '')
             return jsonify({'raw': raw, 'stats': _parse_interface_stats(raw, port=True),
@@ -710,7 +710,7 @@ def onu_config():
         return jsonify({'error': 'Некорректный vport_idx (ожидается 1..64)'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter().onu_config(olt_name, onu_addr, vport_idx))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
@@ -747,7 +747,7 @@ def iface_config():
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter().iface_config(olt_name, onu_addr))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
@@ -808,7 +808,7 @@ def apply_cfg():
 
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=120.0).apply_cfg({
                 "olt": olt_name, "onu": onu_addr,
                 "iface_cmds": "\n".join(iface_lines),
@@ -883,7 +883,7 @@ def olt_clock():
     olt_name = d.get('olt'); action = d.get('action', 'show')
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter().olt_clock(olt_name, action))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
@@ -915,7 +915,7 @@ def olt_uptime():
     olt_name = d.get('olt')
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter().olt_uptime(olt_name))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
@@ -953,7 +953,7 @@ def olt_signals_all():
     olt_name = d.get('olt')
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter(timeout=90.0).olt_signals_all(olt_name))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
@@ -1081,7 +1081,7 @@ def port_state_time():
         return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=180.0).port_state_time(
                 olt_name, olt_port, idx_list)
             return jsonify(result)
@@ -1200,7 +1200,7 @@ def olt_state_all():
         if not olt_name:
             return jsonify({'error': 'olt required'}), 400
         if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=90.0).state_all(olt_name)
             states = result.get('states', [])
         else:
@@ -1228,7 +1228,7 @@ def olt_state_time():
         return jsonify({'times': {}})
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter(timeout=180.0).olt_state_time(
                 olt_name, idx_list))
         except ValueError as exc:
@@ -1288,7 +1288,7 @@ def search_by_sn():
         return jsonify({'error': str(e)}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_SEARCH"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=30.0).search_by_sn(olt_name, sn)
             return jsonify({'found': result.get('found', []), 'raw': result.get('raw', '')})
         except ValueError as exc:
@@ -1319,7 +1319,7 @@ def search_by_mac():
         return jsonify({'error': 'bad mac: нужно 12 hex-символов'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_SEARCH"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=75.0).search_by_mac(olt_name, mac)
             return jsonify({'found': result.get('found', []),
                             'rows': result.get('rows', []),
@@ -1354,7 +1354,7 @@ def card_signal():
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=30.0).optical(olt_name, onu_addr)
             return jsonify({'signals': result.get('signals', {}),
                             'raw_signal': '', 'source': result.get('source', 'rpc')})
@@ -1384,7 +1384,7 @@ def card_mac():
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=30.0).mac(olt_name, onu_addr)
             return jsonify({'macs': result.get('macs', []),
                             'source': result.get('source', 'rpc')})
@@ -1435,7 +1435,7 @@ def card_eth():
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=30.0).eth(olt_name, onu_addr)
             return jsonify({'eth_ifaces': result.get('eth_ifaces', [])})
         except ValueError as exc:
@@ -1461,7 +1461,7 @@ def card_info():
     from parsers import onu_status_from_history
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=60.0).detail(olt_name, onu_addr)
             status = onu_status_from_history(result.get('history', []),
                                              result.get('info', {}))
@@ -1471,7 +1471,7 @@ def card_info():
                             'onu_status': status.get('status', 'unknown'),
                             'last_change': status.get('last_change', '')})
         except Exception as exc:
-            from olt_rpc_adapter import OltRpcBadRequest, OltRpcNotFound, OltRpcOltUnreachable
+            from olt_rpc.adapter import OltRpcBadRequest, OltRpcNotFound, OltRpcOltUnreachable
             if not isinstance(exc, (OltRpcNotFound, OltRpcBadRequest, ValueError, OltRpcOltUnreachable)):
                 log.exception("ONU card info RPC failed")
             return _diag_rpc_error(exc, fallback_msg='OLT service unavailable')
@@ -1499,7 +1499,7 @@ def snmp_sysinfo():
     olt_name = d.get('olt', '')
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter().snmp_sysinfo(olt_name))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
@@ -1524,7 +1524,7 @@ def snmp_interfaces():
     olt_name = d.get('olt', '')
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             interval = max(3.0, min(30.0, float(d.get('interval', 5))))
             return jsonify(OltReadOnlyRpcAdapter(timeout=90.0).snmp_interfaces(olt_name, interval))
         except Exception as e:
@@ -1556,7 +1556,7 @@ def snmp_walk_debug():
         return jsonify({'error': 'oid required'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter(timeout=60.0).snmp_walk_debug(olt_name, oid))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
@@ -1567,7 +1567,7 @@ def snmp_walk_debug():
     try:
         # This debug endpoint constructs SnmpSession directly instead of using
         # snmp._session(); enforce the same owner boundary explicitly.
-        from olt_service_ownership import assert_flask_direct_olt_access_allowed
+        from olt_service.ownership import assert_flask_direct_olt_access_allowed
         assert_flask_direct_olt_access_allowed()
         cfg = get_olt_config(olt_name)
         community = cfg.get('community', '')

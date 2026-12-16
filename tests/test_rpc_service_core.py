@@ -48,9 +48,9 @@ import asyncio
 import os
 import tempfile
 import unittest
-from olt_rpc_client import RpcClient, RpcError
-from olt_rpc_server import RpcServer
-from olt_service_ownership import (
+from olt_rpc.client import RpcClient, RpcError
+from olt_rpc.server import RpcServer
+from olt_service.ownership import (
     flask_owns_olt_connections,
     flask_olt_health_enabled,
     flask_olt_rogue_timer_enabled,
@@ -60,7 +60,7 @@ import threading
 import time
 from connection_manager import ConnectionManager
 from unittest.mock import Mock, patch
-from olt_redis_events import RedisStreamEventRelay
+from olt_service.redis_events import RedisStreamEventRelay
 from olt_event_bridge import EventBridge
 import contextlib
 import json
@@ -560,13 +560,13 @@ class _DbShim:
 
 class CrashRestartAcceptanceTests(unittest.TestCase):
     def test_owner_lock_is_released_after_abrupt_process_exit(self):
-        from olt_connection_service_lock import OwnershipLock
+        from olt_service.lock import OwnershipLock
 
         with tempfile.TemporaryDirectory() as td:
             lock_path = str(Path(td) / "owner.lock")
             code = textwrap.dedent("""
                 import sys, time
-                from olt_connection_service_lock import OwnershipLock
+                from olt_service.lock import OwnershipLock
                 lock = OwnershipLock(sys.argv[1])
                 lock.acquire()
                 print("READY", flush=True)
@@ -611,8 +611,8 @@ class CrashRestartAcceptanceTests(unittest.TestCase):
 
         try:
             with patch.dict(sys.modules, {"db": db_module}):
-                from olt_operation_journal import OperationJournal
-                from olt_rpc_operations import OperationLedger
+                from olt_service.operation_journal import OperationJournal
+                from olt_rpc.operations import OperationLedger
 
                 journal_before_crash = OperationJournal()
                 payload = {"serial": "ABC123", "target": "gpon-olt_1/1/1"}

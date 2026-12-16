@@ -49,7 +49,7 @@ class SubmitBgFactoryRegressionTests(unittest.TestCase):
 
 class RpcRegCheckReplaceTests(unittest.TestCase):
     def test_check_replace_parses_newlines_and_vlan_regexes(self):
-        from olt_rpc_reg import _check_replace_sync
+        from olt_rpc.reg import _check_replace_sync
 
         cfg = {"vendor": "zte", "prompt": "#"}
         by_sn = "gpon-onu_1/1/1:7"
@@ -72,7 +72,7 @@ class RpcRegCheckReplaceTests(unittest.TestCase):
         self.assertFalse(res["vlan_match"])
 
     def test_check_replace_c620_joins_sections_with_real_newline(self):
-        from olt_rpc_reg import _check_replace_sync
+        from olt_rpc.reg import _check_replace_sync
 
         cfg = {
             "vendor": "zte_c620",
@@ -97,8 +97,8 @@ class RpcRegCheckReplaceTests(unittest.TestCase):
 
 class RpcTimeoutAndParityTests(unittest.TestCase):
     def test_protocol_and_client_accept_extended_timeouts_up_to_900(self):
-        from olt_rpc_client import RpcClient
-        from olt_rpc_protocol import RpcProtocolError, validate_request
+        from olt_rpc.client import RpcClient
+        from olt_rpc.protocol import RpcProtocolError, validate_request
 
         client = RpcClient("/tmp/nonexistent.sock", "t" * 32, timeout=600.0)
         self.assertEqual(client.timeout, 600.0)
@@ -113,8 +113,8 @@ class RpcTimeoutAndParityTests(unittest.TestCase):
                 validate_request({**base, "timeout": bad})
 
     def test_onu_read_port_timeout_600_works_over_real_rpc(self):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
-        from olt_rpc_server import RpcServer
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.server import RpcServer
 
         async def run():
             with tempfile.TemporaryDirectory() as td:
@@ -142,14 +142,14 @@ class RpcTimeoutAndParityTests(unittest.TestCase):
 
     def test_allowed_methods_match_build_handlers_exactly(self):
         from olt_connection_service import build_handlers
-        from olt_rpc_server import ALLOWED_METHODS
+        from olt_rpc.server import ALLOWED_METHODS
 
         handlers = set(build_handlers(SimpleNamespace()))
         self.assertEqual(handlers, set(ALLOWED_METHODS))
 
     def test_reg_route_maps_rpc_bad_request_to_400(self):
         import os
-        from olt_rpc_adapter import OltRpcBadRequest
+        from olt_rpc.adapter import OltRpcBadRequest
         from routes.reg import reg_bp
 
         app = Flask(__name__)
@@ -161,7 +161,7 @@ class RpcTimeoutAndParityTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_register",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_register",
                   side_effect=OltRpcBadRequest("bad registration input")),
         ):
             resp = client.post("/api/reg/register", json={

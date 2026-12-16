@@ -9,7 +9,7 @@ import stat
 from pathlib import Path
 from typing import Awaitable, Callable
 
-from olt_rpc_protocol import (MAX_FRAME_BYTES, RpcProtocolError, decode_message,
+from olt_rpc.protocol import (MAX_FRAME_BYTES, RpcProtocolError, decode_message,
                               encode_message, make_response, validate_request)
 
 # Public RPC surface is deliberately narrow. The service owner supplies handlers;

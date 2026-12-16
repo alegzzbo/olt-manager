@@ -1,5 +1,5 @@
 """ONU copy/migration routes — /api/copy/"""
-from olt_service_ownership import olt_rpc_route_enabled
+from olt_service.ownership import olt_rpc_route_enabled
 import re
 import os
 import logging
@@ -315,7 +315,7 @@ def read_by_sn(data):
     import os
     if olt_rpc_route_enabled("OLT_RPC_COPY_READ"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=180.0).onu_read_by_sn(
                 olt_name, sns, force_iface)
             if not isinstance(result, dict) or not all(
@@ -415,7 +415,7 @@ def read():
         def _rpc_read_port():
             room = f"user:{user}" if user else "no-recipient"
             try:
-                from olt_rpc_adapter import OltReadOnlyRpcAdapter
+                from olt_rpc.adapter import OltReadOnlyRpcAdapter
                 result = OltReadOnlyRpcAdapter(timeout=600.0).onu_read_port(
                     olt_name, olt_port, phase_filter, user=user or "", task_id=task_id)
                 if not isinstance(result, dict):
@@ -639,7 +639,7 @@ def write(data):
     # validated business data; it never sends CLI command arrays over RPC.
     if olt_rpc_route_enabled("OLT_RPC_COPY_WRITE"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             user = get_current_user()
             if not isinstance(user, str) or not user or user in ("unknown", "system"):
                 return jsonify({"error": "Authenticated operator identity is required"}), 403
@@ -1149,7 +1149,7 @@ def read_port_oxidized():
     # never open a second OLT session from the Flask/Gunicorn process.
     if olt_rpc_route_enabled("OLT_RPC_COPY_READ_PORT_OXIDIZED"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=150.0).onu_read_port_oxidized(
                 olt_name, olt_port, phase_filter)
             if (not isinstance(result, dict)
@@ -1172,7 +1172,7 @@ def read_port_oxidized():
     import os
     if olt_rpc_route_enabled("OLT_RPC_COPY_READ_PORT"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             metadata = OltReadOnlyRpcAdapter(timeout=90.0).onu_copy_discover_oxidized_port(
                 olt_name, olt_port, phase_filter)
             if not isinstance(metadata, dict) or not all(

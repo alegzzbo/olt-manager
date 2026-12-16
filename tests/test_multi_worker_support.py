@@ -19,9 +19,9 @@ import db
 import olt_connection_service as ocs
 import olt_driver
 import socket_access
-from olt_rpc_adapter import OltReadOnlyRpcAdapter
-from olt_rpc_server import ALLOWED_METHODS, RpcServer
-from olt_service_ownership import assert_multiworker_configuration_valid, configured_gunicorn_workers
+from olt_rpc.adapter import OltReadOnlyRpcAdapter
+from olt_rpc.server import ALLOWED_METHODS, RpcServer
+from olt_service.ownership import assert_multiworker_configuration_valid, configured_gunicorn_workers
 
 
 class _FakeRedis:
@@ -374,7 +374,7 @@ class OxidizedTimerServiceOwnershipTests(unittest.TestCase):
              patch("routes.settings.save_settings"), \
              patch("routes.settings.invalidate_settings_cache"), \
              patch("routes.settings.cm.start_oxidized_timer") as local_oxd, \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.oxidized_configure", return_value={"enabled": True}) as rpc_oxd:
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.oxidized_configure", return_value={"enabled": True}) as rpc_oxd:
             resp = client.post("/api/settings", json=cfg)
         self.assertEqual(resp.status_code, 200)
         rpc_oxd.assert_called_once_with()

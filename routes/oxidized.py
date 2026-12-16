@@ -6,7 +6,7 @@ Oxidized integration — /api/oxidized/
 - Cache stored in oxidized_cache table, updated only when OLT config changes
   (uses mtime or md5 hash, same logic as the original oxidized scripts)
 """
-from olt_service_ownership import olt_rpc_route_enabled, flask_owns_olt_connections, olt_connection_process
+from olt_service.ownership import olt_rpc_route_enabled, flask_owns_olt_connections, olt_connection_process
 import re
 import hashlib
 import logging
@@ -538,7 +538,7 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
                 # Reconcile the service-owned pools after the shared settings
                 # have been persisted. RPC failure is logged; never use Flask CM.
                 try:
-                    from olt_rpc_adapter import OltReadOnlyRpcAdapter
+                    from olt_rpc.adapter import OltReadOnlyRpcAdapter
                     OltReadOnlyRpcAdapter(timeout=30.0).monitor_reconcile_pools()
                 except Exception as exc:
                     log.exception("Oxidized auto-sync: service pool reconciliation failed")
@@ -692,7 +692,7 @@ def duplicates_check():
     locations = (request.json or {}).get('locations', [])
     if olt_rpc_route_enabled("OLT_RPC_OXIDIZED_DUPLICATES_CHECK"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=180.0).oxidized_duplicates_check(locations)
             if not isinstance(result, dict) or not isinstance(result.get("results"), list):
                 return jsonify({"error": "invalid OLT service response"}), 502
@@ -793,7 +793,7 @@ def duplicates_delete():
                       'onu_iface': body.get('onu_iface', '')}]
     if olt_rpc_route_enabled("OLT_RPC_OXIDIZED_DUPLICATES_DELETE"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=240.0).oxidized_duplicates_delete(rpc_items)
             if not isinstance(result, dict) or not isinstance(result.get("results"), list):
                 return jsonify({"error": "invalid OLT service response"}), 502
@@ -1268,7 +1268,7 @@ def sync_ips_from_oxidized():
             invalidate_settings_cache()
         if not flask_owns_olt_connections():
             try:
-                from olt_rpc_adapter import OltReadOnlyRpcAdapter
+                from olt_rpc.adapter import OltReadOnlyRpcAdapter
                 OltReadOnlyRpcAdapter(timeout=30.0).monitor_reconcile_pools()
             except Exception:
                 log.exception("Oxidized IP update: service pool reconciliation failed")

@@ -11,8 +11,8 @@ import threading
 import time
 from typing import Any
 
-from olt_rpc_client import RpcClient, RpcError
-from olt_rpc_protocol import RpcProtocolError
+from olt_rpc.client import RpcClient, RpcError
+from olt_rpc.protocol import RpcProtocolError
 
 
 class OltRpcUnavailable(RuntimeError):

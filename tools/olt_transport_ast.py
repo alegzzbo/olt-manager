@@ -37,7 +37,7 @@ def _module_kind(path: Path) -> str:
     parts = path.parts
     if "routes" in parts:
         return "flask_route"
-    if path.name.startswith("olt_rpc_") or path.name == "olt_connection_service.py":
+    if "olt_rpc" in parts or path.name.startswith("olt_rpc_") or path.name == "olt_connection_service.py":
         return "service_rpc"
     if path.name in {"connection_manager.py", "olt_driver.py", "snmp.py", "snmp_first.py"}:
         return "shared_transport_library"

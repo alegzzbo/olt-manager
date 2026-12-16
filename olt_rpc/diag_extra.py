@@ -318,7 +318,7 @@ async def signal_poll(params: dict) -> dict:
 
 async def onu_aggregate(params: dict) -> dict:
     import asyncio
-    from olt_rpc_diagnostics import _detail_sync, _eth_sync
+    from olt_rpc.diagnostics import _detail_sync, _eth_sync
     from parsers import onu_status_from_history
     name, onu = _onu(params)
     detail, eth = await asyncio.gather(
@@ -329,7 +329,7 @@ async def onu_aggregate(params: dict) -> dict:
     status = onu_status_from_history(history, info)
     port_path = onu.split(":", 1)[0].replace("gpon-onu_", "gpon-olt_")
     try:
-        from olt_rpc_incidents import port_offline_summary
+        from olt_rpc.incidents import port_offline_summary
         incident = await port_offline_summary({"olt": name, "olt_port": port_path, "timeout": 4.0})
         port_summary = incident.get("summary")
     except Exception:

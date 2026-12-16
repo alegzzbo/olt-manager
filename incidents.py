@@ -640,7 +640,7 @@ def _emit_update(iid: int, **kw) -> None:
 # ─── ДОСТУПНОСТЬ УЗЛА ────────────────────────────────────────────────────────
 
 def host_alive(host: str, ports=(23, 22, 80, 443), timeout: float = 2.0) -> bool:
-    from olt_service_ownership import assert_flask_direct_olt_access_allowed
+    from olt_service.ownership import assert_flask_direct_olt_access_allowed
     assert_flask_direct_olt_access_allowed()
     """TCP (accept или refused = жив) → ping. Блокирует не дольше ~4с."""
     import asyncio
@@ -697,7 +697,7 @@ def port_offline_summary(olt_cfg: dict, olt_port: str, window_min: int | None = 
                          timeout: float = 5.0, olt_name: str | None = None) -> dict | None:
     """Свод причин отключения ONU на PON-порту. None — SNMP недоступен."""
     try:
-        from olt_service_ownership import flask_owns_olt_connections
+        from olt_service.ownership import flask_owns_olt_connections
         service_owned = not flask_owns_olt_connections()
     except Exception:
         service_owned = False
@@ -705,7 +705,7 @@ def port_offline_summary(olt_cfg: dict, olt_port: str, window_min: int | None = 
         if not olt_name:
             return None
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().incidents_port_offline_summary(
                 olt_name, olt_port, window_min=window_min, timeout=timeout)
             return result.get('summary')
@@ -788,7 +788,7 @@ def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None
         return
     service_owned = False
     try:
-        from olt_service_ownership import flask_owns_olt_connections
+        from olt_service.ownership import flask_owns_olt_connections
         service_owned = not flask_owns_olt_connections()
     except Exception:
         service_owned = False
@@ -797,7 +797,7 @@ def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None
         # In service-owner mode Flask must not probe the OLT or issue SNMP.
         # A failed RPC is fail-closed: do not fall back to local SNMP.
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().incidents_olt_enrichment(
                 olt, json.loads(inc['affected_ports'] or '[]'),
                 window_min=c['window_min'], started_at=inc['started_at'], timeout=2.0)
@@ -1195,7 +1195,7 @@ def _check_recovery_recovered(iid: int) -> None:
 def start_background() -> bool:
     """Start periodic incident reconciliation only in the configured owner process."""
     global _bg_started, _bg_thread
-    from olt_service_ownership import incident_background_owner_allowed
+    from olt_service.ownership import incident_background_owner_allowed
     if not incident_background_owner_allowed():
         log.info("incident recheck worker not started in non-owner process")
         return False

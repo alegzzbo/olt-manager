@@ -9,17 +9,17 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import olt_rpc_diag_extra
-import olt_rpc_diagnostics
+import olt_rpc.diag_extra as olt_rpc_diag_extra
+import olt_rpc.diagnostics as olt_rpc_diagnostics
 from connection_manager import OltUnreachable
-from olt_rpc_adapter import (
+from olt_rpc.adapter import (
     OltReadOnlyRpcAdapter,
     OltRpcNotFound,
     OltRpcOltUnreachable,
     OltRpcUnavailable,
 )
-from olt_rpc_client import RpcError
-from olt_rpc_server import ALLOWED_METHODS, RpcServer
+from olt_rpc.client import RpcError
+from olt_rpc.server import ALLOWED_METHODS, RpcServer
 
 
 def _make_app():
@@ -33,19 +33,19 @@ class DiagRpcDomainErrorTests(unittest.TestCase):
     """Ensure OLT-level errors (missing ONU, dead OLT) are not masked as service outages."""
 
     def test_adapter_maps_typed_olt_errors_without_marking_service_unavailable(self):
-        with patch('olt_rpc_adapter.RpcClient.call',
+        with patch('olt_rpc.adapter.RpcClient.call',
                    side_effect=RpcError('olt_not_found', 'OLT: %Error 60403: No matched ONU')):
             adapter = OltReadOnlyRpcAdapter(token='t' * 40)
             with self.assertRaisesRegex(OltRpcNotFound, '60403'):
                 adapter._call('diagnostics.onu_aggregate', {'olt': 'OLT1', 'onu': 'gpon-onu_1/1/1:99'})
 
-        with patch('olt_rpc_adapter.RpcClient.call',
+        with patch('olt_rpc.adapter.RpcClient.call',
                    side_effect=RpcError('olt_unreachable', 'OLT 192.0.2.9 недоступна: dead')):
             adapter = OltReadOnlyRpcAdapter(token='t' * 40)
             with self.assertRaisesRegex(OltRpcOltUnreachable, 'недоступна'):
                 adapter._call('diagnostics.onu_aggregate', {'olt': 'OLT1', 'onu': 'gpon-onu_1/1/1:99'})
 
-        with patch('olt_rpc_adapter.RpcClient.call',
+        with patch('olt_rpc.adapter.RpcClient.call',
                    side_effect=RpcError('not_found', 'RPC method unavailable')):
             adapter = OltReadOnlyRpcAdapter(token='t' * 40)
             with self.assertRaises(OltRpcUnavailable):
@@ -147,7 +147,7 @@ class DiagRpcDomainErrorTests(unittest.TestCase):
                      patch('auth.load_users', return_value={'adm': {'role': 'admin', 'password': '', 'prefs': {}}}), \
                      patch('olt_driver.get_olt_config', return_value=fake_cfg), \
                      patch('olt_driver.olt_run', side_effect=fake_olt_run), \
-                     patch('olt_rpc_diagnostics._detail_sync', side_effect=RuntimeError('unexpected bug')):
+                     patch('olt_rpc.diagnostics._detail_sync', side_effect=RuntimeError('unexpected bug')):
                     r_internal = client.post('/api/diag/onu',
                                              json={'olt': 'OLT-1', 'onu_addr': 'gpon-onu_1/1/1:1'},
                                              headers=ajax)

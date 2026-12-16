@@ -157,7 +157,10 @@ def _handler_registry(root: Path) -> tuple[set[str], set[str]]:
                     if isinstance(key, ast.Constant) and isinstance(key.value, str)
                 }
                 break
-    server_tree = ast.parse((root / "olt_rpc_server.py").read_text(encoding="utf-8"))
+    server_path = root / "olt_rpc" / "server.py"
+    if not server_path.exists():
+        server_path = root / "olt_rpc_server.py"
+    server_tree = ast.parse(server_path.read_text(encoding="utf-8"))
     allowed: set[str] = set()
     for stmt in server_tree.body:
         if isinstance(stmt, ast.Assign) and any(

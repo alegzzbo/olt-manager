@@ -129,7 +129,7 @@ def _get_or_create_secret() -> str:
 
 def create_app() -> Flask:
     from db import load_settings, db_type
-    from olt_service_ownership import assert_multiworker_configuration_valid
+    from olt_service.ownership import assert_multiworker_configuration_valid
     assert_multiworker_configuration_valid(db_backend=db_type())
     from connection_manager import cm
 
@@ -447,7 +447,7 @@ def create_app() -> Flask:
 
     # Flask must not open OLT sessions when the standalone Connection Service
     # is the configured owner. BRAS and HTTP startup remain unaffected.
-    from olt_service_ownership import flask_olt_warmup_enabled, flask_olt_health_enabled
+    from olt_service.ownership import flask_olt_warmup_enabled, flask_olt_health_enabled
     # Warm OLT Telnet pools after (re)start so reload doesn't slow the first request.
     # Disable with OLT_WARMUP=0.
     if flask_olt_warmup_enabled():
@@ -473,11 +473,11 @@ def create_app() -> Flask:
     # Heartbeat: TCP/23 каждые 10с; dead после 2 неудач -> мгновенные отказы вместо зависаний.
     # Отключить: OLT_HEALTH=0.
     if os.environ.get('OLT_HEALTH', '1') != '0':
-        from olt_service_ownership import flask_olt_health_enabled, olt_rpc_route_enabled
+        from olt_service.ownership import flask_olt_health_enabled, olt_rpc_route_enabled
         if flask_olt_health_enabled() or not olt_rpc_route_enabled("OLT_RPC_ROUTING"):
             def _health_targets():
                 from db import load_settings
-                from olt_service_ownership import flask_olt_health_enabled, olt_rpc_route_enabled
+                from olt_service.ownership import flask_olt_health_enabled, olt_rpc_route_enabled
                 s = load_settings()
                 # Never probe OLTs or BRAS from Flask once the standalone
                 # Connection Service owns them.
@@ -518,7 +518,7 @@ def _do_background_init(cm, load_settings):
             s = load_settings()
 
             from olt_driver import get_olt_config
-            from olt_service_ownership import (
+            from olt_service.ownership import (
                 flask_owns_olt_connections, flask_olt_rogue_timer_enabled,
                 olt_rpc_route_enabled,
             )

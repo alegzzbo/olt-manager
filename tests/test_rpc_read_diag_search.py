@@ -5,30 +5,30 @@ import tests  # noqa: F401  (hermetic SQLite/config test environment)
 
 import unittest
 from unittest.mock import Mock
-from olt_rpc_adapter import OltReadOnlyRpcAdapter
+from olt_rpc.adapter import OltReadOnlyRpcAdapter
 import asyncio
 from unittest.mock import Mock, patch, AsyncMock
 from olt_connection_service import build_handlers
-from olt_rpc_server import ALLOWED_METHODS
+from olt_rpc.server import ALLOWED_METHODS
 import threading
 from unittest.mock import Mock, patch
 from unittest.mock import patch
-from olt_rpc_diagnostics import detail, _identity as _diag_identity, eth
-from olt_rpc_copy_read import _validate as _validate_copy_read, read_by_sn
-from olt_rpc_copy_port import validate_read_port, read_port
-from olt_rpc_oxidized import _validate_locations, check_duplicates, delete_duplicates
-from olt_rpc_diag_search import search_by_sn, search_by_mac
-from olt_rpc_state import _olt, _indices, _identity as _state_identity, state_all, port_state_time
+from olt_rpc.diagnostics import detail, _identity as _diag_identity, eth
+from olt_rpc.copy_read import _validate as _validate_copy_read, read_by_sn
+from olt_rpc.copy_port import validate_read_port, read_port
+from olt_rpc.oxidized import _validate_locations, check_duplicates, delete_duplicates
+from olt_rpc.diag_search import search_by_sn, search_by_mac
+from olt_rpc.state import _olt, _indices, _identity as _state_identity, state_all, port_state_time
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from olt_rpc_copy_oxidized import _validate as _validate_copy_oxd, read_port_oxidized
+from olt_rpc.copy_oxidized import _validate as _validate_copy_oxd, read_port_oxidized
 import importlib.machinery
 import importlib.util
 import os
 from flask import Flask
-from olt_rpc_port_reads import _olt_ports_sync, olt_ports
+from olt_rpc.port_reads import _olt_ports_sync, olt_ports
 from routes.api_v1 import api_v1
 
 from pathlib import Path as _MergePath
@@ -241,7 +241,7 @@ class Stage5BDelta4D2Tests(unittest.TestCase):
 
     def test_detail_dispatches_only_validated_identity(self):
         async def run():
-            with patch("olt_rpc_diagnostics._detail_sync", return_value={
+            with patch("olt_rpc.diagnostics._detail_sync", return_value={
                 "olt": "OLT-A", "onu": "gpon-onu_1/1/1:1", "info": {},
                 "history": [], "last_offline_at": None, "signals": {}, "macs": [],
             }) as sync:
@@ -276,7 +276,7 @@ class Delta4D4ATests(unittest.TestCase):
 
     def test_read_by_sn_runs_in_worker_and_preserves_response_shape(self):
         expected = {"onus": [{"sn": "ZTEG1234"}], "errors": [], "conflicts": []}
-        with patch("olt_rpc_copy_read._read_by_sn_sync", return_value=expected) as run:
+        with patch("olt_rpc.copy_read._read_by_sn_sync", return_value=expected) as run:
             result = asyncio.run(read_by_sn({
                 "olt": "OLT-A", "sns": ["ZTEG1234"], "force_iface": ""
             }))
@@ -309,7 +309,7 @@ class Delta4D4BTests(unittest.TestCase):
 
     def test_handler_runs_device_read_in_worker_thread(self):
         expected = {"task_id": "1234abcd", "onus": [], "errors": []}
-        with patch("olt_rpc_copy_port._read_port_sync", return_value=expected) as run:
+        with patch("olt_rpc.copy_port._read_port_sync", return_value=expected) as run:
             result = asyncio.run(read_port({
                 "olt": "OLT-A", "olt_port": "gpon-olt_1/1/1",
                 "phase_filter": "all", "user": "operator", "task_id": "1234abcd",
@@ -348,7 +348,7 @@ class Delta4D4CTests(unittest.TestCase):
 
     def test_check_dispatches_validated_locations_to_worker(self):
         expected = {"results": []}
-        with patch("olt_rpc_oxidized._check_sync", return_value=expected) as run:
+        with patch("olt_rpc.oxidized._check_sync", return_value=expected) as run:
             result = asyncio.run(check_duplicates({
                 "locations": [{"olt_name": "OLT-A", "onu_iface": "gpon-onu_1/1/1:1"}]
             }))
@@ -357,7 +357,7 @@ class Delta4D4CTests(unittest.TestCase):
 
     def test_delete_dispatches_validated_items_to_worker(self):
         expected = {"results": [], "ok": 0, "failed": 0}
-        with patch("olt_rpc_oxidized._delete_sync", return_value=expected) as run:
+        with patch("olt_rpc.oxidized._delete_sync", return_value=expected) as run:
             result = asyncio.run(delete_duplicates({
                 "items": [{"olt_name": "OLT-A", "onu_iface": "gpon-onu_1/1/1:1"}]
             }))
@@ -378,13 +378,13 @@ class Delta4D4DTests(unittest.TestCase):
     def test_eth_dispatches_only_validated_identity(self):
         expected = {"olt": "OLT-A", "onu": "gpon-onu_1/1/1:1",
                     "eth_ifaces": [], "raw": ""}
-        with patch("olt_rpc_diagnostics._eth_sync", return_value=expected) as run:
+        with patch("olt_rpc.diagnostics._eth_sync", return_value=expected) as run:
             result = asyncio.run(eth({"olt": "OLT-A", "onu": "gpon-onu_1/1/1:1"}))
         self.assertEqual(result, expected)
         run.assert_called_once_with("OLT-A", "gpon-onu_1/1/1:1")
 
     def test_adapter_uses_typed_eth_rpc_method(self):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         with patch.object(OltReadOnlyRpcAdapter, "_call", return_value={"eth_ifaces": []}) as call:
             adapter = OltReadOnlyRpcAdapter(token="x" * 32)
             result = adapter.eth("OLT-A", "gpon-onu_1/1/1:1")
@@ -404,7 +404,7 @@ class Delta4D4ETests(unittest.TestCase):
 
     def test_search_by_sn_dispatches_validated_parameters(self):
         expected = {"found": ["gpon-onu_1/1/1:3"], "raw": "gpon-onu_1/1/1:3"}
-        with patch("olt_rpc_diag_search._search_by_sn_sync", return_value=expected) as run:
+        with patch("olt_rpc.diag_search._search_by_sn_sync", return_value=expected) as run:
             result = asyncio.run(search_by_sn({"olt": "OLT-A", "sn": "ZTEG12345678"}))
         self.assertEqual(result, expected)
         run.assert_called_once_with("OLT-A", "ZTEG12345678")
@@ -415,13 +415,13 @@ class Delta4D4ETests(unittest.TestCase):
 
     def test_search_by_mac_normalizes_and_dispatches(self):
         expected = {"found": [], "rows": [], "mac": "aabb.ccdd.eeff"}
-        with patch("olt_rpc_diag_search._search_by_mac_sync", return_value=expected) as run:
+        with patch("olt_rpc.diag_search._search_by_mac_sync", return_value=expected) as run:
             result = asyncio.run(search_by_mac({"olt": "OLT-A", "mac": "AA:BB:CC:DD:EE:FF"}))
         self.assertEqual(result, expected)
         run.assert_called_once_with("OLT-A", "aabbccddeeff")
 
     def test_adapter_uses_typed_search_methods(self):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         with patch.object(OltReadOnlyRpcAdapter, "_call", side_effect=[{"found": []}, {"rows": []}]) as call:
             adapter = OltReadOnlyRpcAdapter(token="x" * 32)
             adapter.search_by_sn("OLT-A", "ZTEG12345678")
@@ -456,14 +456,14 @@ class Delta4D4FTests(unittest.TestCase):
 
     def test_state_all_dispatches_validated_olt_to_worker(self):
         expected = {"states": [{"idx": "1/1/1:1"}]}
-        with patch("olt_rpc_state._state_all_sync", return_value=expected) as run:
+        with patch("olt_rpc.state._state_all_sync", return_value=expected) as run:
             result = asyncio.run(state_all({"olt": "OLT-A"}))
         self.assertEqual(result, expected)
         run.assert_called_once_with("OLT-A")
 
     def test_port_state_time_dispatches_typed_fields(self):
         expected = {"times": {}, "source": "snmp"}
-        with patch("olt_rpc_state._port_state_time_sync", return_value=expected) as run:
+        with patch("olt_rpc.state._port_state_time_sync", return_value=expected) as run:
             result = asyncio.run(port_state_time({
                 "olt": "OLT-A", "olt_port": "gpon-olt_1/1/1",
                 "idx_list": ["1/1/1:1"],
@@ -473,7 +473,7 @@ class Delta4D4FTests(unittest.TestCase):
 
 
     def test_adapter_uses_typed_state_rpc_methods(self):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         adapter = OltReadOnlyRpcAdapter.__new__(OltReadOnlyRpcAdapter)
         with patch.object(OltReadOnlyRpcAdapter, "_call", return_value={"states": []}) as call:
             self.assertEqual(adapter.state_all("OLT-A"), {"states": []})
@@ -515,7 +515,7 @@ class Delta4D5CCopyOxidizedTests(unittest.TestCase):
 
     def test_rpc_dispatches_only_validated_business_parameters(self):
         expected = {"onus": [], "errors": [], "source": "oxidized"}
-        with patch("olt_rpc_copy_oxidized._read_port_oxidized_sync",
+        with patch("olt_rpc.copy_oxidized._read_port_oxidized_sync",
                    return_value=expected) as run:
             result = asyncio.run(read_port_oxidized({
                 "olt": "OLT-A", "olt_port": "gpon-olt_1/1/1",
@@ -531,7 +531,7 @@ class Delta4D5CCopyOxidizedTests(unittest.TestCase):
     def test_service_registers_rpc_handler_and_every_handler_is_allowlisted(self):
         async def run():
             expected = {"onus": [], "errors": [], "source": "oxidized"}
-            with patch("olt_rpc_copy_oxidized.read_port_oxidized",
+            with patch("olt_rpc.copy_oxidized.read_port_oxidized",
                        new=AsyncMock(return_value=expected)):
                 handlers = build_handlers(SimpleNamespace())
                 self.assertIn("onu.copy.read_port_oxidized", handlers)
@@ -605,7 +605,7 @@ class Delta4D5DD2ApiRoutesTests(unittest.TestCase):
     def test_port_signals_routes_through_typed_rpc(self):
         entries = [{"onu_iface": "gpon-onu_1/2/3:1", "onu_rx": "-20"}]
         with patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.port_signals",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.port_signals",
                    return_value={"entries": entries, "source": "snmp"}) as rpc, \
              patch("olt_driver.get_olt_config",
                    side_effect=AssertionError("Flask must not resolve OLT config") ):
@@ -620,9 +620,9 @@ class Delta4D5DD2ApiRoutesTests(unittest.TestCase):
         states = [{"idx": "1/2/3:1", "phase": "working"},
                   {"idx": "1/2/3:2", "phase": "LOS"}]
         with patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.port_state",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.port_state",
                    return_value={"states": states, "source": "snmp"}) as port_rpc, \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.state_all",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.state_all",
                    side_effect=AssertionError("must request only selected port")):
             response = self.client.get(
                 "/api/v1/port/OLT-A/state?port=gpon-olt_1/2/3&phase=working",
@@ -636,7 +636,7 @@ class Delta4D5DD2ApiRoutesTests(unittest.TestCase):
     def test_olt_ports_routes_through_typed_rpc(self):
         ports = ["gpon-olt_1/1/1", "gpon-olt_1/1/2"]
         with patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.olt_ports",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.olt_ports",
                    return_value={"ports": ports, "source": "snmp"}) as rpc, \
              patch("olt_driver.get_olt_config",
                    side_effect=AssertionError("Flask must not resolve OLT config") ):

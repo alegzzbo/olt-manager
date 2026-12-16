@@ -51,7 +51,7 @@ _ZTE_ONU_MAC_TABLE   = '1.3.6.1.4.1.3902.1082.40.10.2.1.2.1.50.1'
 def _session(host: str, community: str, timeout: float = 5.0):
     # All SNMP operations converge here; reject Flask-local transport before
     # importing/constructing the SNMP session when the standalone service owns OLTs.
-    from olt_service_ownership import assert_flask_direct_olt_access_allowed
+    from olt_service.ownership import assert_flask_direct_olt_access_allowed
     assert_flask_direct_olt_access_allowed()
     from gufo.snmp.aio import SnmpSession
     return SnmpSession(addr=host, community=community, timeout=timeout)

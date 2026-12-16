@@ -2,7 +2,7 @@
 from flask import Blueprint, jsonify, request, session, redirect, url_for
 from auth import login_required, admin_required, csrf_protected
 from db import load_settings
-from olt_service_ownership import olt_rpc_route_enabled
+from olt_service.ownership import olt_rpc_route_enabled
 
 monitor_bp = Blueprint('monitor', __name__)
 
@@ -17,7 +17,7 @@ def _manager():
 
 
 def _rpc():
-    from olt_rpc_adapter import OltReadOnlyRpcAdapter
+    from olt_rpc.adapter import OltReadOnlyRpcAdapter
     return OltReadOnlyRpcAdapter()
 
 

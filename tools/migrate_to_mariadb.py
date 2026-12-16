@@ -3,7 +3,7 @@
 Migrate OLT Manager data from SQLite to MariaDB.
 
 Usage:
-    python3 migrate_to_mariadb.py [--dry-run] [--sqlite PATH] [--truncate]
+    python3 tools/migrate_to_mariadb.py [--dry-run] [--sqlite PATH] [--truncate]
 
 Options:
     --dry-run       Show what would be done, write nothing to MariaDB
@@ -18,6 +18,7 @@ Tables migrated (in safe order):
 """
 import sys
 import os
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import sqlite3
 import argparse
 import logging

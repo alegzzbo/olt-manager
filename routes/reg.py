@@ -1,5 +1,5 @@
 """ONU registration routes — /api/reg/"""
-from olt_service_ownership import olt_rpc_route_enabled
+from olt_service.ownership import olt_rpc_route_enabled
 import re
 import os
 import logging
@@ -193,7 +193,7 @@ def unconfigured():
         return jsonify({'error': 'olt required'}), 400
     if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=45.0).reg_unconfigured(olt_name)
             return jsonify({'onus': result.get('onus', []),
                             'source': result.get('source', '')})
@@ -229,7 +229,7 @@ def free_lead(data):
     """Return first free ONU lead on given port. SNMP first, telnet fallback."""
     if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=30.0).reg_free_lead(
                 data['olt'], data['olt_port'])
             return jsonify(result)
@@ -255,7 +255,7 @@ def get_profiles():
     d = request.json or {}
     if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter(timeout=45.0).reg_profiles(d.get("olt")))
         except ValueError as e:
             return jsonify({"error": str(e)}), 400
@@ -291,7 +291,7 @@ def vlan_from_profile():
         return jsonify({'vlan': ''})
     if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter(timeout=45.0).reg_vlan_from_profile(
                 olt_name, profile))
         except ValueError as e:
@@ -412,7 +412,7 @@ def detect_onu():
     d = request.json or {}
     if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter(timeout=60.0).reg_detect(
                 d.get("olt", ""), d.get("sn", "")))
         except ValueError as e:
@@ -669,7 +669,7 @@ def register(data):
         operation_id = raw.get("operation_id") or uuid.uuid4().hex
         params = {**data, "user": user, "operation_id": operation_id}
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter, OltRpcBadRequest
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter, OltRpcBadRequest
             result = OltReadOnlyRpcAdapter(timeout=150.0).onu_register(params)
         except OltRpcBadRequest as e:
             return jsonify({"error": str(e)}), 400
@@ -708,7 +708,7 @@ def registration_operation_status():
     if not olt_rpc_route_enabled("OLT_RPC_ROUTING"):
         return jsonify({"error": "RPC routing is not enabled"}), 409
     try:
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         result = OltReadOnlyRpcAdapter().onu_operation_status(operation_id)
         return jsonify(result)
     except Exception:
@@ -964,7 +964,7 @@ def check_replace():
 
     if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=60.0).reg_check_replace(
                 olt_name, replace_sn, target_vlan, selected_port)
             return jsonify(result)
@@ -1125,7 +1125,7 @@ def save_signal():
 
     try:
         if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=30.0).signal_poll(olt_name, onu_iface)
             sigs = result.get('signals') or {}
         else:

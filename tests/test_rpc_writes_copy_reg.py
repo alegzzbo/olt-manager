@@ -6,18 +6,18 @@ import tests  # noqa: F401  (hermetic SQLite/config test environment)
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
-from olt_rpc_migration import MigrationJobManager, OperationConflict as _MigrationOperationConflict
+from olt_rpc.migration import MigrationJobManager, OperationConflict as _MigrationOperationConflict
 from unittest.mock import Mock
-from olt_redis_events import RedisStreamEventRelay
-from olt_rpc_migration import _MIGRATION_PROGRESS, _report_progress
+from olt_service.redis_events import RedisStreamEventRelay
+from olt_rpc.migration import _MIGRATION_PROGRESS, _report_progress
 from unittest.mock import patch
-from olt_rpc_reg import _olt, _port, _sn, free_lead, check_replace
-from olt_rpc_reg import (
+from olt_rpc.reg import _olt, _port, _sn, free_lead, check_replace
+from olt_rpc.reg import (
     _parse_remote_profiles, _extract_profile_vlan, profiles,
     vlan_from_profile, detect,
 )
 from pathlib import Path
-from olt_rpc_copy_oxidized import _validate as _validate_copy_oxd, discover_port
+from olt_rpc.copy_oxidized import _validate as _validate_copy_oxd, discover_port
 import os
 import re
 from flask import Flask
@@ -27,23 +27,23 @@ import importlib.util
 import sys
 from routes.api_v1 import api_v1
 from types import SimpleNamespace
-from olt_rpc_operations import OperationLedger, OperationConflict
-from olt_rpc_actions import _validate_action, execute_action
+from olt_rpc.operations import OperationLedger, OperationConflict
+from olt_rpc.actions import _validate_action, execute_action
 from olt_connection_service import build_handlers
-from olt_rpc_server import ALLOWED_METHODS
+from olt_rpc.server import ALLOWED_METHODS
 from unittest.mock import patch, call
-from olt_rpc_actions import _validate_flap, _run_flap_sync, onu_flap
-from olt_rpc_operations import OperationLedger
+from olt_rpc.actions import _validate_flap, _run_flap_sync, onu_flap
+from olt_rpc.operations import OperationLedger
 from routes.diag import diag_bp
-from olt_rpc_operations import OperationLedger, delete_onu
+from olt_rpc.operations import OperationLedger, delete_onu
 import types
 from unittest.mock import patch, AsyncMock
-from olt_rpc_port_reads import _validate as _validate_port_reads, port_state, port_signals
-from olt_rpc_reg import unconfigured
+from olt_rpc.port_reads import _validate as _validate_port_reads, port_state, port_signals
+from olt_rpc.reg import unconfigured
 from routes.reg import reg_bp
 from unittest.mock import Mock, patch
 from routes.settings import settings_bp
-from olt_rpc_incidents import (
+from olt_rpc.incidents import (
     _ports, _summarize, _since, olt_enrichment, port_offline_summary,
 )
 
@@ -68,11 +68,11 @@ class Delta4D3AJobTests(unittest.IsolatedAsyncioTestCase):
         async def fake_migrate(params, ledger):
             await gate.wait()
             return {"state": "completed"}
-        with patch("olt_rpc_migration.validate_migration_params",
+        with patch("olt_rpc.migration.validate_migration_params",
                    return_value=({"olt": "OLT-A", "target_port": "gpon-olt_1/1/1",
                                  "onus": [], "vlan_rules": []},
                                  "12345678abcdef00", "operator", [])), \
-             patch("olt_rpc_migration.migrate_onus", side_effect=fake_migrate):
+             patch("olt_rpc.migration.migrate_onus", side_effect=fake_migrate):
             result = await self.jobs.start(self.params)
             self.assertEqual(result["state"], "queued")
             self.assertEqual(result["task_id"], self.params["operation_id"])
@@ -87,11 +87,11 @@ class Delta4D3AJobTests(unittest.IsolatedAsyncioTestCase):
         async def fake_migrate(params, ledger):
             await gate.wait()
             return {"state": "completed"}
-        with patch("olt_rpc_migration.validate_migration_params",
+        with patch("olt_rpc.migration.validate_migration_params",
                    return_value=({"olt": "OLT-A", "target_port": "gpon-olt_1/1/1",
                                  "onus": [], "vlan_rules": []},
                                  "12345678abcdef00", "operator", [])), \
-             patch("olt_rpc_migration.migrate_onus", side_effect=fake_migrate):
+             patch("olt_rpc.migration.migrate_onus", side_effect=fake_migrate):
             first = await self.jobs.start(self.params)
             second = await self.jobs.start(self.params)
             self.assertFalse(first["deduplicated"])
@@ -101,13 +101,13 @@ class Delta4D3AJobTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0)
 
     async def test_operation_id_cannot_be_reused_with_different_payload(self):
-        with patch("olt_rpc_migration.validate_migration_params",
+        with patch("olt_rpc.migration.validate_migration_params",
                    side_effect=[
                        ({"olt": "OLT-A", "target_port": "gpon-olt_1/1/1",
                          "onus": [], "vlan_rules": []}, "12345678abcdef00", "operator", []),
                        ({"olt": "OLT-B", "target_port": "gpon-olt_1/1/1",
                          "onus": [], "vlan_rules": []}, "12345678abcdef00", "operator", []),
-                   ]), patch("olt_rpc_migration.migrate_onus", new=AsyncMock()):
+                   ]), patch("olt_rpc.migration.migrate_onus", new=AsyncMock()):
             await self.jobs.start(self.params)
             with self.assertRaises(_MigrationOperationConflict):
                 await self.jobs.start(self.params)
@@ -180,7 +180,7 @@ class Delta4D5ATests(unittest.TestCase):
 
     def test_free_lead_dispatches_only_validated_inputs(self):
         expected = {"lead": 7, "source": "snmp"}
-        with patch("olt_rpc_reg._free_lead_sync", return_value=expected) as run:
+        with patch("olt_rpc.reg._free_lead_sync", return_value=expected) as run:
             result = asyncio.run(free_lead({
                 "olt": "OLT-A", "olt_port": "gpon-olt_1/1/1"}))
         self.assertEqual(result, expected)
@@ -196,14 +196,14 @@ class Delta4D5ATests(unittest.TestCase):
         expected = {"found": [], "config_vlans": [], "vlan_match": True}
         params = {"olt": "OLT-A", "replace_sn": "ZTEG12345678",
                   "target_vlan": "100", "selected_port": "gpon-olt_1/1/1"}
-        with patch("olt_rpc_reg._check_replace_sync", return_value=expected) as run:
+        with patch("olt_rpc.reg._check_replace_sync", return_value=expected) as run:
             result = asyncio.run(check_replace(params))
         self.assertEqual(result, expected)
         run.assert_called_once_with("OLT-A", "ZTEG12345678", "100",
                                     "gpon-olt_1/1/1")
 
     def test_adapter_uses_typed_registration_read_methods(self):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         adapter = OltReadOnlyRpcAdapter.__new__(OltReadOnlyRpcAdapter)
         with patch.object(OltReadOnlyRpcAdapter, "_call", return_value={"lead": 1}) as call:
             self.assertEqual(adapter.reg_free_lead("OLT-A", "gpon-olt_1/1/1"),
@@ -247,7 +247,7 @@ Total 2 profiles
 
     def test_profiles_rpc_validates_olt_and_dispatches(self):
         expected = {"profiles": ["CDATA-bridge"], "source": "oxidized"}
-        with patch("olt_rpc_reg._profiles_sync", return_value=expected) as run:
+        with patch("olt_rpc.reg._profiles_sync", return_value=expected) as run:
             self.assertEqual(asyncio.run(profiles({"olt": "OLT-A"})), expected)
             run.assert_called_once_with("OLT-A")
         for value in ("OLT-A;reboot", "OLT-A" + chr(10) + "show", ""):
@@ -257,7 +257,7 @@ Total 2 profiles
     def test_vlan_rpc_returns_empty_without_profile_and_validates_profile(self):
         self.assertEqual(asyncio.run(vlan_from_profile({
             "olt": "OLT-A", "profile": ""})), {"vlan": ""})
-        with patch("olt_rpc_reg._vlan_from_profile_sync",
+        with patch("olt_rpc.reg._vlan_from_profile_sync",
                    return_value={"vlan": "1415", "source": "oxidized"}) as run:
             result = asyncio.run(vlan_from_profile({
                 "olt": "OLT-A", "profile": "PPPOE-bridge"}))
@@ -270,7 +270,7 @@ Total 2 profiles
     def test_detect_rpc_validates_and_preserves_partial_result_contract(self):
         expected = {"onu_type": "", "line_profile": "CDATA",
                     "service_profile": "", "profiles": [], "vlan": ""}
-        with patch("olt_rpc_reg._detect_sync", return_value=expected) as run:
+        with patch("olt_rpc.reg._detect_sync", return_value=expected) as run:
             result = asyncio.run(detect({"olt": "OLT-A", "sn": "ZTEG12345678"}))
         self.assertEqual(result, expected)
         run.assert_called_once_with("OLT-A", "ZTEG12345678")
@@ -278,7 +278,7 @@ Total 2 profiles
             asyncio.run(detect({"olt": "OLT-A", "sn": "bad;serial"}))
 
     def test_adapter_routes_all_three_registration_reads(self):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         adapter = OltReadOnlyRpcAdapter.__new__(OltReadOnlyRpcAdapter)
         with patch.object(OltReadOnlyRpcAdapter, "_call", return_value={"profiles": []}) as call:
             adapter.reg_profiles("OLT-A")
@@ -323,7 +323,7 @@ class Delta4D5CTests(unittest.TestCase):
             "allowed_ids": ["1"],
             "vendor": "zte",
         }
-        with patch("olt_rpc_copy_oxidized._discover_port_sync",
+        with patch("olt_rpc.copy_oxidized._discover_port_sync",
                    return_value=expected) as run:
             result = asyncio.run(discover_port({
                 "olt": "OLT-A", "olt_port": "gpon-olt_1/1/1",
@@ -335,7 +335,7 @@ class Delta4D5CTests(unittest.TestCase):
         self.assertNotIn("commands", result)
 
     def test_adapter_uses_typed_rpc_method(self):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         adapter = OltReadOnlyRpcAdapter.__new__(OltReadOnlyRpcAdapter)
         with patch.object(OltReadOnlyRpcAdapter, "_call",
                           return_value={"sn_map": {}, "profile_map": {},
@@ -349,7 +349,7 @@ class Delta4D5CTests(unittest.TestCase):
 
     def test_service_registers_handler(self):
         source = Path("olt_connection_service.py").read_text(encoding="utf-8")
-        self.assertIn("from olt_rpc_copy_oxidized import discover_port as onu_copy_discover_oxidized_port", source)
+        self.assertIn("from olt_rpc.copy_oxidized import discover_port as onu_copy_discover_oxidized_port", source)
         self.assertIn('"onu.copy.discover_oxidized_port": onu_copy_discover_oxidized_port', source)
 
 
@@ -389,7 +389,7 @@ class Delta4D5CWriteRouteTests(unittest.TestCase):
         expected = {"task_id": "copy-op-12345678", "operation_id": "copy-op-12345678",
                     "state": "queued", "deduplicated": False}
         with patch.dict(os.environ, {"OLT_RPC_COPY_WRITE": "1", "OLT_RPC_TOKEN": "x" * 32}), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_migrate_start",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_migrate_start",
                    return_value=expected) as rpc, \
              patch("routes.copy_onu.get_olt_config",
                    side_effect=AssertionError("Flask must not resolve OLT credentials")), \
@@ -414,14 +414,14 @@ class Delta4D5CWriteRouteTests(unittest.TestCase):
             "interface_lines": ["description safe", "reload"],
         }]}
         with patch.dict(os.environ, {"OLT_RPC_COPY_WRITE": "1", "OLT_RPC_TOKEN": "x" * 32}), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_migrate_start") as rpc:
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_migrate_start") as rpc:
             response = self.client.post("/api/copy/write", json=bad)
         self.assertEqual(response.status_code, 400)
         rpc.assert_not_called()
 
     def test_rpc_unavailable_returns_503_without_legacy_fallback(self):
         with patch.dict(os.environ, {"OLT_RPC_COPY_WRITE": "1", "OLT_RPC_TOKEN": "x" * 32}), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_migrate_start",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_migrate_start",
                    side_effect=OSError("socket unavailable")), \
              patch("routes.copy_onu.get_olt_config",
                    side_effect=AssertionError("must not fall back to Flask")):
@@ -431,7 +431,7 @@ class Delta4D5CWriteRouteTests(unittest.TestCase):
     def test_operation_id_is_generated_when_client_does_not_supply_one(self):
         payload = {k: v for k, v in self.payload.items() if k != "operation_id"}
         with patch.dict(os.environ, {"OLT_RPC_COPY_WRITE": "1", "OLT_RPC_TOKEN": "x" * 32}), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_migrate_start",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_migrate_start",
                    return_value={"task_id": "generated-task", "state": "queued"}) as rpc:
             response = self.client.post("/api/copy/write", json=payload)
         self.assertEqual(response.status_code, 200)
@@ -456,7 +456,7 @@ class Delta4D5DApiV1RpcTests(unittest.TestCase):
         expected = {"found": ["gpon-onu_1/2/3:4"], "raw": "private cli"}
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.search_by_sn",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.search_by_sn",
                   return_value=expected) as rpc,
             patch("olt_driver.get_olt_config",
                   side_effect=AssertionError("Flask must not open OLT")),
@@ -473,7 +473,7 @@ class Delta4D5DApiV1RpcTests(unittest.TestCase):
                     "raw": "private cli"}
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.eth",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.eth",
                   return_value=expected) as rpc,
             patch("olt_driver.get_olt_config",
                   side_effect=AssertionError("Flask must not open OLT")),
@@ -488,7 +488,7 @@ class Delta4D5DApiV1RpcTests(unittest.TestCase):
         expected = {"profiles": ["PPPOE", "IPTV"], "source": "oxidized"}
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.reg_profiles",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.reg_profiles",
                   return_value=expected) as rpc,
             patch("olt_driver.get_olt_config",
                   side_effect=AssertionError("Flask must not open OLT")),
@@ -507,7 +507,7 @@ class Delta4D5DApiV1RpcTests(unittest.TestCase):
         ]}
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.state_all",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.state_all",
                   return_value=expected) as rpc,
             patch("olt_driver.get_olt_config",
                   side_effect=AssertionError("Flask must not open OLT")),
@@ -524,7 +524,7 @@ class Delta4D5DApiV1RpcTests(unittest.TestCase):
     def test_rpc_failure_does_not_fall_back_to_direct_olt_access(self):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.eth",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.eth",
                   side_effect=OSError("service down")),
             patch("olt_driver.get_olt_config",
                   side_effect=AssertionError("must not fall back")),
@@ -557,7 +557,7 @@ class Delta4D5DBRegistrationRpcTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
             patch("routes.reg._detect_line_profile", return_value="ZTEG-F620G"),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_register",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_register",
                   return_value={"state": "completed", "http_status": 200,
                                 "body": body}) as rpc,
             patch("routes.reg._do_register",
@@ -582,7 +582,7 @@ class Delta4D5DBRegistrationRpcTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
             patch("routes.reg._detect_line_profile", return_value="ZTEG-F620G"),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_register",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_register",
                   return_value={"state": "uncertain",
                                 "message": "verify OLT before retry"}) as rpc,
             patch("routes.reg._do_register",
@@ -602,7 +602,7 @@ class Delta4D5DBRegistrationRpcTests(unittest.TestCase):
         expected = {"operation_id": "operation-1234", "state": "running"}
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_operation_status",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_operation_status",
                   return_value=expected) as rpc,
         ):
             response = self.client.get(
@@ -619,7 +619,7 @@ class Delta4D5DBRegistrationRpcTests(unittest.TestCase):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
             patch("routes.reg._detect_line_profile", return_value="ZTEG-F620G"),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_register",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_register",
                   return_value={"state": "completed", "http_status": 200,
                                 "body": body}) as rpc,
             patch("routes.reg._do_register",
@@ -674,7 +674,7 @@ class Delta4D5DActionsLedgerTests(unittest.TestCase):
                 "action": "reboot", "user": "operator",
                 "operation_id": "onu-action-0003",
             }
-            with patch("olt_rpc_actions._run_action_sync",
+            with patch("olt_rpc.actions._run_action_sync",
                        return_value={"http_status": 200, "result": "reboot accepted"}) as execute:
                 first = await execute_action(params, ledger, target="onu")
                 second = await execute_action(params, ledger, target="onu")
@@ -708,7 +708,7 @@ class Delta4D5DActionsApiTests(unittest.TestCase):
     def test_onu_action_uses_rpc_and_never_opens_flask_olt_connection(self):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_action",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_action",
                   return_value={"state": "completed", "result": "reboot accepted"}) as rpc,
             patch("olt_driver.get_olt_config",
                   side_effect=AssertionError("Flask must not open OLT")),
@@ -725,7 +725,7 @@ class Delta4D5DActionsApiTests(unittest.TestCase):
     def test_port_action_uses_rpc_and_never_opens_flask_olt_connection(self):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.port_action",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.port_action",
                   return_value={"state": "completed", "result": "port reset"}) as rpc,
             patch("olt_driver.get_olt_config",
                   side_effect=AssertionError("Flask must not open OLT")),
@@ -742,7 +742,7 @@ class Delta4D5DActionsApiTests(unittest.TestCase):
     def test_uncertain_action_returns_operation_id_without_retry(self):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_action",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_action",
                   return_value={"state": "uncertain", "message": "verify OLT"}),
             patch("olt_driver.get_olt_config",
                   side_effect=AssertionError("must not fall back")),
@@ -759,7 +759,7 @@ class Delta4D5DActionsApiTests(unittest.TestCase):
             "OLT_RPC_ROUTING": "1",
             "OLT_RPC_TOKEN": "t" * 32
         }), patch(
-            "olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_flap",
+            "olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_flap",
             return_value={
                 "state": "completed",
                 "result": "lock/unlock OK"
@@ -866,7 +866,7 @@ class Delta4D5DC2FlapApiTests(unittest.TestCase):
     def test_api_v1_flap_uses_rpc_and_never_opens_flask_olt_connection(self):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_flap",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_flap",
                   return_value={"state": "completed", "result": "lock/unlock OK"}) as rpc,
             patch("olt_driver.get_olt_config",
                   side_effect=AssertionError("Flask must not open OLT")),
@@ -892,7 +892,7 @@ class Delta4D5DC2FlapLedgerTests(unittest.TestCase):
                 "ports": ["1", "2"], "user": "operator",
                 "operation_id": "onu-flap-0002",
             }
-            with patch("olt_rpc_actions._run_flap_sync",
+            with patch("olt_rpc.actions._run_flap_sync",
                        return_value={"http_status": 200, "result": "lock/unlock OK"}) as runner:
                 first = await onu_flap(params, ledger)
                 second = await onu_flap(params, ledger)
@@ -926,7 +926,7 @@ class Delta4D5DC3DiagRoutesTests(unittest.TestCase):
     def test_legacy_port_action_uses_onu_action_rpc(self):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_action",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_action",
                   return_value={"state": "completed", "result": "reboot accepted"}) as rpc,
             patch("routes.diag.olt_run_write",
                   side_effect=AssertionError("Flask must not write to OLT")),
@@ -948,7 +948,7 @@ class Delta4D5DC3DiagRoutesTests(unittest.TestCase):
                 "OLT_RPC_ROUTING": "1",
                 "OLT_RPC_TOKEN": "t" * 32,
             }), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_action") as rpc:
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_action") as rpc:
             response = self.client.post("/api/diag/port_action", json={
                 "olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
                 "action": "raw_cli",
@@ -961,7 +961,7 @@ class Delta4D5DC3DiagRoutesTests(unittest.TestCase):
             "OLT_RPC_ROUTING": "1",
             "OLT_RPC_TOKEN": "t" * 32
         }), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_action",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_action",
                    return_value={"state": "uncertain", "message": "verify OLT"}):
             response = self.client.post("/api/diag/port_action", json={
                 "olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
@@ -977,7 +977,7 @@ class Delta4D5DC3DiagRoutesTests(unittest.TestCase):
                 "OLT_RPC_ROUTING": "1",
                 "OLT_RPC_TOKEN": "t" * 32,
             }),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_delete",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_delete",
                   return_value={"state": "completed", "deleted": [1, 5],
                                 "output": "deleted"}) as rpc,
             patch("routes.diag.olt_run_write",
@@ -1000,7 +1000,7 @@ class Delta4D5DC3DiagRoutesTests(unittest.TestCase):
                 "OLT_RPC_ROUTING": "1",
                 "OLT_RPC_TOKEN": "t" * 32,
             }),
-            patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_delete",
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_delete",
                   return_value={"state": "completed", "deleted": "all",
                                 "output": "cleared"}) as rpc,
             patch("routes.diag.olt_run_write",
@@ -1021,7 +1021,7 @@ class Delta4D5DC3DiagRoutesTests(unittest.TestCase):
                 "OLT_RPC_ROUTING": "1",
                 "OLT_RPC_TOKEN": "t" * 32,
             }), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.onu_delete",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_delete",
                    return_value={"state": "uncertain", "message": "verify OLT"}):
             response = self.client.post("/api/diag/port_delete_onu", json={
                 "olt": "OLT-A", "olt_port": "gpon-olt_1/2/3",
@@ -1104,9 +1104,9 @@ class Delta4D5DD1ValidationTests(unittest.TestCase):
 
     def test_port_read_handlers_dispatch_to_sync_worker(self):
         async def run():
-            with patch("olt_rpc_port_reads._port_state_sync",
+            with patch("olt_rpc.port_reads._port_state_sync",
                        return_value={"states": [{"idx": "1/2/3:1"}], "source": "snmp"}) as state, \
-                 patch("olt_rpc_port_reads._port_signals_sync",
+                 patch("olt_rpc.port_reads._port_signals_sync",
                        return_value={"entries": [{"onu_iface": "gpon-onu_1/2/3:1"}],
                                      "source": "snmp"}) as signals:
                 a = await port_state({"olt": "OLT-A", "olt_port": "gpon-olt_1/2/3"})
@@ -1184,7 +1184,7 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
             "OLT_RPC_STATE_DIAGNOSTICS": "1",
             "OLT_RPC_TOKEN": "t" * 32,
         }), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.port_state",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.port_state",
                    return_value={"states": [{"idx": "1/2/3:1"}]}) as rpc, \
              patch("routes.diag.get_olt_config",
                    side_effect=AssertionError("Flask must not resolve OLT config")):
@@ -1199,7 +1199,7 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
             "OLT_RPC_STATE_DIAGNOSTICS": "1",
             "OLT_RPC_TOKEN": "t" * 32,
         }), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.port_signals",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.port_signals",
                    return_value={"entries": [{"onu_iface": "gpon-onu_1/2/3:1"}],
                                  "source": "snmp"}) as rpc, \
              patch("routes.diag.get_olt_config",
@@ -1215,7 +1215,7 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
             "OLT_RPC_REG_READS": "1",
             "OLT_RPC_TOKEN": "t" * 32,
         }), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.reg_unconfigured",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.reg_unconfigured",
                    return_value={"onus": [{"sn": "ZTEG12345678"}],
                                  "source": "snmp"}) as rpc, \
              patch("routes.reg._uncfg_list",
@@ -1273,9 +1273,9 @@ class Delta4D5DD3BSettingsRouteTests(unittest.TestCase):
                    side_effect=AssertionError("Flask must not stop OLT timer")), \
              patch("routes.settings.cm.start_rogue_timer",
                    side_effect=AssertionError("Flask must not start OLT timer")), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.monitor_reconcile_pools",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.monitor_reconcile_pools",
                    return_value={"reset": ["192.0.2.1"], "closed": []}) as reconcile, \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.uncfg_configure",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.uncfg_configure",
                    return_value={"enabled": True, "interval": 120}) as configure:
             response = self.client.post("/api/settings", json=self.new)
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
@@ -1286,8 +1286,8 @@ class Delta4D5DD3BSettingsRouteTests(unittest.TestCase):
         unchanged = dict(self.old)
         unchanged["oxidized"] = {"auto_sync": False}
         with self._post_patches("service"), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.monitor_reconcile_pools") as reconcile, \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.uncfg_configure") as configure:
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.monitor_reconcile_pools") as reconcile, \
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.uncfg_configure") as configure:
             response = self.client.post("/api/settings", json=unchanged)
         self.assertEqual(response.status_code, 200)
         reconcile.assert_not_called()
@@ -1297,7 +1297,7 @@ class Delta4D5DD3BSettingsRouteTests(unittest.TestCase):
         with self._post_patches("service"), \
              patch("routes.settings.cm.reset_olt_pool") as reset, \
              patch("routes.settings.cm.close_removed_olt_pools") as close, \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.monitor_reconcile_pools",
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.monitor_reconcile_pools",
                    side_effect=OSError("service down")):
             response = self.client.post("/api/settings", json=self.new)
         self.assertEqual(response.status_code, 503)
@@ -1433,8 +1433,8 @@ class Delta4D5DD3CServiceTests(unittest.TestCase):
         fake_db.load_settings = lambda: {"incidents": {"mass_min": 2, "mass_ratio": .6}}
         with patch.dict(sys.modules, {
             "olt_driver": fake_driver, "snmp": fake_snmp, "db": fake_db,
-        }), patch("olt_rpc_incidents._host_alive", return_value=True):
-            from olt_rpc_incidents import _enrich_sync
+        }), patch("olt_rpc.incidents._host_alive", return_value=True):
+            from olt_rpc.incidents import _enrich_sync
             result = _enrich_sync("OLT-A", ["gpon-olt_1/2/3"], 15,
                                   "2026-12-12 10:10:00", 2.0)
         self.assertEqual(result["reach"], "up")

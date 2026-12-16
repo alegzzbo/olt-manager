@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from typing import Any
 
-from olt_rpc_operations import OperationLedger, _OPERATION_ID, OperationConflict
+from olt_rpc.operations import OperationLedger, _OPERATION_ID, OperationConflict
 
 _PORT_RE = re.compile(r"^gpon-olt_\d+/\d+/\d+$")
 _SN_RE = re.compile(r"^[A-Za-z0-9]{4,32}$")

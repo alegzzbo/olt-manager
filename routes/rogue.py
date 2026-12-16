@@ -3,7 +3,7 @@ Unconfigured ONU routes — /api/rogue/
 'Rogue' в интерфейсе = ONU которые обнаружены OLT но не зарегистрированы
 (sh gpon onu uncfg), а не rogue-передатчики (sh pon rogue-onu).
 """
-from olt_service_ownership import olt_rpc_route_enabled
+from olt_service.ownership import olt_rpc_route_enabled
 from flask import Blueprint, jsonify
 from auth import login_required
 import os
@@ -23,7 +23,7 @@ def status():
     - Результат сортируется: сначала OLT с ONU, потом чистые
     """
     if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         raw = OltReadOnlyRpcAdapter().uncfg_status()
     else:
         from connection_manager import cm
@@ -67,7 +67,7 @@ def check_now():
     Uses 'sh gpon onu uncfg' (vendor-aware via VENDOR_CMDS['uncfg']).
     """
     if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         result = OltReadOnlyRpcAdapter().uncfg_check()
         return jsonify(result)
     from connection_manager import cm

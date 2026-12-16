@@ -48,7 +48,7 @@ import importlib.util
 import os
 import unittest
 from unittest.mock import Mock, patch
-from olt_service_ownership import (
+from olt_service.ownership import (
     OltOwnershipError,
     assert_flask_direct_olt_access_allowed,
     flask_direct_olt_access_allowed,
@@ -58,15 +58,15 @@ from olt_service_ownership import (
 import ast
 import asyncio
 import re
-import olt_rpc_diag_extra as diag_rpc
+import olt_rpc.diag_extra as diag_rpc
 from unittest.mock import AsyncMock, patch
-from olt_rpc_adapter import OltReadOnlyRpcAdapter, OltRpcUnavailable
-from olt_rpc_client import RpcError
-from olt_service_ownership import (
+from olt_rpc.adapter import OltReadOnlyRpcAdapter, OltRpcUnavailable
+from olt_rpc.client import RpcError
+from olt_service.ownership import (
     OltOwnershipError, flask_owns_olt_connections, olt_rpc_route_enabled,
 )
 from unittest.mock import AsyncMock, Mock, patch
-from olt_service_ownership import incident_background_owner_allowed
+from olt_service.ownership import incident_background_owner_allowed
 import tempfile
 from tools.olt_transport_ast import scan_file, scan_tree
 import json
@@ -80,8 +80,8 @@ import subprocess
 import threading
 import time
 from olt_connection_service import build_handlers
-from olt_rpc_client import RpcClient, RpcError
-from olt_rpc_server import RpcServer, ALLOWED_METHODS
+from olt_rpc.client import RpcClient, RpcError
+from olt_rpc.server import RpcServer, ALLOWED_METHODS
 
 
 # ══ From test_stage5b_delta4d5d_4d5e_a.py ═════════════════════════════════════════════
@@ -147,7 +147,7 @@ class DirectOltOwnershipPolicyTests(unittest.TestCase):
                        "routes/api_v1.py", "routes/oxidized.py", "routes/rogue.py")
         for relative in route_files:
             source = (root / relative).read_text()
-            self.assertIn("from olt_service_ownership import olt_rpc_route_enabled", source)
+            self.assertIn("from olt_service.ownership import olt_rpc_route_enabled", source)
             self.assertNotIn("os.environ.get(\"OLT_RPC_", source)
             self.assertNotIn("os.environ.get(\'OLT_RPC_", source)
 
@@ -287,7 +287,7 @@ class DiagnosticRpcWiringTests(unittest.TestCase):
     def test_build_handlers_wires_all_methods_with_no_server_allowlist_mismatch(self):
         from types import SimpleNamespace
         from olt_connection_service import build_handlers
-        from olt_rpc_server import ALLOWED_METHODS
+        from olt_rpc.server import ALLOWED_METHODS
         handlers = build_handlers(SimpleNamespace())
         required = {
             "diagnostics.onu_aggregate", "diagnostics.signal_poll",
@@ -301,7 +301,7 @@ class DiagnosticRpcWiringTests(unittest.TestCase):
         self.assertFalse(set(handlers) - ALLOWED_METHODS)
 
     def test_rpc_server_allowlists_all_eleven_methods(self):
-        from olt_rpc_server import ALLOWED_METHODS
+        from olt_rpc.server import ALLOWED_METHODS
         required = {
             "diagnostics.onu_aggregate", "diagnostics.signal_poll",
             "diagnostics.onu_config", "diagnostics.iface_config",
@@ -314,7 +314,7 @@ class DiagnosticRpcWiringTests(unittest.TestCase):
 
     def test_adapter_exposes_all_eleven_methods(self):
         root = Path(__file__).resolve().parents[1]
-        tree = ast.parse((root / "olt_rpc_adapter.py").read_text())
+        tree = ast.parse((root / "olt_rpc" / "adapter.py").read_text())
         methods = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
         self.assertTrue({
             "onu_aggregate", "signal_poll", "onu_config", "iface_config",
@@ -364,7 +364,7 @@ class RpcFailureClassificationTests(unittest.TestCase):
     def test_transport_failure_is_terminal_and_marks_http_request(self):
         flask = self._flask_stub()
         with patch.dict(sys.modules, {"flask": flask}), \
-             patch("olt_rpc_adapter.RpcClient.call",
+             patch("olt_rpc.adapter.RpcClient.call",
                    new=AsyncMock(side_effect=OSError("socket unavailable"))):
             adapter = OltReadOnlyRpcAdapter(token="t" * 40)
             with self.assertRaises(OltRpcUnavailable):
@@ -374,7 +374,7 @@ class RpcFailureClassificationTests(unittest.TestCase):
     def test_rpc_timeout_is_terminal_and_marks_http_request(self):
         flask = self._flask_stub()
         with patch.dict(sys.modules, {"flask": flask}), \
-             patch("olt_rpc_adapter.RpcClient.call",
+             patch("olt_rpc.adapter.RpcClient.call",
                    new=AsyncMock(side_effect=TimeoutError("deadline"))):
             adapter = OltReadOnlyRpcAdapter(token="t" * 40)
             with self.assertRaises(OltRpcUnavailable):
@@ -384,7 +384,7 @@ class RpcFailureClassificationTests(unittest.TestCase):
     def test_remote_internal_error_is_terminal(self):
         flask = self._flask_stub()
         with patch.dict(sys.modules, {"flask": flask}), \
-             patch("olt_rpc_adapter.RpcClient.call",
+             patch("olt_rpc.adapter.RpcClient.call",
                    new=AsyncMock(side_effect=RpcError("internal", "failed"))):
             adapter = OltReadOnlyRpcAdapter(token="t" * 40)
             with self.assertRaises(OltRpcUnavailable):
@@ -394,7 +394,7 @@ class RpcFailureClassificationTests(unittest.TestCase):
     def test_remote_bad_request_remains_a_client_error_not_an_outage(self):
         flask = self._flask_stub()
         with patch.dict(sys.modules, {"flask": flask}), \
-             patch("olt_rpc_adapter.RpcClient.call",
+             patch("olt_rpc.adapter.RpcClient.call",
                    new=AsyncMock(side_effect=RpcError("bad_request", "invalid params"))):
             adapter = OltReadOnlyRpcAdapter(token="t" * 40)
             with self.assertRaisesRegex(ValueError, "invalid params"):
@@ -621,8 +621,8 @@ class RcaReachabilityTests(unittest.TestCase):
         import incident_rca
         adapter = Mock()
         adapter.incidents_host_alive.return_value = {"host": "192.0.2.10", "alive": True}
-        with patch("olt_service_ownership.flask_owns_olt_connections", return_value=False), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter", return_value=adapter), \
+        with patch("olt_service.ownership.flask_owns_olt_connections", return_value=False), \
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter", return_value=adapter), \
              patch("incidents.host_alive") as local_probe:
             incident_rca._alive_cache.clear()
             self.assertTrue(incident_rca._alive("192.0.2.10"))
@@ -633,15 +633,15 @@ class RcaReachabilityTests(unittest.TestCase):
         import incident_rca
         adapter = Mock()
         adapter.incidents_host_alive.side_effect = OSError("rpc down")
-        with patch("olt_service_ownership.flask_owns_olt_connections", return_value=False), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter", return_value=adapter):
+        with patch("olt_service.ownership.flask_owns_olt_connections", return_value=False), \
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter", return_value=adapter):
             incident_rca._alive_cache.clear()
             self.assertIsNone(incident_rca._alive("192.0.2.11"))
 
 
 class IncidentHostRpcTests(unittest.IsolatedAsyncioTestCase):
     async def test_host_probe_is_allowlisted_to_olt_and_switch_hosts(self):
-        import olt_rpc_incidents
+        import olt_rpc.incidents as olt_rpc_incidents
         db_stub = types.ModuleType("db")
         db_stub.load_settings = lambda: {
             "olts": [{"name": "OLT-A", "host": "192.0.2.1"}],
@@ -659,7 +659,7 @@ class IncidentHostRpcTests(unittest.IsolatedAsyncioTestCase):
         probe.assert_called_once_with("192.0.2.2", 1.0)
 
     async def test_invalid_host_or_timeout_is_rejected(self):
-        import olt_rpc_incidents
+        import olt_rpc.incidents as olt_rpc_incidents
         with self.assertRaises(ValueError):
             await olt_rpc_incidents.host_alive({"host": "bad;host"})
         with self.assertRaises(ValueError):
@@ -680,7 +680,7 @@ class HealthProbeOwnershipTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_olt_probe_remains_blocked_in_service_owner_flask(self):
         import connection_manager
-        from olt_service_ownership import OltOwnershipError
+        from olt_service.ownership import OltOwnershipError
         with patch.dict(os.environ, {
             "OLT_CONNECTION_OWNER": "service", "OLT_CONNECTION_PROCESS": "flask"
         }, clear=False), patch.object(connection_manager.asyncio, "open_connection",
@@ -712,7 +712,7 @@ class HealthProbeOwnershipTests(unittest.IsolatedAsyncioTestCase):
 class ServiceWiringTests(unittest.TestCase):
     def test_incident_host_rpc_is_registered_and_allowlisted(self):
         from olt_connection_service import build_handlers
-        from olt_rpc_server import ALLOWED_METHODS
+        from olt_rpc.server import ALLOWED_METHODS
         handlers = build_handlers(types.SimpleNamespace())
         self.assertIn("incidents.host_alive", handlers)
         self.assertIn("incidents.host_alive", ALLOWED_METHODS)
@@ -897,7 +897,8 @@ class DynamicAndRegistryEnforcementTests(unittest.TestCase):
                 "def build_handlers(manager):\n    return {'known.method': fn, 'unknown.method': fn}\n",
                 encoding="utf-8",
             )
-            (root / "olt_rpc_server.py").write_text(
+            (root / "olt_rpc").mkdir(exist_ok=True)
+            (root / "olt_rpc" / "server.py").write_text(
                 "ALLOWED_METHODS = frozenset({'known.method'})\n",
                 encoding="utf-8",
             )

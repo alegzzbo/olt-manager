@@ -10,7 +10,7 @@ import time
 import uuid
 from typing import Any
 
-from olt_rpc_events import ALLOWED_EVENTS
+from olt_rpc.events import ALLOWED_EVENTS
 
 log = logging.getLogger("olt_event_bridge")
 

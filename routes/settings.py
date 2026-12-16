@@ -111,7 +111,7 @@ def settings_post():
         except Exception:
             pass
 
-    from olt_service_ownership import flask_owns_olt_connections
+    from olt_service.ownership import flask_owns_olt_connections
 
     # OLT pools and rogue polling belong to exactly one process. When the
     # standalone service owns OLT sessions, Flask must not mutate its local CM.
@@ -119,7 +119,7 @@ def settings_post():
         _apply_local_olt_runtime_settings(old, d)
     else:
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             rpc = OltReadOnlyRpcAdapter(timeout=30.0)
             olt_keys = ("olts", "olt_credentials", "olt_pool_size")
             if any(old.get(key) != d.get(key) for key in olt_keys):

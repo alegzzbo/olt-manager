@@ -4,7 +4,7 @@
 
 Запуск:
     cd /home/alegzz/olt-man
-    python3 migrate_encrypt.py
+    python3 tools/migrate_encrypt.py
 
 Что делает:
     1. Загружает настройки из БД (пароли в plaintext)
@@ -14,7 +14,7 @@
 Безопасно запускать повторно — уже зашифрованные поля (enc:...) не трогает.
 """
 import sys, os
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 def main():
     print('=== Миграция: шифрование паролей в БД ===\n')

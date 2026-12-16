@@ -72,7 +72,7 @@ def _configured_pool_max() -> int:
         except ValueError:
             pass
     try:
-        from olt_service_ownership import configured_gunicorn_workers
+        from olt_service.ownership import configured_gunicorn_workers
         workers = configured_gunicorn_workers()
     except Exception:
         workers = 1

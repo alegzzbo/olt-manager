@@ -2,8 +2,8 @@
 from flask import Blueprint, jsonify, request
 from auth import login_required
 from validators import safe_bras_interface, safe_bras_name
-from olt_rpc_adapter import OltRpcBadRequest, OltRpcOltUnreachable
-from olt_service_ownership import olt_rpc_route_enabled
+from olt_rpc.adapter import OltRpcBadRequest, OltRpcOltUnreachable
+from olt_service.ownership import olt_rpc_route_enabled
 from parsers import enrich_session, parse_traffic
 from db import load_settings
 from logger import audit, get_current_user
@@ -25,7 +25,7 @@ def _manager():
 
 
 def _rpc():
-    from olt_rpc_adapter import OltReadOnlyRpcAdapter
+    from olt_rpc.adapter import OltReadOnlyRpcAdapter
     return OltReadOnlyRpcAdapter()
 
 

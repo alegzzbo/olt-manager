@@ -13,9 +13,9 @@ import signal
 import time
 from typing import Any
 
-from olt_rpc_server import RpcServer
-from olt_connection_service_lock import OwnershipLock
-from olt_service_config import load_olt_inventory
+from olt_rpc.server import RpcServer
+from olt_service.lock import OwnershipLock
+from olt_service.config import load_olt_inventory
 
 
 def reconcile_service_pools(manager: Any, settings: dict) -> dict:
@@ -70,7 +70,7 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         # handler construction. Direct callers retain the Beta/Gamma default.
         operation_ledger = getattr(manager, "_operation_ledger", None)
     if operation_ledger is None:
-        from olt_rpc_operations import OperationLedger
+        from olt_rpc.operations import OperationLedger
         operation_ledger = OperationLedger()
     async def health_ping(params: dict) -> dict:
         return {"service": "olt-connection", "state": "beta-ready",
@@ -89,44 +89,44 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
     async def telnet_stats(params: dict) -> dict:
         return await asyncio.to_thread(manager.telnet_read_stats)
 
-    from olt_rpc_diagnostics import optical, mac, detail, eth, olt_status
-    from olt_rpc_state import (state_all as diagnostics_state_all,
+    from olt_rpc.diagnostics import optical, mac, detail, eth, olt_status
+    from olt_rpc.state import (state_all as diagnostics_state_all,
                                port_state_time as diagnostics_port_state_time,
                                olt_state_time as diagnostics_olt_state_time,
                                onu_interface as diagnostics_onu_interface,
                                port_interface as diagnostics_port_interface)
-    from olt_rpc_port_reads import (port_state as diagnostics_port_state,
+    from olt_rpc.port_reads import (port_state as diagnostics_port_state,
                                     port_signals as diagnostics_port_signals,
                                     olt_ports as diagnostics_olt_ports)
-    from olt_rpc_diag_search import search_by_sn, search_by_mac
-    from olt_rpc_diag_extra import (
+    from olt_rpc.diag_search import search_by_sn, search_by_mac
+    from olt_rpc.diag_extra import (
         onu_aggregate, signal_poll, onu_config, iface_config, apply_cfg,
         olt_clock, olt_uptime, olt_signals_all, snmp_sysinfo,
         snmp_interfaces, snmp_walk_debug,
     )
-    from olt_rpc_incidents import (
+    from olt_rpc.incidents import (
         olt_enrichment as incidents_olt_enrichment,
         port_offline_summary as incidents_port_offline_summary,
         host_alive as incidents_host_alive,
     )
-    from olt_rpc_reg import free_lead as reg_free_lead, check_replace as reg_check_replace
-    from olt_rpc_reg import profiles as reg_profiles, vlan_from_profile as reg_vlan_from_profile, detect as reg_detect
-    from olt_rpc_reg import unconfigured as reg_unconfigured
+    from olt_rpc.reg import free_lead as reg_free_lead, check_replace as reg_check_replace
+    from olt_rpc.reg import profiles as reg_profiles, vlan_from_profile as reg_vlan_from_profile, detect as reg_detect
+    from olt_rpc.reg import unconfigured as reg_unconfigured
 
-    from olt_rpc_copy_read import read_by_sn as onu_read_by_sn
+    from olt_rpc.copy_read import read_by_sn as onu_read_by_sn
 
     async def onu_read_by_sn_handler(params: dict) -> dict:
         return await onu_read_by_sn(params)
 
-    from olt_rpc_copy_oxidized import read_port_oxidized as onu_read_port_oxidized
+    from olt_rpc.copy_oxidized import read_port_oxidized as onu_read_port_oxidized
 
     async def onu_read_port_oxidized_handler(params: dict) -> dict:
         return await onu_read_port_oxidized(params)
 
-    from olt_rpc_copy_port import read_port as onu_read_port
-    from olt_rpc_copy_oxidized import discover_port as onu_copy_discover_oxidized_port
+    from olt_rpc.copy_port import read_port as onu_read_port
+    from olt_rpc.copy_oxidized import discover_port as onu_copy_discover_oxidized_port
 
-    from olt_rpc_oxidized import check_duplicates, delete_duplicates
+    from olt_rpc.oxidized import check_duplicates, delete_duplicates
 
     async def oxidized_duplicates_check(params: dict) -> dict:
         return await check_duplicates(params)
@@ -138,31 +138,31 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         return await onu_read_port(params, event_relay=event_relay)
 
     async def onu_register(params: dict) -> dict:
-        from olt_rpc_operations import register_onu
+        from olt_rpc.operations import register_onu
         return await register_onu(params, operation_ledger)
 
     async def onu_delete(params: dict) -> dict:
-        from olt_rpc_operations import delete_onu
+        from olt_rpc.operations import delete_onu
         return await delete_onu(params, operation_ledger)
 
     async def onu_action(params: dict) -> dict:
-        from olt_rpc_actions import onu_action as execute_onu_action
+        from olt_rpc.actions import onu_action as execute_onu_action
         return await execute_onu_action(params, operation_ledger)
 
     async def port_action(params: dict) -> dict:
-        from olt_rpc_actions import port_action as execute_port_action
+        from olt_rpc.actions import port_action as execute_port_action
         return await execute_port_action(params, operation_ledger)
 
     async def onu_flap(params: dict) -> dict:
-        from olt_rpc_actions import onu_flap as execute_onu_flap
+        from olt_rpc.actions import onu_flap as execute_onu_flap
         return await execute_onu_flap(params, operation_ledger)
 
     async def onu_migrate(params: dict) -> dict:
         # Legacy synchronous operation remains available for compatibility.
-        from olt_rpc_migration import migrate_onus
+        from olt_rpc.migration import migrate_onus
         return await migrate_onus(params, operation_ledger)
 
-    from olt_rpc_migration import MigrationJobManager
+    from olt_rpc.migration import MigrationJobManager
     migration_jobs = getattr(manager, "_migration_job_manager", None)
     if migration_jobs is None:
         migration_jobs = MigrationJobManager(operation_ledger, event_relay=event_relay)
@@ -501,7 +501,7 @@ async def _run() -> None:
         from connection_manager import cm as manager
         cm = manager
         cm._olt_inventory_snapshot = None
-        from olt_redis_events import RedisStreamEventRelay
+        from olt_service.redis_events import RedisStreamEventRelay
         # ConnectionManager keeps its existing synchronous _sio.emit interface,
         # while events are durably appended to Redis Streams.
         cm._sio = RedisStreamEventRelay()
@@ -511,8 +511,8 @@ async def _run() -> None:
         # Durable write journal is initialized before the RPC listener accepts writes.
         # Any operation left in `running` by a previous process is marked uncertain;
         # it is never replayed automatically after restart.
-        from olt_operation_journal import OperationJournal
-        from olt_rpc_operations import OperationLedger
+        from olt_service.operation_journal import OperationJournal
+        from olt_rpc.operations import OperationLedger
         journal = OperationJournal()
         await asyncio.to_thread(journal.mark_interrupted)
         # Attach the durable ledger to the service-owned manager, then preserve the
@@ -542,7 +542,7 @@ async def _run() -> None:
         # OLT health/Uncfg loops are intentionally opt-in. They must not run
         # until Delta 4 has transferred every Flask OLT operation to this
         # process; otherwise both processes could open Telnet sessions.
-        from olt_service_monitors import start_service_monitors
+        from olt_service.monitors import start_service_monitors
         monitor_state = start_service_monitors(cm)
         if monitor_state.get("enabled"):
             import logging
@@ -551,7 +551,7 @@ async def _run() -> None:
                 monitor_state["health_targets"],
                 monitor_state.get("bras_health_targets", 0),
                 monitor_state["uncfg_enabled"])
-        from olt_service_ownership import olt_rpc_route_enabled
+        from olt_service.ownership import olt_rpc_route_enabled
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
             bras_warmup_task = asyncio.create_task(_warmup_bras_startup(cm))
             try:

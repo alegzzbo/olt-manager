@@ -9,7 +9,7 @@
 | Создание приложения, ограничения запросов, регистрация маршрутов | [app.py](app.py) |
 | Сессии, роли и вход | [auth.py](auth.py), [routes/api_v1.py](routes/api_v1.py) |
 | Команды OLT, формат интерфейсов, Telnet и фоновые задачи | [olt_driver.py](olt_driver.py), [connection_manager.py](connection_manager.py) |
-| Выделенный сервис соединений, RPC, права владения и мост Redis → Socket.IO | [olt_connection_service.py](olt_connection_service.py), [olt_rpc_adapter.py](olt_rpc_adapter.py), [olt_service_ownership.py](olt_service_ownership.py), [olt_event_bridge.py](olt_event_bridge.py), [olt_service_monitors.py](olt_service_monitors.py) |
+| Выделенный сервис соединений, RPC, права владения и мост Redis → Socket.IO | [olt_connection_service.py](olt_connection_service.py), [olt_rpc/adapter.py](olt_rpc/adapter.py), [olt_service/ownership.py](olt_service/ownership.py), [olt_event_bridge.py](olt_event_bridge.py), [olt_service/monitors.py](olt_service/monitors.py) |
 | Аварии, VictoriaLogs и RCA | [incidents.py](incidents.py), [incident_vlogs.py](incident_vlogs.py), [incident_rca.py](incident_rca.py), [routes/incidents.py](routes/incidents.py) |
 | Опрос и разбор ответа оборудования | [snmp.py](snmp.py), [snmp_first.py](snmp_first.py), [parsers.py](parsers.py) |
 | Диагностика, регистрация и перенос ONU | [routes/diag.py](routes/diag.py), [routes/reg.py](routes/reg.py), [routes/copy_onu.py](routes/copy_onu.py) |

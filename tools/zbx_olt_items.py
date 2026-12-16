@@ -3,10 +3,10 @@
 Inspect Zabbix items for OLT hosts — helps decide if dashboard data can come from Zabbix.
 
 Usage:
-    python3 zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN
-    python3 zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --host OLT-Name
-    python3 zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --search onu
-    python3 zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --search online --limit 100
+    python3 tools/zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN
+    python3 tools/zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --host OLT-Name
+    python3 tools/zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --search onu
+    python3 tools/zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --search online --limit 100
 """
 import argparse, sys, re
 from datetime import datetime

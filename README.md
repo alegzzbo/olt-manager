@@ -47,8 +47,9 @@ app.py, auth.py, db.py, config.py(.example), .env.example, gunicorn.conf.py
 connection_manager.py      # постоянные Telnet-соединения с OLT/BRAS, фоновые проверки
 olt_connection_service.py  # выделенный процесс-владелец соединений (Unix-socket RPC)
 olt_event_bridge.py        # мост Redis Streams -> Flask-SocketIO (при OLT_CONNECTION_OWNER=service)
-olt_service_ownership.py   # политика владения и маршрутизации RPC
-olt_rpc_*.py               # RPC-клиент, сервер и адаптеры для OLT/BRAS/диагностики/переноса
+olt_service/               # политика владения (ownership), очереди, кэши и мониторы
+olt_rpc/                   # RPC-клиент, сервер и адаптеры для OLT/BRAS/диагностики/переноса
+tools/                     # аудит политики транспорта, ротация ключей и утилиты миграции (migrate_*, zbx_*)
 olt_driver.py              # команды для каждого вендора, перевод имён портов
 snmp.py, snmp_first.py     # быстрый опрос OLT по SNMP (с Telnet fallback)
 incidents.py, incident_vlogs.py, incident_rca.py  # аварии, VictoriaLogs и RCA

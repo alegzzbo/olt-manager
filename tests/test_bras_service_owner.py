@@ -13,8 +13,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import connection_manager as cm_mod
 import olt_connection_service as ocs
-import olt_service_monitors as osm
-from olt_rpc_server import RpcServer
+import olt_service.monitors as osm
+from olt_rpc.server import RpcServer
 
 
 def _make_app():
@@ -323,7 +323,7 @@ class SettingsBrasReconcileAndProbeTests(unittest.TestCase):
              patch("routes.settings.save_settings"), \
              patch("routes.settings.invalidate_settings_cache"), \
              patch("routes.settings.cm.stop_oxidized_timer"), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.bras_connect", return_value={"BRAS-2": True}) as bc:
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.bras_connect", return_value={"BRAS-2": True}) as bc:
             resp = client.post("/api/settings", json=changed_bras)
         self.assertEqual(resp.status_code, 200)
         bc.assert_called_once_with()
@@ -334,7 +334,7 @@ class SettingsBrasReconcileAndProbeTests(unittest.TestCase):
              patch("routes.settings.save_settings"), \
              patch("routes.settings.invalidate_settings_cache"), \
              patch("routes.settings.cm.stop_oxidized_timer"), \
-             patch("olt_rpc_adapter.OltReadOnlyRpcAdapter.bras_connect") as bc_same:
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.bras_connect") as bc_same:
             resp_same = client.post("/api/settings", json=_base_settings())
         self.assertEqual(resp_same.status_code, 200)
         bc_same.assert_not_called()

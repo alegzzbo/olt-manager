@@ -21,10 +21,10 @@ import telnetlib3
 from parsers import check_write_reply, OltOutputError
 from cli_safe import assert_safe_cmd
 from timeutil import utcnow
-from telnet_read_cache import TelnetReadCache, optical_read
+from olt_service.telnet_read_cache import TelnetReadCache, optical_read
 from contextlib import nullcontext
 from hashlib import sha256
-from olt_priority_queue import OltPriorityQueue, Priority
+from olt_service.priority_queue import OltPriorityQueue, Priority
 
 log = logging.getLogger(__name__)
 
@@ -92,7 +92,7 @@ async def _probe_tcp(host: str, port: int = 23, timeout: float = _PROBE_TIMEOUT,
                      resource_kind: str = "olt") -> str | None:
     """None — порт отвечает; otherwise a reason. OLT probes obey ownership; BRAS probes do not."""
     if resource_kind == "olt":
-        from olt_service_ownership import assert_flask_direct_olt_access_allowed
+        from olt_service.ownership import assert_flask_direct_olt_access_allowed
         assert_flask_direct_olt_access_allowed()
     elif resource_kind != "bras":
         raise ValueError("resource_kind must be olt or bras")
@@ -1285,7 +1285,7 @@ class ConnectionManager:
                             shell_prompt: str, term_cmd: str) -> OltPool:
         # Last-resort boundary: no Flask-local manager may create an OLT Telnet
         # pool once the standalone Connection Service owns the sessions.
-        from olt_service_ownership import assert_flask_direct_olt_access_allowed
+        from olt_service.ownership import assert_flask_direct_olt_access_allowed
         assert_flask_direct_olt_access_allowed()
         lock = self._pool_locks.get(host)
         if lock is None:
@@ -1714,7 +1714,7 @@ class ConnectionManager:
         # equipment resources have stopped. The same object may be exposed via
         # both _sio and _rpc_event_relay; close it exactly once.
         try:
-            from olt_redis_events import RedisStreamEventRelay
+            from olt_service.redis_events import RedisStreamEventRelay
             relays = []
             for relay in (getattr(self, "_sio", None),
                           getattr(self, "_rpc_event_relay", None)):
@@ -2047,7 +2047,7 @@ class ConnectionManager:
                              if k != t['name'] and v.get('host') == host]
                     for k in stale:
                         del self._rogue[k]
-                from uncfg_events import UncfgEvents
+                from olt_service.uncfg_events import UncfgEvents
                 if not hasattr(self, '_uncfg_events'):
                     self._uncfg_events = UncfgEvents()
                 self._uncfg_events.update(host or t['name'], onus)

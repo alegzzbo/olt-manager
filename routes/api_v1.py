@@ -11,7 +11,7 @@ Key format: 40-char hex (160-bit random).
 Keys stored in settings.json api_keys list (plaintext — treat file as secret).
 Each key has: key, name, role ('admin'|'user'), created_at, enabled.
 """
-from olt_service_ownership import olt_rpc_route_enabled
+from olt_service.ownership import olt_rpc_route_enabled
 import os
 import datetime
 from ipaddress import ip_address
@@ -91,7 +91,7 @@ def _safe_err(e: Exception, code: int = 500) -> tuple:
     """Log full error, return generic message to client."""
     import logging, os, traceback
     from connection_manager import OltUnreachable
-    from olt_rpc_adapter import (
+    from olt_rpc.adapter import (
         OltRpcBadRequest, OltRpcNotFound, OltRpcOltUnreachable, OltRpcUnavailable,
     )
     if isinstance(e, OltRpcBadRequest):
@@ -313,7 +313,7 @@ def _bras_rpc_enabled():
 
 
 def _bras_rpc():
-    from olt_rpc_adapter import OltReadOnlyRpcAdapter
+    from olt_rpc.adapter import OltReadOnlyRpcAdapter
     return OltReadOnlyRpcAdapter()
 
 
@@ -397,7 +397,7 @@ def v1_bras_traffic():
         bras = safe_bras_name(bras, load_settings())
         interface = safe_bras_interface(interface)
         if _bras_rpc_enabled():
-            from olt_rpc_adapter import OltRpcOltUnreachable
+            from olt_rpc.adapter import OltRpcOltUnreachable
             try:
                 return ok(data=_bras_rpc().bras_traffic(bras, interface))
             except OltRpcOltUnreachable as e:
@@ -422,7 +422,7 @@ def _onu_full(olt_name: str, onu_addr: str):
     Returns (data, timestamp, None) or (None, None, error_response).
     """
     if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter, OltRpcBadRequest, OltRpcNotFound
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter, OltRpcBadRequest, OltRpcNotFound
         try:
             return OltReadOnlyRpcAdapter().detail(olt_name, onu_addr), observation_time(), None
         except OltRpcNotFound as exc:
@@ -485,7 +485,7 @@ def v1_onu_signal(olt_name, onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
     try:
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().optical(olt_name, onu_addr)
             sigs = result.get('signals') or {}
             return ok(data={'signals': sigs, 'online': bool(sigs)})
@@ -555,7 +555,7 @@ def v1_onu_action(olt_name, onu_addr):
                       'user': getattr(g, 'api_user', 'api') or 'api',
                       'operation_id': operation_id}
             try:
-                from olt_rpc_adapter import OltReadOnlyRpcAdapter
+                from olt_rpc.adapter import OltReadOnlyRpcAdapter
                 result = OltReadOnlyRpcAdapter(timeout=120.0).onu_flap(params)
             except Exception:
                 return jsonify({'ok': False,
@@ -577,7 +577,7 @@ def v1_onu_action(olt_name, onu_addr):
                   'user': getattr(g, 'api_user', 'api') or 'api',
                   'operation_id': operation_id}
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=90.0).onu_action(params)
         except Exception:
             return jsonify({'ok': False,
@@ -638,7 +638,7 @@ def _reg_execute(olt_name: str, d: dict):
         user = getattr(g, 'api_user', 'api') or 'api'
         params = {**data, 'user': user, 'operation_id': operation_id}
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=150.0).onu_register(params)
         except Exception:
             return jsonify({'ok': False,
@@ -679,7 +679,7 @@ def v1_onu_operation_status(operation_id):
     if not olt_rpc_route_enabled("OLT_RPC_ROUTING"):
         return err('RPC routing is not enabled', 409)
     try:
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
         result = OltReadOnlyRpcAdapter().onu_operation_status(operation_id)
         return ok(data=result)
     except Exception:
@@ -739,7 +739,7 @@ def v1_onu_register_auto(olt_name):
     cd_key = ''
     try:
         if service_rpc:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             rpc = OltReadOnlyRpcAdapter(timeout=60.0)
         # 1. where is this SN?
         rec = None
@@ -897,7 +897,7 @@ def v1_onu_search(olt_name):
         return err(str(e), 400)
     try:
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().search_by_sn(olt_name, sn)
             return ok(data={'sn': sn, 'found': result.get('found', [])})
         from olt_driver import get_olt_config, olt_run
@@ -919,7 +919,7 @@ def v1_onu_macs(olt_name, onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
     try:
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().mac(olt_name, onu_addr)
             return ok(data=result.get('macs', []))
         from olt_driver import get_olt_config, cmd as vcmd, olt_run
@@ -944,7 +944,7 @@ def v1_onu_eth(olt_name, onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
     try:
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().eth(olt_name, onu_addr)
             return ok(data=result.get('eth_ifaces', []))
         from olt_driver import get_olt_config, cmd as vcmd, olt_run
@@ -1003,7 +1003,7 @@ def v1_olt_unconfigured_all():
     result = {}
     try:
         if live and olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             rpc = OltReadOnlyRpcAdapter()
             rpc.uncfg_check()
             uncfg_snapshot = rpc.uncfg_status()
@@ -1041,7 +1041,7 @@ def v1_olt_unconfigured_all():
                     result[name] = r
         else:
             if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-                from olt_rpc_adapter import OltReadOnlyRpcAdapter
+                from olt_rpc.adapter import OltReadOnlyRpcAdapter
                 uncfg_snapshot = OltReadOnlyRpcAdapter().uncfg_status()
             else:
                 uncfg_snapshot = cm.get_rogue()
@@ -1066,7 +1066,7 @@ def v1_olt_unconfigured(olt_name):
     """List unconfigured (unregistered) ONU of one OLT — live (SNMP, telnet fallback)."""
     try:
         if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=45.0).reg_unconfigured(olt_name)
             return ok(data=_uncfg_view(result.get('onus', [])),
                       source=result.get('source', ''))
@@ -1083,7 +1083,7 @@ def v1_olt_profiles(olt_name):
     """List ONU types / service profiles of the OLT (Oxidized cache first, then telnet)."""
     try:
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().reg_profiles(olt_name)
             return ok(data=result.get('profiles', []), source=result.get('source', ''))
         from olt_driver import get_olt_config, olt_run
@@ -1173,7 +1173,7 @@ def v1_olt_ports(olt_name):
     """Discover physical GPON ports via IF-MIB::ifDescr, including empty ports."""
     try:
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().olt_ports(olt_name)
             ports = result.get('ports', [])
             return observed({'olt': olt_name, 'ports': ports, 'count': len(ports)},
@@ -1221,7 +1221,7 @@ def v1_port_signals(olt_name):
         return ersp
     try:
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().port_signals(olt_name, olt_port)
             entries = result.get('entries', [])
         else:
@@ -1253,7 +1253,7 @@ def v1_port_state(olt_name):
     phase_filter = (request.args.get('phase') or 'all').strip().lower()
     try:
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().port_state(olt_name, olt_port)
             states = _format_api_states(result.get('states', []))
             if phase_filter and phase_filter != 'all':
@@ -1309,7 +1309,7 @@ def v1_port_action(olt_name):
                   'user': getattr(g, 'api_user', 'api') or 'api',
                   'operation_id': operation_id}
         try:
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=90.0).port_action(params)
         except Exception:
             return jsonify({'ok': False,
@@ -1356,7 +1356,7 @@ def v1_olt_state_all(olt_name):
     phase_filter = request.args.get('phase', '').strip().lower()
     try:
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter().state_all(olt_name)
             states = _format_api_states(result.get('states', []))
             if phase_filter:

@@ -5,44 +5,44 @@ import tests  # noqa: F401  (hermetic SQLite/config test environment)
 
 import unittest
 from unittest.mock import Mock
-from uncfg_events import UncfgEvents
+from olt_service.uncfg_events import UncfgEvents
 from socket_access import clients, revoke_user
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from unittest.mock import patch
-import read_singleflight as sf
+import olt_service.singleflight as sf
 from time import monotonic, sleep
-from telnet_read_cache import TelnetReadCache, optical_read
+from olt_service.telnet_read_cache import TelnetReadCache, optical_read
 import asyncio
-from olt_priority_queue import (OltPriorityQueue, Priority, QueueFull,
+from olt_service.priority_queue import (OltPriorityQueue, Priority, QueueFull,
                                 QueueClosed, QueueReset, QueueWaitTimeout)
 import sys
 import types
 from types import MethodType, SimpleNamespace
-from olt_priority_queue import OltPriorityQueue, Priority
+from olt_service.priority_queue import OltPriorityQueue, Priority
 import os
 import tempfile
 from pathlib import Path
 from olt_connection_service import OwnershipLock
-from olt_rpc_client import RpcClient
-from olt_rpc_server import RpcServer
+from olt_rpc.client import RpcClient
+from olt_rpc.server import RpcServer
 from unittest.mock import Mock, AsyncMock
 from olt_connection_service import build_handlers
-from olt_service_config import ConfigUnavailable, load_olt_inventory
+from olt_service.config import ConfigUnavailable, load_olt_inventory
 from unittest.mock import AsyncMock, Mock, patch
-from olt_rpc_diagnostics import _identity
-from olt_rpc_adapter import OltReadOnlyRpcAdapter, OltRpcUnavailable
-from olt_rpc_operations import OperationLedger, OperationConflict, delete_onu, _validate_register
+from olt_rpc.diagnostics import _identity
+from olt_rpc.adapter import OltReadOnlyRpcAdapter, OltRpcUnavailable
+from olt_rpc.operations import OperationLedger, OperationConflict, delete_onu, _validate_register
 import contextlib
 import sqlite3
-from olt_rpc_migration import _vlan_rules, allocate_onu_ids, validate_migration_params
+from olt_rpc.migration import _vlan_rules, allocate_onu_ids, validate_migration_params
 from unittest.mock import Mock, patch
-from olt_rpc_events import RpcEventRelay
-from olt_rpc_adapter import OltReadOnlyRpcAdapter
+from olt_rpc.events import RpcEventRelay
+from olt_rpc.adapter import OltReadOnlyRpcAdapter
 import json
-from olt_redis_events import RedisStreamEventRelay
+from olt_service.redis_events import RedisStreamEventRelay
 from olt_event_bridge import EventBridge
-from olt_service_monitors import (
+from olt_service.monitors import (
     MonitorOwnershipError, build_olt_health_targets, start_service_monitors,
 )
 from connection_manager import ConnectionManager
@@ -173,11 +173,11 @@ class TelnetCacheTests(unittest.TestCase):
 
     def test_expiry_and_limit(self):
         cache = TelnetReadCache(ttl=2, limit=1)
-        with patch('telnet_read_cache.monotonic', return_value=10):
+        with patch('olt_service.telnet_read_cache.monotonic', return_value=10):
             cache.read(('a',), lambda: ['a'], bool)
             cache.read(('b',), lambda: ['b'], bool)
             self.assertEqual(len(cache.cache), 1)
-        with patch('telnet_read_cache.monotonic', return_value=13):
+        with patch('olt_service.telnet_read_cache.monotonic', return_value=13):
             self.assertEqual(cache.read(('b',), lambda: ['new'], bool), ['new'])
 
     def test_barrier_invalidates_and_bypasses(self):
@@ -503,7 +503,7 @@ class Stage5BGammaTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["revision"]), 64)
 
     def test_database_failure_does_not_return_empty_inventory(self):
-        with patch("olt_service_config._read_authoritative_settings", side_effect=ConfigUnavailable("db down")):
+        with patch("olt_service.config._read_authoritative_settings", side_effect=ConfigUnavailable("db down")):
             with self.assertRaises(ConfigUnavailable):
                 load_olt_inventory()
 
@@ -541,7 +541,7 @@ class Stage5BDelta1Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["health"]["dead"])
 
     async def test_diagnostics_reject_invalid_onu_before_io(self):
-        from olt_rpc_diagnostics import optical
+        from olt_rpc.diagnostics import optical
         with self.assertRaises(ValueError):
             await optical({"olt": "OLT-A", "onu": "show running-config"})
 
@@ -698,7 +698,7 @@ class Stage5BDelta2BTests(unittest.TestCase):
         self.db_module.execute = lambda conn, sql, params=(): conn.execute(sql, params).lastrowid
         self.patch_db = patch.dict(sys.modules, {"db": self.db_module})
         self.patch_db.start()
-        from olt_operation_journal import OperationJournal
+        from olt_service.operation_journal import OperationJournal
         self.journal = OperationJournal()
 
     def tearDown(self):
@@ -711,7 +711,7 @@ class Stage5BDelta2BTests(unittest.TestCase):
         self.assertTrue(row["_created"])
         self.journal.finish("register-op-0001", "a" * 64,
                             {"state": "completed", "ok": True, "output": "secret transcript"})
-        from olt_operation_journal import OperationJournal
+        from olt_service.operation_journal import OperationJournal
         again = OperationJournal().get("register-op-0001")
         self.assertEqual(again["state"], "completed")
         self.assertTrue(again["result"]["ok"])
@@ -733,7 +733,7 @@ class Stage5BDelta2BTests(unittest.TestCase):
 
     def test_persistent_ledger_deduplicates_after_new_ledger_instance(self):
         import asyncio
-        from olt_rpc_operations import OperationLedger
+        from olt_rpc.operations import OperationLedger
         calls = []
         async def callback():
             calls.append(1)
@@ -754,7 +754,7 @@ class Stage5BDelta2BTests(unittest.TestCase):
 
     def test_persistent_ledger_never_replays_interrupted_operation(self):
         import asyncio
-        from olt_rpc_operations import OperationLedger
+        from olt_rpc.operations import OperationLedger
         async def run():
             import hashlib, json
             payload = {"id": 2}
