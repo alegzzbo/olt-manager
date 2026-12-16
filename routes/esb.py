@@ -25,10 +25,23 @@ import time as _time
 import threading as _threading
 from timeutil import utcnow
 _mem: dict = {}
+_mem_epoch: int | None = None
 _mem_lock = _threading.Lock()
 
 
+def _sync_esb_epoch() -> None:
+    """Drop in-process ESB cache if another worker flushed or changed ESB config."""
+    global _mem_epoch
+    from cluster_state import get_epoch
+    remote = get_epoch('esb')
+    if remote is not None and remote != _mem_epoch:
+        with _mem_lock:
+            _mem.clear()
+            _mem_epoch = remote
+
+
 def _mem_get(kind: str, key: str):
+    _sync_esb_epoch()
     with _mem_lock:
         e = _mem.get((kind, key))
     if e and e[0] > _time.monotonic():
@@ -37,6 +50,7 @@ def _mem_get(kind: str, key: str):
 
 
 def _mem_set(kind: str, key: str, val, ttl: float = MEM_TTL) -> None:
+    _sync_esb_epoch()
     with _mem_lock:
         if len(_mem) > 5000:
             _mem.clear()
@@ -182,6 +196,8 @@ def _cache_invalidate(q: str) -> None:
         with db_conn() as conn:
             execute(conn, 'DELETE FROM esb_cache WHERE login=? OR sn=?', (key, key))
             execute(conn, 'DELETE FROM esb_cache_list WHERE q=?', (key,))
+        from cluster_state import bump_epoch
+        bump_epoch('esb')
     except Exception as e:
         log.debug(f'ESB cache_invalidate: {e}')
 
@@ -577,6 +593,11 @@ def cache_clear():
             execute(conn, 'DELETE FROM esb_cache_list')
         with _mem_lock:
             _mem.clear()
+            global _mem_epoch
+            from cluster_state import bump_epoch
+            epoch = bump_epoch('esb')
+            if epoch is not None:
+                _mem_epoch = epoch
         return jsonify({'deleted': True})
     except Exception:
         return jsonify({'error': 'Ошибка очистки кэша'}), 500

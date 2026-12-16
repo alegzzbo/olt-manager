@@ -18,9 +18,9 @@ cp deploy/olt-man.service.example olt-man.service      # поправьте пу
    - Запуск вручную: `venv/bin/gunicorn -c gunicorn.conf.py 'app:create_app()'` (порт 5000).
    - Служба: `sudo cp olt-man.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now olt-man`.
 2. **Выделенный сервис соединений (`OLT_CONNECTION_OWNER=service`, рекомендуемый для продакшена):**
-   - [deploy/olt-connection.service.example](../deploy/olt-connection.service.example) (`olt_connection_service.py`, `OLT_CONNECTION_PROCESS=service`) — единственный владелец Telnet-пулов OLT, сессий BRAS, фонового TCP-мониторинга (`OLT_HEALTH`, `OLT_ENABLE_SERVICE_MONITORS=1`), опроса Unconfigured ONU и фонового воркера аварий; отвечает Flask по Unix-сокету RPC (`OLT_RPC_SOCKET`).
+   - [deploy/olt-connection.service.example](../deploy/olt-connection.service.example) (`olt_connection_service.py`, `OLT_CONNECTION_PROCESS=service`) — единственный владелец Telnet-пулов OLT, сессий BRAS, фонового TCP-мониторинга (`OLT_HEALTH`, `OLT_ENABLE_SERVICE_MONITORS=1`), опроса Unconfigured ONU, автосинхронизации Oxidized (`auto_sync`) и фонового воркера аварий; отвечает Flask по Unix-сокету RPC (`OLT_RPC_SOCKET`).
    - [deploy/olt-event-bridge.service.example](../deploy/olt-event-bridge.service.example) (`olt_event_bridge.py`) — переносит события аварий и Uncfg из Redis Streams в Socket.IO через Redis Pub/Sub.
-   - [deploy/olt-man.service.example](../deploy/olt-man.service.example) (`OLT_CONNECTION_PROCESS=flask`) — обслуживает HTTP/UI и REST API, не открывая прямых Telnet/SNMP/BRAS-соединений (без локального fallback).
+   - [deploy/olt-man.service.example](../deploy/olt-man.service.example) (`OLT_CONNECTION_PROCESS=flask`) — обслуживает HTTP/UI и REST API, не открывая прямых Telnet/SNMP/BRAS-соединений (без локального fallback). При MariaDB и Redis можно задать `GUNICORN_WORKERS > 1`: кэши настроек/пользователей/ESB, rate limits, блокировки импорта Telegram и отзыв Socket.IO координируются через [cluster_state.py](../cluster_state.py). На обратном прокси (nginx) для `/socket.io/` при нескольких воркерах включите `ip_hash` (sticky sessions), чтобы HTTP long-polling до апгрейда на WebSocket не распадался между воркерами.
    - Порядок запуска: `redis-server` → `olt-connection` (дождаться создания `/run/olt-connection/rpc.sock`) → `olt-event-bridge` → `olt-man`.
 
 ### Переменные окружения
@@ -51,7 +51,10 @@ cp deploy/olt-man.service.example olt-man.service      # поправьте пу
 | `OLT_ENABLE_SERVICE_MONITORS=1` | разрешить запуск OLT/BRAS health-check и Uncfg-поллинга внутри `olt-connection.service` |
 | `OLT_RPC_SOCKET`, `OLT_CONNECTION_LOCK`, `OLT_RPC_TOKEN` | Unix-сокет RPC (`/run/olt-connection/rpc.sock`), lock-файл и общий токен ≥ 32 символов |
 | `OLT_REDIS_STREAM_URL`, `OLT_REDIS_EVENT_STREAM` | URL Redis и имя stream для событий (`redis://127.0.0.1:6379/2`, `olt:events:v1`) |
+| `OLT_REDIS_STATE_URL` | опциональный отдельный Redis URL для межворкерного состояния (иначе используется `OLT_REDIS_STREAM_URL`) |
 | `OLT_SOCKETIO_REDIS_URL`, `OLT_SOCKETIO_CHANNEL` | очередь Redis для Flask-SocketIO (`redis://127.0.0.1:6379/1`, `olt-manager`) |
+| `GUNICORN_WORKERS` | число воркеров Gunicorn (по умолчанию `1`; значение `>1` разрешено только с `OLT_CONNECTION_OWNER=service`, MariaDB и Redis) |
+| `OLT_DB_POOL_SIZE` | размер пула соединений БД на воркер (по умолчанию `16`, при `GUNICORN_WORKERS>1` масштабируется автоматически) |
 
 ## 2. Первая настройка (в браузере)
 

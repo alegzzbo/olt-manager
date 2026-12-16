@@ -25,6 +25,11 @@ def import_telegram():
     _role = session.get('role', '') or ''
     if not _telegram_import_lock.acquire(blocking=False):
         return jsonify({'error': 'Импорт Telegram уже выполняется'}), 409
+    from cluster_state import try_dist_lock, release_dist_lock
+    dist_ok, dist_token = try_dist_lock('telegram_import', ttl_sec=600)
+    if not dist_ok:
+        _telegram_import_lock.release()
+        return jsonify({'error': 'Импорт Telegram уже выполняется'}), 409
     try:
         force_full = request.form.get('full', '') == '1'
         # Non-admins can only do incremental import
@@ -60,6 +65,7 @@ def import_telegram():
         log.error(f'address import error: {e}')
         return jsonify({'error': safe_error(e)}), 500
     finally:
+        release_dist_lock('telegram_import', dist_token)
         _telegram_import_lock.release()
 
 

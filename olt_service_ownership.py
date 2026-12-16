@@ -85,3 +85,43 @@ def incident_background_owner_allowed(environ=None) -> bool:
     process = str(env.get("OLT_CONNECTION_PROCESS", "flask")).strip().lower()
     expected = "service" if owner == "service" else "flask"
     return process == expected
+
+
+def configured_gunicorn_workers(environ=None) -> int:
+    """Return configured Gunicorn worker count (defaults to 1 on invalid/unset)."""
+    env = os.environ if environ is None else environ
+    raw = str(env.get("GUNICORN_WORKERS", "1") or "1").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
+def assert_multiworker_configuration_valid(environ=None, *,
+                                         db_backend: str | None = None) -> None:
+    """Fail fast before starting multiple Flask workers in an unsafe topology."""
+    env = os.environ if environ is None else environ
+    if olt_connection_process(env) == "service":
+        return
+    if configured_gunicorn_workers(env) <= 1:
+        return
+    if flask_owns_olt_connections(env):
+        raise RuntimeError(
+            "GUNICORN_WORKERS > 1 requires OLT_CONNECTION_OWNER=service; "
+            "refusing to spawn multiple Telnet/BRAS ConnectionManager owners"
+        )
+    backend = (db_backend or env.get("OLT_DB_TYPE") or "").strip().lower()
+    if backend == "sqlite":
+        raise RuntimeError(
+            "GUNICORN_WORKERS > 1 requires MariaDB (SQLite is single-worker only)"
+        )
+    has_state_redis = bool(
+        str(env.get("OLT_REDIS_STATE_URL") or "").strip()
+        or str(env.get("OLT_REDIS_STREAM_URL") or "").strip()
+    )
+    has_sio_redis = bool(str(env.get("OLT_SOCKETIO_REDIS_URL") or "").strip())
+    if not (has_state_redis and has_sio_redis):
+        raise RuntimeError(
+            "GUNICORN_WORKERS > 1 requires Redis (OLT_REDIS_STREAM_URL / "
+            "OLT_REDIS_STATE_URL and OLT_SOCKETIO_REDIS_URL)"
+        )

@@ -6,7 +6,8 @@ try:
     from app import safe_error
 except ImportError:
     def safe_error(e): return str(e)
-from db import load_settings, save_settings, invalidate_settings_cache, db_conn, fetchall, test_db_connection
+from db import (load_settings, save_settings, invalidate_settings_cache,
+                settings_write_lock, db_conn, fetchall, test_db_connection)
 
 settings_bp = Blueprint('settings', __name__)
 
@@ -90,17 +91,20 @@ def settings_post():
     if not d:
         return jsonify({'error': 'Empty request'}), 400
     d.pop('_secret_key', None)  # never allow client to overwrite secret key
-    old = load_settings()
+    with settings_write_lock():
+        old = load_settings()
 
-    # Preserve original api_keys — client only gets masked versions (key[:8]+'…')
-    # so we must not overwrite with masked values
-    incoming_keys = d.get('api_keys', [])
-    if any('…' in str(k.get('key', '')) for k in incoming_keys):
-        d['api_keys'] = old.get('api_keys', [])  # keep originals from DB
-    save_settings(d)
-    invalidate_settings_cache()
+        # Preserve original api_keys — client only gets masked versions (key[:8]+'…')
+        # so we must not overwrite with masked values
+        incoming_keys = d.get('api_keys', [])
+        if any('…' in str(k.get('key', '')) for k in incoming_keys):
+            d['api_keys'] = old.get('api_keys', [])  # keep originals from DB
+        save_settings(d)
+        invalidate_settings_cache()
     if d.get('esb') != old.get('esb'):
         try:
+            from cluster_state import bump_epoch
+            bump_epoch('esb')
             from routes.esb import _mem, _mem_lock
             with _mem_lock:
                 _mem.clear()
@@ -125,6 +129,8 @@ def settings_post():
                 rpc.uncfg_configure()
             if old.get("bras") != d.get("bras"):
                 rpc.bras_connect()
+            if old.get("oxidized") != d.get("oxidized"):
+                rpc.oxidized_configure()
         except Exception:
             import logging
             logging.getLogger(__name__).exception(
@@ -134,12 +140,11 @@ def settings_post():
                 'settings_saved': True,
             }), 503
 
-    # Oxidized sync is an HTTP integration, not an OLT Telnet poller; it
-    # intentionally remains owned by the web application in both modes.
-    cm.stop_oxidized_timer()
-    oxd = d.get('oxidized', {})
-    if oxd.get('auto_sync') and oxd.get('url'):
-        cm.start_oxidized_timer(int(oxd.get('auto_sync_interval', 3600)))
+    if flask_owns_olt_connections():
+        cm.stop_oxidized_timer()
+        oxd = d.get('oxidized', {})
+        if oxd.get('auto_sync') and oxd.get('url'):
+            cm.start_oxidized_timer(int(oxd.get('auto_sync_interval', 3600)))
     return jsonify({'ok': True})
 
 

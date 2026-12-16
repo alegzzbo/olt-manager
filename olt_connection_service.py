@@ -18,6 +18,43 @@ from olt_connection_service_lock import OwnershipLock
 from olt_service_config import load_olt_inventory
 
 
+def reconcile_service_pools(manager: Any, settings: dict) -> dict:
+    """Reconcile service-owned OLT pools synchronously against *settings*."""
+    current_hosts = {
+        str(item.get("host")).strip()
+        for item in (settings.get("olts", []) if isinstance(settings, dict) else [])
+        if isinstance(item, dict) and item.get("host")
+    }
+    pools = getattr(manager, "_olt_pools", {})
+    existing_hosts = list(pools.keys()) if isinstance(pools, dict) else []
+    reset_hosts, closed_hosts = [], []
+    for host in existing_hosts:
+        if host in current_hosts:
+            manager.reset_olt_pool(host, restore=True)
+            reset_hosts.append(host)
+        else:
+            manager.close_pool_sync(host)
+            closed_hosts.append(host)
+    return {"reset": reset_hosts, "closed": closed_hosts}
+
+
+def configure_service_oxidized_timer(manager: Any, settings: dict) -> dict:
+    """Configure Oxidized auto-sync timer inside the service-owned ConnectionManager."""
+    manager.stop_oxidized_timer()
+    oxd = settings.get("oxidized", {}) if isinstance(settings, dict) else {}
+    if not isinstance(oxd, dict):
+        oxd = {}
+    url = str(oxd.get("url") or "").strip()
+    if not (oxd.get("auto_sync") and url):
+        return {"enabled": False}
+    try:
+        interval = max(60, min(86400, int(oxd.get("auto_sync_interval", 3600))))
+    except (TypeError, ValueError):
+        interval = 3600
+    manager.start_oxidized_timer(interval)
+    return {"enabled": True, "interval": interval}
+
+
 def build_handlers(manager: Any, inventory_state: dict | None = None, operation_ledger=None, event_relay=None) -> dict:
     """Build the narrow RPC surface while preserving Beta and Gamma callers.
 
@@ -251,22 +288,12 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
     async def monitor_reconcile_pools(params: dict) -> dict:
         """Reconcile service-owned pools after the web app saves OLT settings."""
         settings = await asyncio.to_thread(_service_settings)
-        current_hosts = {
-            str(item.get("host")).strip()
-            for item in settings.get("olts", [])
-            if isinstance(item, dict) and item.get("host")
-        }
-        pools = getattr(manager, "_olt_pools", {})
-        existing_hosts = list(pools.keys()) if isinstance(pools, dict) else []
-        reset_hosts, closed_hosts = [], []
-        for host in existing_hosts:
-            if host in current_hosts:
-                await asyncio.to_thread(manager.reset_olt_pool, host, restore=True)
-                reset_hosts.append(host)
-            else:
-                await asyncio.to_thread(manager.close_pool_sync, host)
-                closed_hosts.append(host)
-        return {"reset": reset_hosts, "closed": closed_hosts}
+        return await asyncio.to_thread(reconcile_service_pools, manager, settings)
+
+    async def oxidized_configure(params: dict) -> dict:
+        """Apply current DB Oxidized auto-sync settings in the service process."""
+        settings = await asyncio.to_thread(_service_settings)
+        return await asyncio.to_thread(configure_service_oxidized_timer, manager, settings)
 
     async def uncfg_configure(params: dict) -> dict:
         """Apply the current DB rogue-polling settings in the service process."""
@@ -430,6 +457,7 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         "uncfg.configure": uncfg_configure,
         "uncfg.check": uncfg_check,
         "uncfg.remove": uncfg_remove,
+        "oxidized.configure": oxidized_configure,
     }
 
 
@@ -502,8 +530,14 @@ async def _run() -> None:
         await server.start()
         # Incident recovery/RCA is a background producer too. Run its periodic
         # worker beside the service-owned ConnectionManager, never in Gunicorn.
+        from db import schema_init_lock, load_settings
         from incidents import ensure_tables as ensure_incident_tables, start_background as start_incident_background
-        await asyncio.to_thread(ensure_incident_tables)
+
+        def _init_inc_tables():
+            with schema_init_lock():
+                ensure_incident_tables()
+
+        await asyncio.to_thread(_init_inc_tables)
         await asyncio.to_thread(start_incident_background)
         # OLT health/Uncfg loops are intentionally opt-in. They must not run
         # until Delta 4 has transferred every Flask OLT operation to this
@@ -520,6 +554,11 @@ async def _run() -> None:
         from olt_service_ownership import olt_rpc_route_enabled
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
             bras_warmup_task = asyncio.create_task(_warmup_bras_startup(cm))
+            try:
+                await asyncio.to_thread(lambda: configure_service_oxidized_timer(cm, load_settings()))
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("Oxidized service timer init failed: %s", exc)
         # Read-only config discovery remains active regardless of monitor mode.
         while not stop.is_set():
             try:

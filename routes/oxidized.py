@@ -6,13 +6,14 @@ Oxidized integration — /api/oxidized/
 - Cache stored in oxidized_cache table, updated only when OLT config changes
   (uses mtime or md5 hash, same logic as the original oxidized scripts)
 """
-from olt_service_ownership import olt_rpc_route_enabled, flask_owns_olt_connections
+from olt_service_ownership import olt_rpc_route_enabled, flask_owns_olt_connections, olt_connection_process
 import re
 import hashlib
 import logging
 from flask import Blueprint, jsonify, request
 from auth import login_required, admin_required
-from db import load_settings, save_settings, invalidate_settings_cache, db_conn, execute, executemany, fetchall, fetchall_in, upsert_sql
+from db import (load_settings, save_settings, save_setting_key, settings_write_lock,
+                invalidate_settings_cache, db_conn, execute, executemany, fetchall, fetchall_in, upsert_sql)
 from timeutil import utcnow
 
 log = logging.getLogger(__name__)
@@ -300,6 +301,11 @@ def _do_sync(force: bool = False) -> None:
     Background-callable sync — replicates sync() logic without Flask context.
     Called by ConnectionManager.start_oxidized_timer().
     """
+    from cluster_state import try_dist_lock, release_dist_lock
+    ok_lock, lock_token = try_dist_lock('oxidized_autosync', ttl_sec=600)
+    if not ok_lock:
+        log.debug('Oxidized auto-sync skipped: another instance holds lock')
+        return
     try:
         cfg = _get_cfg()
         url = cfg.get('url', '').strip()
@@ -506,10 +512,17 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
                 changed = True
 
         if changed:
-            settings['olts'] = olts
-            save_settings(settings)
-            invalidate_settings_cache()
-            if not flask_owns_olt_connections():
+            with settings_write_lock():
+                save_setting_key('olts', olts)
+                invalidate_settings_cache()
+            if olt_connection_process() == "service":
+                try:
+                    from connection_manager import cm
+                    from olt_connection_service import reconcile_service_pools
+                    reconcile_service_pools(cm, {'olts': olts})
+                except Exception:
+                    log.exception("Oxidized auto-sync: local service pool reconciliation failed")
+            elif not flask_owns_olt_connections():
                 # Reconcile the service-owned pools after the shared settings
                 # have been persisted. RPC failure is logged; never use Flask CM.
                 try:
@@ -520,6 +533,8 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
             log.info('Oxidized auto-sync: settings saved')
     except Exception as e:
         log.warning(f'Oxidized _sync_olts_from_nodes error: {e}')
+    finally:
+        release_dist_lock('oxidized_autosync', lock_token)
 
 
 _SEARCH_DEFAULT_LIMIT = 200
@@ -1166,9 +1181,9 @@ def import_apply():
         else:
             skipped += 1
 
-    s['olts'] = olts
-    save_settings(s)
-    invalidate_settings_cache()
+    with settings_write_lock():
+        save_setting_key('olts', olts)
+        invalidate_settings_cache()
 
     return jsonify({
         'ok': True,
@@ -1236,8 +1251,9 @@ def sync_ips_from_oxidized():
             updated.append({'name': olt_name, 'old_ip': old_ip, 'new_ip': new_ip})
 
     if updated:
-        save_settings(settings)
-        invalidate_settings_cache()
+        with settings_write_lock():
+            save_setting_key('olts', settings['olts'])
+            invalidate_settings_cache()
         if not flask_owns_olt_connections():
             try:
                 from olt_rpc_adapter import OltReadOnlyRpcAdapter

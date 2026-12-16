@@ -75,7 +75,7 @@ class Delta4D5ERuntimeIntegrationTests(unittest.TestCase):
     def test_production_handler_registry_is_allowlisted(self):
         self.assertIn("olt.status", self.handlers)
         self.assertTrue(set(self.handlers).issubset(ALLOWED_METHODS))
-        self.assertEqual(len(self.handlers), 69)
+        self.assertEqual(len(self.handlers), 70)
 
     def test_flask_adapter_round_trips_through_real_service_socket(self):
         with RpcRuntimeHarness(self.socket_path, self.token, self.handlers):

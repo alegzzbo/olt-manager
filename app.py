@@ -57,6 +57,10 @@ _API_RL_CLEANUP = 200          # run cleanup every N requests regardless of map 
 
 def check_api_rate_limit(ip: str, limit: int = _API_RL_MAX) -> bool:
     """Returns True if request is allowed."""
+    from cluster_state import check_sliding_rate_limit
+    shared = check_sliding_rate_limit(f'api:{ip}', limit, _API_RL_WIN)
+    if shared is not None:
+        return shared[0]
     global _api_rl_req_count
     now = _time_m.time()
     with _api_rl_lock:
@@ -122,7 +126,9 @@ def _get_or_create_secret() -> str:
 
 
 def create_app() -> Flask:
-    from db import load_settings
+    from db import load_settings, db_type
+    from olt_service_ownership import assert_multiworker_configuration_valid
+    assert_multiworker_configuration_valid(db_backend=db_type())
     from connection_manager import cm
 
     # ── Logging setup ─────────────────────────────────────────────────────────
@@ -407,6 +413,8 @@ def create_app() -> Flask:
         message_queue=os.environ.get('OLT_SOCKETIO_REDIS_URL') or None,
         channel=os.environ.get('OLT_SOCKETIO_CHANNEL', 'olt-manager'),
     )
+    from socket_access import start_control_subscriber
+    start_control_subscriber(socketio)
 
     # Redis Streams are consumed by the dedicated olt-event-bridge service;
     # do not start a competing consumer in each Gunicorn worker.
@@ -496,12 +504,13 @@ def _do_background_init(cm, load_settings):
     """
     def _init():
         try:
-            from db import init_db, migrate_db, ensure_default_users
-            init_db()
-            migrate_db()
-            ensure_default_users()
+            from db import init_db, migrate_db, ensure_default_users, schema_init_lock
             from incidents import ensure_tables, start_background
-            ensure_tables()
+            with schema_init_lock():
+                init_db()
+                migrate_db()
+                ensure_default_users()
+                ensure_tables()
             start_background()
 
             s = load_settings()
@@ -532,11 +541,12 @@ def _do_background_init(cm, load_settings):
                     s.get('rogue_check_interval', 300),
                 )
 
-            oxd = s.get('oxidized', {})
-            if oxd.get('auto_sync') and oxd.get('url'):
-                cm.start_oxidized_timer(
-                    int(oxd.get('auto_sync_interval', 3600))
-                )
+            if flask_owns_olt_connections():
+                oxd = s.get('oxidized', {})
+                if oxd.get('auto_sync') and oxd.get('url'):
+                    cm.start_oxidized_timer(
+                        int(oxd.get('auto_sync_interval', 3600))
+                    )
         except Exception as e:
             log.error(f'background_init: {e}')
         finally:

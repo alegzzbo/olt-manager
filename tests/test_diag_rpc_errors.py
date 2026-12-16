@@ -145,6 +145,8 @@ class DiagRpcDomainErrorTests(unittest.TestCase):
                 # Verify genuine unexpected RPC internal error STILL fails closed with service unavailable
                 with patch.dict(os.environ, env, clear=False), \
                      patch('auth.load_users', return_value={'adm': {'role': 'admin', 'password': '', 'prefs': {}}}), \
+                     patch('olt_driver.get_olt_config', return_value=fake_cfg), \
+                     patch('olt_driver.olt_run', side_effect=fake_olt_run), \
                      patch('olt_rpc_diagnostics._detail_sync', side_effect=RuntimeError('unexpected bug')):
                     r_internal = client.post('/api/diag/onu',
                                              json={'olt': 'OLT-1', 'onu_addr': 'gpon-onu_1/1/1:1'},

@@ -96,6 +96,12 @@ LOGIN_BLOCK_SEC    = 600  # block for 10 minutes after exceeding
 
 def _check_rate_limit(ip: str) -> tuple[bool, int]:
     """Returns (allowed, retry_after_seconds)."""
+    from cluster_state import check_sliding_rate_limit
+    shared = check_sliding_rate_limit(
+        f'login:{ip}', LOGIN_MAX_ATTEMPTS, LOGIN_WINDOW_SEC, block_sec=LOGIN_BLOCK_SEC
+    )
+    if shared is not None:
+        return shared
     _cleanup_rate_limit()
     now = time.time()
     with _login_lock:
@@ -117,6 +123,8 @@ def _check_rate_limit(ip: str) -> tuple[bool, int]:
 
 
 def _clear_rate_limit(ip: str) -> None:
+    from cluster_state import clear_rate_limit
+    clear_rate_limit(f'login:{ip}')
     with _login_lock:
         _login_attempts.pop(ip, None)
 
@@ -216,9 +224,11 @@ def _admin_count(users: dict) -> int:
 
 def _revoke_sockets(name):
     from socket_access import clients, revoke_user
-    if clients:
-        from app import socketio
-        revoke_user(socketio, name)
+    from cluster_state import get_redis
+    if not clients and get_redis() is None:
+        return
+    from app import socketio
+    revoke_user(socketio, name)
 
 
 @auth_bp.post('/logout')

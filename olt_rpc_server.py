@@ -37,7 +37,7 @@ ALLOWED_METHODS = frozenset({
     "reg.free_lead", "reg.check_replace",
     "reg.profiles", "reg.vlan_from_profile", "reg.detect", "reg.unconfigured",
     "onu.copy.read_by_sn", "onu.copy.read_port", "onu.copy.read_port_oxidized", "onu.copy.discover_oxidized_port",
-    "oxidized.duplicates.check", "oxidized.duplicates.delete",
+    "oxidized.duplicates.check", "oxidized.duplicates.delete", "oxidized.configure",
     "onu.operation.status",
     "bras.status", "bras.connect", "bras.search", "bras.clear",
     "bras.clear_all", "bras.traffic", "monitor.snapshot", "monitor.reset_olt",

@@ -6,9 +6,11 @@
 # ── Worker ────────────────────────────────────────────────────────────────────
 # gthread: OS threads, compatible with CM's asyncio daemon thread.
 # DO NOT use gevent/eventlet — they patch asyncio and break CM.
-# Only 1 worker process — CM holds live Telnet sessions (process-level singleton).
+# Default is 1 worker (required for Podman / SQLite / OLT_CONNECTION_OWNER=flask).
+# Set GUNICORN_WORKERS>1 only with OLT_CONNECTION_OWNER=service, MariaDB, and Redis.
+import os as _os
 worker_class   = 'gthread'
-workers        = 1
+workers        = max(1, int(_os.environ.get('GUNICORN_WORKERS', '1') or '1'))
 threads        = 32         # more concurrent HTTP requests — multiple browser tabs
 worker_connections = 1000
 

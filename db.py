@@ -64,7 +64,24 @@ def db_type() -> str:
 import queue as _queue
 import time as _time
 
-_POOL_MAX  = 16
+def _configured_pool_max() -> int:
+    raw = os.environ.get('OLT_DB_POOL_SIZE', '').strip()
+    if raw:
+        try:
+            return max(1, min(64, int(raw)))
+        except ValueError:
+            pass
+    try:
+        from olt_service_ownership import configured_gunicorn_workers
+        workers = configured_gunicorn_workers()
+    except Exception:
+        workers = 1
+    if workers <= 1:
+        return 16
+    return max(4, min(16, 48 // workers))
+
+
+_POOL_MAX  = _configured_pool_max()
 _POOL_IDLE = 30      # seconds idle before MariaDB ping on checkout
 _pool: "_queue.LifoQueue" = _queue.LifoQueue(maxsize=_POOL_MAX)
 
@@ -476,6 +493,46 @@ _SCHEMA_MARIADB = '''
 '''
 
 
+@contextmanager
+def schema_init_lock(timeout: int = 30):
+    """Serialize startup schema/migration work across processes without pool side effects."""
+    from cluster_state import dist_lock
+    with dist_lock('schema_init', ttl_sec=max(30, int(timeout) + 15), wait_sec=float(timeout)):
+        if db_type() != 'mariadb':
+            yield
+            return
+        conn = None
+        locked = False
+        try:
+            conn = _connect_mariadb()
+            with conn.cursor() as cur:
+                cur.execute('SELECT GET_LOCK(%s, %s) AS ok', ('oltman_schema_init', int(timeout)))
+                row = cur.fetchone()
+                locked = bool(row and row.get('ok') == 1)
+        except Exception as exc:
+            log.debug('schema_init_lock mariadb fallback: %s', exc)
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = None
+        try:
+            yield
+        finally:
+            if conn is not None:
+                try:
+                    if locked:
+                        with conn.cursor() as cur:
+                            cur.execute('SELECT RELEASE_LOCK(%s)', ('oltman_schema_init',))
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
 def init_db() -> None:
     t = db_type()
     try:
@@ -876,6 +933,26 @@ import threading as _threading
 _settings_cache: dict | None = None
 _settings_lock = _threading.RLock()
 _settings_version = 0
+_settings_epoch_seen: int | None = None
+
+
+def _sync_settings_epoch() -> None:
+    """Invalidate local settings cache if another process bumped the shared epoch."""
+    global _settings_cache, _settings_version, _settings_epoch_seen
+    from cluster_state import get_epoch
+    remote = get_epoch('settings')
+    if remote is not None and remote != _settings_epoch_seen:
+        _settings_cache = None
+        _settings_epoch_seen = remote
+        _settings_version += 1
+
+
+@contextmanager
+def settings_write_lock():
+    """Serialize read-modify-write settings updates across threads and workers."""
+    from cluster_state import dist_lock
+    with dist_lock('settings_write', ttl_sec=30, wait_sec=10.0), _settings_lock:
+        yield
 
 
 def _load_settings_from_db(status: dict | None = None) -> dict:
@@ -954,8 +1031,9 @@ def _save_settings_kv(s: dict) -> None:
 
 def load_settings_with_version() -> tuple[dict, int]:
     """Return a settings snapshot and the version captured under the same lock."""
-    global _settings_cache, _settings_version
+    global _settings_cache, _settings_version, _settings_epoch_seen
     with _settings_lock:
+        _sync_settings_epoch()
         if _settings_cache is None:
             st: dict = {}
             snapshot = _load_settings_from_db(status=st)
@@ -970,6 +1048,7 @@ def load_settings_with_version() -> tuple[dict, int]:
 def settings_version() -> int:
     """Return the current settings-cache generation."""
     with _settings_lock:
+        _sync_settings_epoch()
         return _settings_version
 
 
@@ -985,17 +1064,21 @@ def invalidate_settings_cache() -> None:
 
 
 def save_settings(s: dict) -> None:
-    global _settings_cache, _settings_version
+    global _settings_cache, _settings_version, _settings_epoch_seen
     s.pop('db', None)
     with _settings_lock:
         _save_settings_kv(s)
         _settings_cache = json.loads(json.dumps(s))  # deep copy
         _settings_version += 1
+        from cluster_state import bump_epoch
+        epoch = bump_epoch('settings')
+        if epoch is not None:
+            _settings_epoch_seen = epoch
 
 
 def save_setting_key(key: str, value) -> None:
     """Атомарно обновить один ключ настроек, не затрагивая остальные ключи."""
-    global _settings_version
+    global _settings_version, _settings_epoch_seen
     if key in ('db', 'main', '_enc_key'):
         raise ValueError(f'Forbidden setting key: {key!r}')
     encoded = json.dumps(value, ensure_ascii=False)
@@ -1006,12 +1089,17 @@ def save_setting_key(key: str, value) -> None:
         if _settings_cache is not None:
             _settings_cache[key] = copy.deepcopy(value)
         _settings_version += 1
+        from cluster_state import bump_epoch
+        epoch = bump_epoch('settings')
+        if epoch is not None:
+            _settings_epoch_seen = epoch
 
 
 # ─── USERS (stored in app_users table) ───────────────────────────────────────
 
 _USERS_TTL = 3.0           # сек; load_users() вызывается на каждый запрос (проверка сессии)
 _users_cache: tuple[float, dict] | None = None
+_users_epoch_seen: int | None = None
 _users_cache_lock = _threading.Lock()
 
 
@@ -1021,12 +1109,24 @@ def _invalidate_users_cache() -> None:
         _users_cache = None
 
 
+def _bump_users_epoch() -> None:
+    global _users_epoch_seen
+    from cluster_state import bump_epoch
+    epoch = bump_epoch('users')
+    if epoch is not None:
+        with _users_cache_lock:
+            _users_epoch_seen = epoch
+
+
 def load_users() -> dict:
-    global _users_cache
+    global _users_cache, _users_epoch_seen
     now = _time.monotonic()
+    from cluster_state import get_epoch
+    remote = get_epoch('users')
     with _users_cache_lock:
         c = _users_cache
-    if c and now - c[0] < _USERS_TTL:
+        epoch_ok = remote is None or remote == _users_epoch_seen
+    if c and epoch_ok and now - c[0] < _USERS_TTL:
         return copy.deepcopy(c[1])
     try:
         with db_conn() as conn:
@@ -1039,6 +1139,7 @@ def load_users() -> dict:
                     } for r in rows}
             with _users_cache_lock:
                 _users_cache = (now, copy.deepcopy(users))
+                _users_epoch_seen = remote
             return users
     except Exception as e:
         # fail closed: при ошибке БД НЕ подставляем admin/admin
@@ -1063,6 +1164,7 @@ def save_users(users: dict) -> None:
             prefs_str = json.dumps(u.get('prefs', {}), ensure_ascii=False)
             execute(conn, sql, (username, u['password'], u.get('role', 'user'), prefs_str))
     _invalidate_users_cache()      # и после коммита: параллельное чтение могло закэшировать старое
+    _bump_users_epoch()
 
 
 def get_user_pref(username: str, key: str, default=None):
@@ -1088,6 +1190,7 @@ def set_user_pref(username: str, key: str, value) -> None:
                 'UPDATE app_users SET prefs=? WHERE username=?',
                 (json.dumps(prefs, ensure_ascii=False), username))
         _invalidate_users_cache()
+        _bump_users_epoch()
     except Exception as e:
         log.warning(f'set_user_pref error: {e}')
 
@@ -1107,5 +1210,6 @@ def ensure_default_users() -> None:
             execute(conn, sql + ' INTO app_users (username, password, role, prefs) VALUES (?,?,?,?)',
                     ('admin', generate_password_hash(password), 'admin', '{}'))
         _invalidate_users_cache()
+        _bump_users_epoch()
     except Exception as e:
         log.warning(f'ensure_default_users: {e}')

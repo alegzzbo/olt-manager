@@ -23,7 +23,7 @@ from flask import Blueprint, jsonify, request, session, g
 from functools import wraps
 
 from connection_manager import cm, OltUnreachable
-from db import load_settings, save_settings, db_conn, _settings_lock
+from db import load_settings, save_settings, settings_write_lock, db_conn, _settings_lock
 from parsers import enrich_session, parse_signals, OltOutputError
 from validators import safe_bras_interface, safe_bras_name, canon_iface, safe_sn, ValidationError
 
@@ -247,7 +247,7 @@ def create_key():
         'enabled':    True,
     }
     try:
-        with _settings_lock:
+        with settings_write_lock():
             s = load_settings()
             if any(k.get('name') == name for k in s.get('api_keys', [])):
                 return err('Ключ с таким именем уже существует', 409)
@@ -272,7 +272,7 @@ def revoke_key(key_prefix):
     if action not in ('disable', 'enable', 'delete'):
         return err("action: 'disable' | 'enable' | 'delete'")
     try:
-        with _settings_lock:
+        with settings_write_lock():
             s    = load_settings()
             keys = s.get('api_keys', [])
             hits = [i for i, k in enumerate(keys)
@@ -791,20 +791,35 @@ def v1_onu_register_auto(olt_name):
             return ok(data={'dry_run': True, 'plan': plan, **({'ignored_fields': ignored} if ignored else {})})
         # pause against double submits: same SN on same OLT within N minutes
         import time as _t
+        from cluster_state import claim_cooldown, release_cooldown
         key, now, cd = (olt_name, sn), _t.time(), _reg_auto_cooldown()
-        with _REG_AUTO_LOCK:
-            for k_ in [k_ for k_, t_ in _REG_AUTO_LAST.items() if now - t_ > 3600]:
-                del _REG_AUTO_LAST[k_]
-            last = _REG_AUTO_LAST.get(key)
-            if cd and last and now - last < cd and not (request.json or {}).get('force'):
-                wait = int(cd - (now - last)) + 1
+        cd_key = f'reg_auto:{olt_name}:{sn}'
+        force_reg = bool((request.json or {}).get('force'))
+        if cd and force_reg:
+            release_cooldown(cd_key)
+        shared_cd = claim_cooldown(cd_key, cd) if cd else None
+        if shared_cd is not None:
+            if not shared_cd[0] and not force_reg:
+                wait = shared_cd[1]
                 r_ = err(f'SN {sn} уже регистрировался через register-auto менее '
                          f'{cd // 60} мин назад. Повторите через {wait} с или передайте force:true', 429)
                 r_[0].headers['Retry-After'] = str(wait)
                 return r_
-            _REG_AUTO_LAST[key] = marked = now
+        else:
+            with _REG_AUTO_LOCK:
+                for k_ in [k_ for k_, t_ in _REG_AUTO_LAST.items() if now - t_ > 3600]:
+                    del _REG_AUTO_LAST[k_]
+                last = _REG_AUTO_LAST.get(key)
+                if cd and last and now - last < cd and not force_reg:
+                    wait = int(cd - (now - last)) + 1
+                    r_ = err(f'SN {sn} уже регистрировался через register-auto менее '
+                             f'{cd // 60} мин назад. Повторите через {wait} с или передайте force:true', 429)
+                    r_[0].headers['Retry-After'] = str(wait)
+                    return r_
+                _REG_AUTO_LAST[key] = now
         resp = _reg_execute(olt_name, d)
         if isinstance(resp, tuple):              # failed → allow an immediate retry
+            release_cooldown(cd_key)
             with _REG_AUTO_LOCK:
                 _REG_AUTO_LAST.pop(key, None)
         # add the diagnostics link to a successful answer
