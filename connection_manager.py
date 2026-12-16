@@ -1167,11 +1167,11 @@ class ConnectionManager:
                 d['retry_s'] = max(0, int(x._ka_retry_at - now_m)) if x._ka_retry_at else None
             return d
 
-        async def _tcp(host):
-            return await self._health_probe(host) if probe else None
+        async def _tcp(host, kind='olt'):
+            return await self._health_probe(host, [{'kind': kind}]) if probe else None
 
-        o_res = await asyncio.gather(*[_tcp(o['host']) for o in olts]) if olts else []
-        b_res = await asyncio.gather(*[_tcp(b['host']) for b in bras]) if bras else []
+        o_res = await asyncio.gather(*[_tcp(o['host'], 'olt') for o in olts]) if olts else []
+        b_res = await asyncio.gather(*[_tcp(b['host'], 'bras') for b in bras]) if bras else []
         out_o, out_b = [], []
         for o, tcp in zip(olts, o_res):
             pool = self._olt_pools.get(o['host'])

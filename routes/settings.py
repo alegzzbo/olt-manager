@@ -123,6 +123,8 @@ def settings_post():
             rogue_keys = ("rogue_enabled", "rogue_check_interval")
             if any(old.get(key) != d.get(key) for key in rogue_keys):
                 rpc.uncfg_configure()
+            if old.get("bras") != d.get("bras"):
+                rpc.bras_connect()
         except Exception:
             import logging
             logging.getLogger(__name__).exception(

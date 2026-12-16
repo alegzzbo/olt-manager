@@ -224,7 +224,8 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         command = f"show interfaces {iface}"
         output = await asyncio.to_thread(manager.bras_cmd, name, command, 60)
         if not output:
-            raise RuntimeError("no response from BRAS")
+            from connection_manager import OltUnreachable
+            raise OltUnreachable("Нет ответа от BRAS")
         from parsers import parse_traffic
         return parse_traffic(output)
 
@@ -432,6 +433,25 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
     }
 
 
+async def _warmup_bras_startup(manager: Any, *, settings_loader=None) -> dict:
+    """Warm up BRAS Telnet connections in the standalone Connection Service."""
+    import logging
+    try:
+        if settings_loader is None:
+            from db import load_settings
+            settings_loader = load_settings
+        settings = await asyncio.to_thread(settings_loader)
+        cfgs = settings.get("bras", []) if isinstance(settings, dict) else []
+        if not isinstance(cfgs, list) or not cfgs:
+            return {}
+        return await asyncio.to_thread(manager.init_bras, cfgs)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logging.getLogger(__name__).warning("BRAS startup warmup failed: %s", exc)
+        return {}
+
+
 async def _run() -> None:
     # Explicitly distinguish the service process from Flask even though both
     # read the shared EnvironmentFile and use OLT_CONNECTION_OWNER=service.
@@ -446,6 +466,7 @@ async def _run() -> None:
     ownership.acquire()
     cm = None
     server = None
+    bras_warmup_task = None
     try:
         # Import the module singleton in this process: exactly one manager instance
         # is created here. Do not start production routing from Gunicorn yet.
@@ -492,8 +513,13 @@ async def _run() -> None:
         if monitor_state.get("enabled"):
             import logging
             logging.getLogger(__name__).info(
-                "service OLT monitors enabled: health_targets=%s uncfg=%s",
-                monitor_state["health_targets"], monitor_state["uncfg_enabled"])
+                "service OLT monitors enabled: health_targets=%s bras_targets=%s uncfg=%s",
+                monitor_state["health_targets"],
+                monitor_state.get("bras_health_targets", 0),
+                monitor_state["uncfg_enabled"])
+        from olt_service_ownership import olt_rpc_route_enabled
+        if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+            bras_warmup_task = asyncio.create_task(_warmup_bras_startup(cm))
         # Read-only config discovery remains active regardless of monitor mode.
         while not stop.is_set():
             try:
@@ -512,6 +538,15 @@ async def _run() -> None:
         try:
             if server is not None:
                 await server.close()
+            if bras_warmup_task is not None:
+                if not bras_warmup_task.done():
+                    try:
+                        await asyncio.wait_for(bras_warmup_task, timeout=15.0)
+                    except asyncio.TimeoutError:
+                        bras_warmup_task.cancel()
+                        await asyncio.gather(bras_warmup_task, return_exceptions=True)
+                else:
+                    await asyncio.gather(bras_warmup_task, return_exceptions=True)
         finally:
             try:
                 try:

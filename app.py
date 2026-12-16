@@ -463,20 +463,23 @@ def create_app() -> Flask:
     # Heartbeat: TCP/23 каждые 10с; dead после 2 неудач -> мгновенные отказы вместо зависаний.
     # Отключить: OLT_HEALTH=0.
     if os.environ.get('OLT_HEALTH', '1') != '0':
-        def _health_targets():
-            from db import load_settings
-            from olt_service_ownership import flask_olt_health_enabled
-            s = load_settings()
-            # Keep Flask-owned BRAS health checks, but never probe OLTs from
-            # this process when the standalone Connection Service owns them.
-            t = ([{'kind': 'olt', 'name': o.get('name'), 'host': (o.get('host') or '').strip()}
-                  for o in s.get('olts', []) if o.get('host')]
-                 if flask_olt_health_enabled() else [])
-            t += [{'kind': 'bras', 'name': b.get('name'), 'host': (b.get('host') or '').strip()}
-                  for b in s.get('bras', []) if b.get('host')]
-            return t
-        from connection_manager import cm as _cm
-        _cm.start_health(_health_targets)
+        from olt_service_ownership import flask_olt_health_enabled, olt_rpc_route_enabled
+        if flask_olt_health_enabled() or not olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+            def _health_targets():
+                from db import load_settings
+                from olt_service_ownership import flask_olt_health_enabled, olt_rpc_route_enabled
+                s = load_settings()
+                # Never probe OLTs or BRAS from Flask once the standalone
+                # Connection Service owns them.
+                t = ([{'kind': 'olt', 'name': o.get('name'), 'host': (o.get('host') or '').strip()}
+                      for o in s.get('olts', []) if o.get('host')]
+                     if flask_olt_health_enabled() else [])
+                if not olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+                    t += [{'kind': 'bras', 'name': b.get('name'), 'host': (b.get('host') or '').strip()}
+                          for b in s.get('bras', []) if b.get('host')]
+                return t
+            from connection_manager import cm as _cm
+            _cm.start_health(_health_targets)
 
     return app
 
@@ -503,16 +506,17 @@ def _do_background_init(cm, load_settings):
 
             s = load_settings()
 
-            if s.get('bras'):
+            from olt_driver import get_olt_config
+            from olt_service_ownership import (
+                flask_owns_olt_connections, flask_olt_rogue_timer_enabled,
+                olt_rpc_route_enabled,
+            )
+            if s.get('bras') and not olt_rpc_route_enabled("OLT_RPC_ROUTING"):
                 try:
                     cm.init_bras(s['bras'])
                 except Exception as e:
                     log.warning(f'BRAS init: {e}')
 
-            from olt_driver import get_olt_config
-            from olt_service_ownership import (
-                flask_owns_olt_connections, flask_olt_rogue_timer_enabled,
-            )
             if flask_owns_olt_connections():
                 olt_cfgs = []
                 for olt in s.get('olts', []):

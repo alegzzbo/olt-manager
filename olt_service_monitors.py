@@ -1,9 +1,9 @@
-"""Background OLT monitoring owned by the standalone connection service.
+"""Background OLT and BRAS monitoring owned by the standalone connection service.
 
-This module deliberately starts only OLT health and Uncfg polling. BRAS and
-Oxidized remain with the web application. Activation is gated by an explicit
-ownership flag so the service cannot accidentally start a second Telnet owner
-while Flask still uses its in-process ConnectionManager.
+This module starts OLT health, BRAS health, and Uncfg polling inside the
+service process. Activation is gated by an explicit ownership flag so the
+service cannot accidentally start a second Telnet owner while Flask still uses
+its in-process ConnectionManager.
 """
 from __future__ import annotations
 
@@ -34,6 +34,27 @@ def build_olt_health_targets(settings: dict) -> list[dict]:
     return targets
 
 
+def build_bras_health_targets(settings: dict) -> list[dict]:
+    """Build one health target per configured BRAS IP/host."""
+    if not isinstance(settings, dict) or settings.get("bras") is None:
+        return []
+    bras_list = settings.get("bras")
+    if not isinstance(bras_list, list):
+        raise ValueError("invalid BRAS settings")
+    targets = []
+    seen = set()
+    for bras in bras_list:
+        if not isinstance(bras, dict):
+            continue
+        host = str(bras.get("host") or "").strip()
+        name = str(bras.get("name") or host).strip()
+        if not host or host in seen:
+            continue
+        seen.add(host)
+        targets.append({"kind": "bras", "name": name, "host": host})
+    return targets
+
+
 def start_service_monitors(manager, *,
                            settings_loader: Callable[[], dict] | None = None,
                            environ=None) -> dict:
@@ -60,10 +81,10 @@ def start_service_monitors(manager, *,
         raise ValueError("settings loader returned invalid settings")
 
     # The target callback re-reads DB settings every health interval, so added,
-    # removed or renamed OLTs are reflected without restarting the service.
+    # removed or renamed OLTs/BRAS are reflected without restarting the service.
     def targets():
         current = settings_loader()
-        return build_olt_health_targets(current)
+        return build_olt_health_targets(current) + build_bras_health_targets(current)
 
     manager.start_health(targets)
 
@@ -78,6 +99,7 @@ def start_service_monitors(manager, *,
     return {
         "enabled": True,
         "health_targets": len(build_olt_health_targets(settings)),
+        "bras_health_targets": len(build_bras_health_targets(settings)),
         "uncfg_enabled": rogue_enabled,
         "uncfg_interval": interval if rogue_enabled else None,
     }

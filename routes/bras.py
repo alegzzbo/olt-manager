@@ -2,7 +2,8 @@
 from flask import Blueprint, jsonify, request
 from auth import login_required
 from validators import safe_bras_interface, safe_bras_name
-import os
+from olt_rpc_adapter import OltRpcBadRequest, OltRpcOltUnreachable
+from olt_service_ownership import olt_rpc_route_enabled
 from parsers import enrich_session, parse_traffic
 from db import load_settings
 from logger import audit, get_current_user
@@ -14,7 +15,8 @@ except ImportError:
 bras_bp = Blueprint('bras', __name__, url_prefix='/api/bras')
 
 def _rpc_enabled():
-    return os.environ.get("OLT_RPC_ROUTING") == "1"
+    # Service ownership routes all BRAS operations through the Connection Service.
+    return olt_rpc_route_enabled("OLT_RPC_ROUTING")
 
 
 def _manager():
@@ -27,11 +29,21 @@ def _rpc():
     return OltReadOnlyRpcAdapter()
 
 
+def _bras_error(e: Exception):
+    if isinstance(e, (ValueError, OltRpcBadRequest)):
+        return jsonify({'error': str(e)}), 400
+    if isinstance(e, OltRpcOltUnreachable):
+        return jsonify({'error': str(e)}), 500
+    return jsonify({'error': safe_error(e)}), 500
+
 
 @bras_bp.get('/status')
 @login_required
 def status():
-    return jsonify(_rpc().bras_status() if _rpc_enabled() else _manager().bras_status())
+    try:
+        return jsonify(_rpc().bras_status() if _rpc_enabled() else _manager().bras_status())
+    except Exception as e:
+        return _bras_error(e)
 
 
 @bras_bp.post('/connect')
@@ -45,7 +57,7 @@ def connect():
             result = _manager().init_bras(s.get('bras', []))
         return jsonify({'status': result})
     except Exception as e:
-        return jsonify({'error': safe_error(e)}), 500
+        return _bras_error(e)
 
 
 @bras_bp.post('/search')
@@ -65,7 +77,7 @@ def search():
             enrich_session(sess, olts_cfg)
         return jsonify({'sessions': sessions, 'errors': errors})
     except Exception as e:
-        return jsonify({'error': safe_error(e)}), 500
+        return _bras_error(e)
 
 
 @bras_bp.post('/clear')
@@ -86,7 +98,7 @@ def clear():
     except Exception as e:
         audit(user, 'bras_clear', d.get('bras','?'),
               f"interface={d.get('interface','?')}", result=f'error: {e}')
-        return jsonify({'error': safe_error(e)}), 500
+        return _bras_error(e)
 
 
 @bras_bp.post('/clear_all')
@@ -116,7 +128,7 @@ def clear_all():
               f'total={len(sessions)} ok={ok} fail={fail}')
         return jsonify({'ok': ok, 'fail': fail})
     except Exception as e:
-        return jsonify({'error': safe_error(e)}), 500
+        return _bras_error(e)
 
 
 @bras_bp.post('/traffic')
@@ -132,7 +144,5 @@ def traffic():
         if not out:
             return jsonify({'error': 'Нет ответа от BRAS'}), 500
         return jsonify(parse_traffic(out))
-    except ValueError as e:
-        return jsonify({'error': str(e)}), 400
     except Exception as e:
-        return jsonify({'error': safe_error(e)}), 500
+        return _bras_error(e)
