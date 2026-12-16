@@ -684,19 +684,41 @@ def duplicates():
 
 
 
+def _chunk_rpc_locations(items: list, limit: int = 500) -> list[list]:
+    """Split large duplicate batches for RPC without fragmenting per-OLT order needlessly."""
+    if len(items) <= limit:
+        return [items]
+    from collections import defaultdict
+    ordered: list = []
+    if all(isinstance(x, dict) and isinstance(x.get('olt_name'), str) for x in items):
+        by_olt = defaultdict(list)
+        for item in items:
+            by_olt[item['olt_name'].strip()].append(item)
+        for grp in by_olt.values():
+            ordered.extend(grp)
+    else:
+        ordered = list(items)
+    return [ordered[i:i + limit] for i in range(0, len(ordered), limit)]
+
+
 @oxidized_bp.post('/duplicates/check')
 @login_required
 def duplicates_check():
     """Poll OLT via SNMP (fallback: telnet) for duplicate ONU states."""
-    import os
     locations = (request.json or {}).get('locations', [])
+    if not isinstance(locations, list) or not locations:
+        return jsonify({'error': 'locations required'}), 400
     if olt_rpc_route_enabled("OLT_RPC_OXIDIZED_DUPLICATES_CHECK"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=180.0).oxidized_duplicates_check(locations)
-            if not isinstance(result, dict) or not isinstance(result.get("results"), list):
-                return jsonify({"error": "invalid OLT service response"}), 502
-            return jsonify(result)
+            adapter = OltReadOnlyRpcAdapter(timeout=180.0)
+            results = []
+            for batch in _chunk_rpc_locations(locations):
+                result = adapter.oxidized_duplicates_check(batch)
+                if not isinstance(result, dict) or not isinstance(result.get("results"), list):
+                    return jsonify({"error": "invalid OLT service response"}), 502
+                results.extend(result["results"])
+            return jsonify({"results": results})
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception as exc:
@@ -791,17 +813,28 @@ def duplicates_delete():
     if not rpc_items and body.get('olt_name'):
         rpc_items = [{'olt_name': body['olt_name'],
                       'onu_iface': body.get('onu_iface', '')}]
+    if not isinstance(rpc_items, list) or not rpc_items:
+        return jsonify({'error': 'items required'}), 400
     if olt_rpc_route_enabled("OLT_RPC_OXIDIZED_DUPLICATES_DELETE"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=240.0).oxidized_duplicates_delete(rpc_items)
-            if not isinstance(result, dict) or not isinstance(result.get("results"), list):
-                return jsonify({"error": "invalid OLT service response"}), 502
+            adapter = OltReadOnlyRpcAdapter(timeout=240.0)
+            results = []
+            for batch in _chunk_rpc_locations(rpc_items):
+                part = adapter.oxidized_duplicates_delete(batch)
+                if not isinstance(part, dict) or not isinstance(part.get("results"), list):
+                    return jsonify({"error": "invalid OLT service response"}), 502
+                results.extend(part["results"])
+            result = {
+                "results": results,
+                "ok": sum(1 for x in results if x.get("ok")),
+                "failed": sum(1 for x in results if not x.get("ok")),
+            }
             # Keep the Oxidized DB cache in Flask; only the service process
             # performs equipment writes. Delete cache rows only after confirmed
             # successful OLT deletion results.
             removed = [(x.get("olt_name"), x.get("onu_iface"))
-                       for x in result["results"]
+                       for x in results
                        if x.get("ok") and x.get("olt_name") and x.get("onu_iface")]
             if removed:
                 try:

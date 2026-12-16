@@ -11,12 +11,13 @@ from collections import defaultdict
 from typing import Any
 
 _OLT_RE = re.compile(r"^[^;\|\x00-\x1f\x7f-\x9f]{1,128}$")
-_IFACE_RE = re.compile(r"^(gpon|epon)-onu_(\d+)/(\d+)/(\d+):(\d+)$", re.I)
+_IFACE_RE = re.compile(r"^(gpon|epon|xgpon|xpon)-onu_(\d+)/(\d+)/(\d+):(\d+)$", re.I)
+_MAX_LOCATIONS = 2048
 
 
 def _validate_locations(value: Any) -> list[dict]:
-    if not isinstance(value, list) or not 1 <= len(value) <= 512:
-        raise ValueError("locations must contain 1..512 items")
+    if not isinstance(value, list) or not 1 <= len(value) <= _MAX_LOCATIONS:
+        raise ValueError(f"locations must contain 1..{_MAX_LOCATIONS} items")
     result = []
     seen = set()
     for item in value:
@@ -24,7 +25,8 @@ def _validate_locations(value: Any) -> list[dict]:
             raise ValueError("invalid location")
         olt = item.get("olt_name")
         iface = item.get("onu_iface")
-        sn = item.get("sn", "")
+        raw_sn = item.get("sn")
+        sn = "" if raw_sn is None else raw_sn
         if not isinstance(olt, str) or not _OLT_RE.fullmatch(olt.strip()):
             raise ValueError("invalid OLT name")
         if not isinstance(iface, str) or not _IFACE_RE.fullmatch(iface.strip()):
@@ -113,15 +115,14 @@ def _delete_sync(locations: list[dict]) -> dict:
                                 "ok": False, "error": "bad format"})
                     continue
                 kind, a, b, c, onu_id = match.groups()
-                by_port[(f"{a}/{b}/{c}", kind.lower() == "epon")].append((int(onu_id), iface))
+                by_port[(f"{a}/{b}/{c}", f"{kind.lower()}-olt_")].append((int(onu_id), iface))
             if not by_port:
                 results.extend(bad)
                 continue
 
             commands = [(vendor_cmd(cfg, "conf_t"), prompt)]
-            for (port, is_epon), entries in by_port.items():
-                prefix = "epon-olt_" if is_epon else "gpon-olt_"
-                commands.append((f"interface {prefix}{port}", prompt))
+            for (port, olt_prefix), entries in by_port.items():
+                commands.append((f"interface {olt_prefix}{port}", prompt))
                 for onu_id, iface in sorted(entries):
                     commands.append((f"no onu {onu_id}", prompt))
                     deleted.append(iface)

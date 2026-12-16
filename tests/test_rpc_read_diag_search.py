@@ -345,6 +345,48 @@ class Delta4D4CTests(unittest.TestCase):
     def test_limits_batch_size(self):
         with self.assertRaises(ValueError):
             _validate_locations([])
+        # Must support real deployments with >512 duplicate locations (e.g. 676+), sn=None, and xgpon
+        large = [
+            {"olt_name": f"OLT-{i // 128}", "onu_iface": f"gpon-onu_1/1/{(i % 128) // 32 + 1}:{(i % 32) + 1}",
+             "sn": None if i == 0 else f"ZTEG{i:08X}"}
+            for i in range(680)
+        ]
+        large.append({"olt_name": "OLT-XG", "onu_iface": "xgpon-onu_1/2/3:4", "sn": "ZTEG9999"})
+        validated = _validate_locations(large)
+        self.assertEqual(len(validated), 681)
+        self.assertEqual(validated[0]["sn"], "")
+        self.assertEqual(validated[-1]["onu_iface"], "xgpon-onu_1/2/3:4")
+
+    def test_duplicates_check_route_chunks_large_rpc_batches(self):
+        from routes.oxidized import oxidized_bp
+        app = Flask(__name__)
+        app.secret_key = "test-oxd-dups"
+        app.register_blueprint(oxidized_bp)
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess["user"] = "adm"
+            sess["role"] = "admin"
+        locations = [
+            {"olt_name": f"OLT-{i % 4}", "onu_iface": f"gpon-onu_1/1/{(i // 64) + 1}:{(i % 64) + 1}", "sn": f"ZTEG{i:04X}"}
+            for i in range(676)
+        ]
+        batches = []
+
+        def fake_check(_self, batch):
+            batches.append(len(batch))
+            return {"results": [{"olt_name": x["olt_name"], "onu_iface": x["onu_iface"],
+                                 "status": "working", "last_change": ""} for x in batch]}
+
+        with patch.dict(os.environ, {
+            "OLT_CONNECTION_OWNER": "service",
+            "OLT_RPC_TOKEN": "t" * 40,
+        }, clear=False), \
+             patch("auth.refresh_session", return_value={"role": "admin"}), \
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.oxidized_duplicates_check", fake_check):
+            resp = client.post("/api/oxidized/duplicates/check", json={"locations": locations})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(len(resp.json["results"]), 676)
+        self.assertEqual(batches, [500, 176])
 
     def test_check_dispatches_validated_locations_to_worker(self):
         expected = {"results": []}
