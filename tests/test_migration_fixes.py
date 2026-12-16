@@ -194,3 +194,13 @@ class PackagingAndServiceUnitTests(unittest.TestCase):
                 self.assertIn("/home/alegzz/olt-man/venv/bin/", text)
         for name in ("olt-man.service.example", "olt-connection.service.example", "olt-event-bridge.service.example"):
             self.assertTrue((ROOT / "deploy" / name).is_file())
+        self.assertIn(
+            "Environment=OLT_ENABLE_SERVICE_MONITORS=1",
+            (ROOT / "deploy" / "olt-connection.service.example").read_text(encoding="utf-8"),
+        )
+        local_conn = ROOT / "olt-connection.service"
+        if local_conn.is_file():
+            self.assertIn(
+                "Environment=OLT_ENABLE_SERVICE_MONITORS=1",
+                local_conn.read_text(encoding="utf-8"),
+            )
