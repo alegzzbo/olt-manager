@@ -270,18 +270,24 @@ def create_app() -> Flask:
     # API rate limiting
     @app.before_request
     def _rate_limit():
-        from flask import request, jsonify
+        from flask import request, jsonify, session
         # Exempt login and SSE streams
         exempt = ('/api/auth/login',)
         if request.path.startswith('/api/') and request.path not in exempt:
-            # Valid integration keys have a separate quota; invalid keys use the IP quota.
+            # Valid integration keys and verified operator sessions use higher
+            # quotas than unauthenticated IPs so multi-tab polling and batch
+            # Socket.IO incident updates do not cause false 429 bursts.
             key = (request.headers.get('X-API-Key') or '').strip()
+            ip = request.remote_addr or ''
             if key and _valid_api_key(key):
                 import hashlib
                 bucket = 'key:' + hashlib.sha256(key.encode()).hexdigest()
                 allowed = check_api_rate_limit(bucket, limit=300)
+            elif session.get('user'):
+                bucket = f"user:{session.get('user')}:{ip}"
+                allowed = check_api_rate_limit(bucket, limit=240)
             else:
-                allowed = check_api_rate_limit(request.remote_addr or '')
+                allowed = check_api_rate_limit(ip)
             if not allowed:
                 return jsonify({'error': 'Слишком много запросов'}), 429
 

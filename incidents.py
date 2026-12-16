@@ -504,11 +504,11 @@ def _mark_recovered(iid: int, reason: str) -> None:
     inc = _get(iid)
     if not inc or inc['status'] not in ACTIVE:
         return
-    with db_conn() as c:
+    with _lock, db_conn() as c:
         execute(c, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
                    "close_reason=? WHERE id=?", (_now(), reason, iid))
         _close_children(c, iid, 'recovered', 'auto', reason)
-    _emit_update(iid, status='recovered')
+    _emit_update(iid, status='recovered', title=_title(inc))
     threading.Thread(target=_send,
                      args=(f"✅ Авария #{iid} ({_title(inc)}) восстановлена",),
                      daemon=True).start()
@@ -791,12 +791,12 @@ def enrich(iid: int, force: bool = False) -> None:
     elif reach == 'unknown_service':
         note = 'Connection Service недоступен — проверка OLT и SNMP не выполнена'
 
-    with db_conn() as cn:
+    with _lock, db_conn() as cn:
         execute(cn, 'UPDATE incidents SET cause_tag=?, cause_note=?, cause_json=?, term_json=?, '
                     'olt_reach=?, enrich_error=?, analyzed_at=? WHERE id=?',
                 (tag, note, json.dumps(snmp, ensure_ascii=False) if snmp else '',
                  json.dumps(term, ensure_ascii=False) if term else '', reach, err, _now(), iid))
-    _emit_update(iid, cause_tag=tag, cause_note=note)
+    _emit_update(iid, cause_tag=tag, cause_note=note, title=_title(inc))
 
 
 def _device_ip(name: str, iid: int) -> str:
@@ -840,7 +840,7 @@ def _enrich_switch(inc: dict, c: dict) -> None:
             _store_sessions(iid, vl.fetch_sessions(
                 c, _sw_names(name), inc['port'], 'stop', start, end, iface=True))
             logs = vl.fetch_syslog(c, hosts, start, end, 300)
-            with db_conn() as cn:
+            with _lock, db_conn() as cn:
                 rows = fetchall(cn, 'SELECT cause, COUNT(*) AS n FROM incident_sessions '
                                     'WHERE incident_id=? GROUP BY cause', (iid,))
                 tot = fetchone(cn, 'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM '
@@ -858,10 +858,10 @@ def _enrich_switch(inc: dict, c: dict) -> None:
         except Exception as e:
             err = f'VictoriaLogs: {e}'[:250]
     tag, note = ('switch_down', f'Коммутатор {name} ({ip}) не отвечает (TCP/ping)') if reach == 'down' else ('', '')
-    with db_conn() as cn:
+    with _lock, db_conn() as cn:
         execute(cn, 'UPDATE incidents SET cause_tag=?, cause_note=?, olt_reach=?, enrich_error=?, '
                     'analyzed_at=? WHERE id=?', (tag, note, reach, err, _now(), iid))
-    _emit_update(iid, cause_tag=tag, cause_note=note)
+    _emit_update(iid, cause_tag=tag, cause_note=note, title=_title(inc))
 
 
 def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict) -> dict:
@@ -876,7 +876,7 @@ def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict) -> dict:
     hosts = names + ([ocfg['host']] if ocfg and ocfg.get('host') else [])
     s_start = (t0 - datetime.timedelta(minutes=c['syslog_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
     logs = vl.fetch_syslog(c, hosts, s_start, end, 300)
-    with db_conn() as cn:
+    with _lock, db_conn() as cn:
         execute(cn, 'DELETE FROM incident_logs WHERE incident_id=?', (inc['id'],))
         for r in logs[:200]:
             execute(cn, 'INSERT INTO incident_logs (incident_id,ts,host,msg) VALUES (?,?,?,?)',
@@ -894,7 +894,9 @@ def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict) -> dict:
 
 
 def _store_sessions(iid: int, sessions: list[dict]) -> None:
-    with db_conn() as cn:
+    if not sessions:
+        return
+    with _lock, db_conn() as cn:
         have = {r['skey'] for r in fetchall(
             cn, 'SELECT skey FROM incident_sessions WHERE incident_id=?', (iid,))}
         for s in sessions:
@@ -985,16 +987,16 @@ def _apply_recovery_status(iid: int, pct: int) -> None:
     if not inc or inc['status'] not in ACTIVE or pct < 0:
         return
     if pct >= c['recovery_full_pct']:
-        with db_conn() as cn:
+        with _lock, db_conn() as cn:
             execute(cn, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
                         "close_reason=? WHERE id=?", (_now(), 'Восстановлено', iid))
             _close_children(cn, iid, 'recovered', 'auto', 'Восстановлено')
-        _emit_update(iid, status='recovered')
+        _emit_update(iid, status='recovered', title=_title(inc))
         threading.Thread(target=_send, args=(f"✅ Авария #{iid} ({_title(inc)}) восстановлена",), daemon=True).start()
     elif pct > 0 and inc['status'] != 'partial':
-        with db_conn() as cn:
+        with _lock, db_conn() as cn:
             execute(cn, "UPDATE incidents SET status='partial' WHERE id=?", (iid,))
-        _emit_update(iid, status='partial')
+        _emit_update(iid, status='partial', title=_title(inc))
 
 
 def _close_children(cn, pid: int, status: str, who: str, reason: str) -> None:
@@ -1066,7 +1068,7 @@ def _close_expired_incidents() -> None:
                            "close_reason=? WHERE id=? AND status IN (?,?,?)",
                         (_now(), 'Истёк timeout Alertmanager', row['id'], *DEDUP))
                 _close_children(c, row['id'], 'closed', 'auto', 'Истёк timeout Alertmanager')
-            _emit_update(row['id'], status='closed')
+            _emit_update(row['id'], status='closed', title=_title(inc))
 
 
 # фоновая сверка (Start-алерт может прийти один раз, сессии поднимаются долго)

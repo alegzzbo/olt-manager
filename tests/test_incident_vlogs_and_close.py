@@ -157,3 +157,29 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertIn('closeCell', js)
         self.assertIn('i.close_reason', js)
         self.assertRegex(js, re.compile(r'i\.close_reason.*i\.closed_by'))
+        self.assertIn('id="inc-sess-filter"', js)
+        self.assertIn('_incRenderSessions()', js)
+        self.assertIn('_incScheduleLoad(', js)
+
+    def test_authenticated_api_rate_limit_allows_bursts_beyond_anon_quota(self):
+        import app as appmod
+        with patch.dict(os.environ, {}, clear=False), \
+             patch('app._do_background_init'), patch('app.threading.Thread'):
+            flask_app = appmod.create_app()
+        with appmod._api_rl_lock:
+            appmod._api_rl.clear()
+
+        client = flask_app.test_client()
+        # Unauthenticated hits 429 at 60 requests
+        anon_codes = [client.get('/api/version', environ_base={'REMOTE_ADDR': '198.51.100.10'}).status_code
+                      for _ in range(65)]
+        self.assertIn(429, anon_codes)
+
+        # Authenticated session enjoys higher per-(user, ip) quota (240 req/min)
+        with patch('auth.load_users', return_value={'adm': {'role': 'admin', 'password': '', 'prefs': {}}}):
+            with client.session_transaction() as sess:
+                sess['user'] = 'adm'
+                sess['role'] = 'admin'
+            auth_codes = [client.get('/api/version', environ_base={'REMOTE_ADDR': '198.51.100.11'}).status_code
+                          for _ in range(80)]
+        self.assertNotIn(429, auth_codes)

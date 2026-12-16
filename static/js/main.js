@@ -185,8 +185,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     sock.on('bad_signal', d => _notifyBadSignal(d));
     sock.on('incident_new', d => _incNotify(d));
-    sock.on('incident_update', d => { incLoad(); _incStatusNotify(d); });
-    sock.on('incident_closed', () => incLoad());
+    sock.on('incident_update', d => { _incScheduleLoad(); _incStatusNotify(d); });
+    sock.on('incident_closed', () => _incScheduleLoad());
 
     // Make sock accessible for manual reconnect if needed
     window._sock = sock;
@@ -6730,6 +6730,13 @@ function _esbCollectCfg(s) {
 // ════════════════════════════════════
 let _incArchive = 0;
 let _incList = [];
+let _incCurr = null;
+let _incLoadTimer = null;
+
+function _incScheduleLoad(delay = 500) {
+  clearTimeout(_incLoadTimer);
+  _incLoadTimer = setTimeout(() => incLoad(), delay);
+}
 const _INC_ST = {active:'🔴 Активна', partial:'🟠 Частично восстановлена', recovered:'🟢 Восстановлена',
                  closed:'⚪ Закрыта', merged:'↳ В составе'};
 const _INC_TAG = {mass_dying_gasp:'⚡ Массовый DyingGasp', mass_los:'✂️ Массовый LOS',
@@ -6753,8 +6760,10 @@ async function incNotifyToggle(cb){
 
 async function _incStatusNotify(d){
   if(!_incToastOn() || !d || (d.status !== 'recovered' && d.status !== 'partial')) return;
-  let title = '';
-  try{ title = (await GET('/incidents/'+d.id)).title || ''; }catch(e){}
+  let title = d.title || (_incList.find(x => x.id === d.id)?.title) || '';
+  if(!title) {
+    try{ title = (await GET('/incidents/'+d.id)).title || ''; }catch(e){}
+  }
   const rec = d.status === 'recovered';
   const head = (rec ? '✅ Авария #' : '🟡 Авария #') + d.id + (rec ? ' восстановлена' : ' восстанавливается');
   toast(head + (title ? ' — ' + title : ''), rec ? 'ok' : 'warn', 10000);
@@ -6763,7 +6772,7 @@ async function _incStatusNotify(d){
 }
 
 function _incNotify(d){
-  incLoad();
+  _incScheduleLoad(300);
   if(!_incToastOn()) return;
   // Браузерное уведомление — всем подключённым пользователям (socket.io broadcast)
   toast('🚨 '+d.text.replace(/\n/g,' · '), 'err', 20000);
@@ -6852,13 +6861,38 @@ async function incDiag(id){
     location.href = location.pathname + '?' + p;
   } catch(e) { toast(e.message || 'Ошибка','err'); }
 }
+function _incRenderSessions() {
+  const wrap = document.getElementById('inc-sess-tables');
+  if(!wrap || !_incCurr) return;
+  const sess = _incCurr.sessions || [];
+  const q = (document.getElementById('inc-sess-filter')?.value || '').trim().toLowerCase();
+  const filtered = q
+    ? sess.filter(x => [x.login, x.mac, x.onu, x.port, x.cause, x.stopped_at, x.started_at]
+        .some(v => String(v || '').toLowerCase().includes(q)))
+    : sess;
+  const cntEl = document.getElementById('inc-sess-count');
+  if(cntEl) {
+    cntEl.textContent = q ? `Показано ${filtered.length} из ${sess.length}` : `Всего: ${sess.length}`;
+  }
+  const off = filtered.filter(x => !x.recovered);
+  const on = filtered.filter(x => x.recovered);
+  const row = x => `<tr><td><b>${E(x.login||x.mac)}</b>${x.login && x.mac ? ` <span style="font-size:10px;color:var(--txt3)">${E(x.mac)}</span>` : ''}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td><td>${E(x.stopped_at)}</td><td>${E(x.started_at||'')}</td></tr>`;
+  if(!filtered.length) {
+    wrap.innerHTML = `<div style="margin-top:8px;font-size:11px;color:var(--txt3)">По фильтру «${E(q)}» абоненты не найдены</div>`;
+    return;
+  }
+  wrap.innerHTML =
+    (off.length ? `<div class="ct" style="margin-top:12px">Офлайн (${off.length})</div><div class="tw" style="max-height:260px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th></th></tr></thead><tbody>${off.map(row).join('')}</tbody></table></div>` : '') +
+    (on.length ? `<div class="ct" style="margin-top:12px">Восстановились (${on.length})</div><div class="tw" style="max-height:200px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>Поднялся</th></tr></thead><tbody>${on.map(row).join('')}</tbody></table></div>` : '');
+}
+
 async function incOpen(id){
+  const prevFilter = (_incCurr && _incCurr.id === id) ? (document.getElementById('inc-sess-filter')?.value || '') : '';
   const i = await GET('/incidents/'+id);
+  _incCurr = i;
   const sess = i.sessions || [];
-  const off = sess.filter(x => !x.recovered), on = sess.filter(x => x.recovered);
   const snmp = i.cause ? Object.entries(i.cause.causes).map(([k,v])=>k+': '+v).join(', ') : '';
   const term = i.terminate ? Object.entries(i.terminate).map(([k,v])=>k+': '+v).join(', ') : '';
-  const row = x => `<tr><td><b>${E(x.login||x.mac)}</b>${x.login && x.mac ? ` <span style="font-size:10px;color:var(--txt3)">${E(x.mac)}</span>` : ''}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td><td>${E(x.stopped_at)}</td><td>${E(x.started_at||'')}</td></tr>`;
   const ev = i.rca?.evidence;
   const closedInfo = i.closed_at
     ? `Закрыта: <b>${E(i.closed_at)}</b>` +
@@ -6884,10 +6918,14 @@ async function incOpen(id){
     </div>
     ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}
     ${ev && ev.syslog?.length ? `<div class="ct" style="margin-top:12px">Syslog коммутатора</div><div style="font-size:11px;font-family:monospace">${ev.syslog.map(l=>E(l.ts+' '+l.msg)).join('<br>')}</div>` : ''}
-    ${off.length ? `<div class="ct" style="margin-top:12px">Офлайн (${off.length})</div><div class="tw" style="max-height:260px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th></th></tr></thead><tbody>${off.map(row).join('')}</tbody></table></div>` : ''}
-    ${on.length ? `<div class="ct" style="margin-top:12px">Восстановились (${on.length})</div><div class="tw" style="max-height:200px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>Поднялся</th></tr></thead><tbody>${on.map(row).join('')}</tbody></table></div>` : ''}
+    ${sess.length ? `<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <input class="fc" id="inc-sess-filter" placeholder="Фильтр абонентов: логин, MAC, ONU или порт..."
+        oninput="_incRenderSessions()" value="${E(prevFilter)}" style="max-width:360px;font-size:11px">
+      <span id="inc-sess-count" style="font-size:11px;color:var(--txt3)"></span>
+    </div><div id="inc-sess-tables"></div>` : ''}
     ${i.logs?.length ? `<div class="ct" style="margin-top:12px">Syslog оборудования (${i.logs.length})</div><div style="font-size:11px;font-family:monospace;max-height:260px;overflow:auto">${i.logs.map(l=>E(l.ts+' '+l.host+' '+l.msg)).join('<br>')}</div>` : ''}
   </div>`;
+  if(sess.length) _incRenderSessions();
   document.getElementById('inc-card').scrollIntoView({behavior:'smooth'});
 }
 async function incRefresh(id){
