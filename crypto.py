@@ -65,23 +65,25 @@ def _get_fernet_uncached():
 
     # 2. Try key from DB
     try:
+        from cluster_state import dist_lock
         from db import db_conn, fetchone, execute, upsert_sql
         # NOTE: must use db_conn() (which commits on success), not a raw
         # get_db() connection — a bare connection is never committed, so the
         # freshly generated key was silently discarded on every call and a
         # *new* key was minted (and lost) on every single encrypt/decrypt,
         # making previously-encrypted values permanently undecryptable.
-        with db_conn() as db:
-            row = fetchone(db, "SELECT value FROM app_settings WHERE `key`='_enc_key'")
-            if row:
-                return Fernet(row['value'].encode())
-            # Generate new key and store it
-            key = Fernet.generate_key()
-            execute(db, upsert_sql('app_settings', ['key', 'value'], 'key'),
-                    ('_enc_key', key.decode()))
-        log.info('crypto: generated new encryption key stored in DB. '
-                 'Set OLT_ENCRYPT_KEY env var for production security.')
-        return Fernet(key)
+        with dist_lock('enc_key_init', ttl_sec=15, wait_sec=10.0):
+            with db_conn() as db:
+                row = fetchone(db, "SELECT value FROM app_settings WHERE `key`='_enc_key'")
+                if row:
+                    return Fernet(row['value'].encode())
+                # Generate new key and store it
+                key = Fernet.generate_key()
+                execute(db, upsert_sql('app_settings', ['key', 'value'], 'key'),
+                        ('_enc_key', key.decode()))
+            log.info('crypto: generated new encryption key stored in DB. '
+                     'Set OLT_ENCRYPT_KEY env var for production security.')
+            return Fernet(key)
     except Exception as e:
         log.warning(f'crypto: key from DB failed: {e}')
 

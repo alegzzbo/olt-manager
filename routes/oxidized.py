@@ -171,6 +171,18 @@ def sync():
     if not url:
         return jsonify({'error': 'Oxidized URL не настроен (Настройки → Oxidized)'}), 400
 
+    from cluster_state import try_dist_lock, release_dist_lock
+    ok_lock, lock_token = try_dist_lock('oxidized_autosync', ttl_sec=600)
+    if not ok_lock:
+        return jsonify({'error': 'Синхронизация Oxidized уже выполняется'}), 409
+    try:
+        return _run_manual_sync(url, models, force)
+    finally:
+        release_dist_lock('oxidized_autosync', lock_token)
+
+
+def _run_manual_sync(url: str, models: set, force: bool):
+    """Fetch and synchronize Oxidized configs under cluster lock."""
     settings = load_settings()
 
     try:
@@ -1101,87 +1113,87 @@ def import_apply():
     candidates = d.get('candidates', [])
     mode       = d.get('mode', 'add_or_update')
 
-    s    = load_settings()
-    olts = s.get('olts', [])
-    by_name = {o['name'].strip(): i for i, o in enumerate(olts)}
-    by_ip   = {o['host'].strip(): i for i, o in enumerate(olts) if o.get('host')}
-
-    added = updated = skipped = 0
-
-    for c in candidates:
-        hostname = (c.get('hostname') or c.get('oxd_name', '')).strip()
-        ip       = c.get('host', '').strip()
-        if not hostname or not ip:
-            skipped += 1
-            continue
-
-        dup_ip        = ip in by_ip
-        dup_name      = hostname in by_name
-        name_mismatch = c.get('name_mismatch', False)
-        ip_changed    = c.get('ip_changed', False)
-
-        if dup_name and dup_ip and not name_mismatch and not ip_changed:
-            # Check if oxd_name needs to be added to aliases
-            oxd_name = c.get('oxd_name', '')
-            if oxd_name and c.get('alias_missing') and mode in ('update', 'add_or_update'):
-                idx = by_name[hostname]
-                aliases = olts[idx].get('aliases', [])
-                if oxd_name not in aliases and oxd_name != olts[idx]['name']:
-                    aliases.append(oxd_name)
-                    olts[idx]['aliases'] = aliases
-                    updated += 1
-                    continue
-            skipped += 1
-            continue
-
-        if dup_name and ip_changed and mode in ('update', 'add_or_update'):
-            # Update IP for existing OLT
-            idx = by_name[hostname]
-            old_ip = olts[idx]['host']
-            olts[idx]['host'] = ip
-            if old_ip in by_ip:
-                del by_ip[old_ip]
-            by_ip[ip] = idx
-            updated += 1
-            continue
-
-        if name_mismatch and mode in ('update', 'add_or_update'):
-            # Update name from Oxidized hostname, keep old name + oxd_name as aliases
-            idx = by_ip[ip]
-            old_name = olts[idx]['name']
-            olts[idx]['name'] = hostname
-            aliases = olts[idx].get('aliases', [])
-            if old_name and old_name not in aliases:
-                aliases.append(old_name)
-            oxd_name = c.get('oxd_name', '')
-            if oxd_name and oxd_name not in aliases and oxd_name != hostname:
-                aliases.append(oxd_name)
-            olts[idx]['aliases'] = aliases
-            del by_name[old_name]
-            by_name[hostname] = idx
-            updated += 1
-            continue
-
-        if not dup_ip and not dup_name and mode in ('add_new', 'add_or_update'):
-            oxd_name = c.get('oxd_name', '')
-            aliases  = [oxd_name] if oxd_name and oxd_name != hostname else []
-            olts.append({
-                'name':      hostname,
-                'host':      ip,
-                'vendor':    _vendor_from_oxd_model(c.get('model', '')),
-                'aliases':   aliases,
-                'username':  '',
-                'password':  '',
-                'community': '',
-            })
-            idx = len(olts) - 1
-            by_name[hostname] = idx
-            by_ip[ip]         = idx
-            added += 1
-        else:
-            skipped += 1
-
     with settings_write_lock():
+        s    = load_settings()
+        olts = s.get('olts', [])
+        by_name = {o['name'].strip(): i for i, o in enumerate(olts)}
+        by_ip   = {o['host'].strip(): i for i, o in enumerate(olts) if o.get('host')}
+
+        added = updated = skipped = 0
+
+        for c in candidates:
+            hostname = (c.get('hostname') or c.get('oxd_name', '')).strip()
+            ip       = c.get('host', '').strip()
+            if not hostname or not ip:
+                skipped += 1
+                continue
+
+            dup_ip        = ip in by_ip
+            dup_name      = hostname in by_name
+            name_mismatch = c.get('name_mismatch', False)
+            ip_changed    = c.get('ip_changed', False)
+
+            if dup_name and dup_ip and not name_mismatch and not ip_changed:
+                # Check if oxd_name needs to be added to aliases
+                oxd_name = c.get('oxd_name', '')
+                if oxd_name and c.get('alias_missing') and mode in ('update', 'add_or_update'):
+                    idx = by_name[hostname]
+                    aliases = olts[idx].get('aliases', [])
+                    if oxd_name not in aliases and oxd_name != olts[idx]['name']:
+                        aliases.append(oxd_name)
+                        olts[idx]['aliases'] = aliases
+                        updated += 1
+                        continue
+                skipped += 1
+                continue
+
+            if dup_name and ip_changed and mode in ('update', 'add_or_update'):
+                # Update IP for existing OLT
+                idx = by_name[hostname]
+                old_ip = olts[idx]['host']
+                olts[idx]['host'] = ip
+                if old_ip in by_ip:
+                    del by_ip[old_ip]
+                by_ip[ip] = idx
+                updated += 1
+                continue
+
+            if name_mismatch and mode in ('update', 'add_or_update'):
+                # Update name from Oxidized hostname, keep old name + oxd_name as aliases
+                idx = by_ip[ip]
+                old_name = olts[idx]['name']
+                olts[idx]['name'] = hostname
+                aliases = olts[idx].get('aliases', [])
+                if old_name and old_name not in aliases:
+                    aliases.append(old_name)
+                oxd_name = c.get('oxd_name', '')
+                if oxd_name and oxd_name not in aliases and oxd_name != hostname:
+                    aliases.append(oxd_name)
+                olts[idx]['aliases'] = aliases
+                del by_name[old_name]
+                by_name[hostname] = idx
+                updated += 1
+                continue
+
+            if not dup_ip and not dup_name and mode in ('add_new', 'add_or_update'):
+                oxd_name = c.get('oxd_name', '')
+                aliases  = [oxd_name] if oxd_name and oxd_name != hostname else []
+                olts.append({
+                    'name':      hostname,
+                    'host':      ip,
+                    'vendor':    _vendor_from_oxd_model(c.get('model', '')),
+                    'aliases':   aliases,
+                    'username':  '',
+                    'password':  '',
+                    'community': '',
+                })
+                idx = len(olts) - 1
+                by_name[hostname] = idx
+                by_ip[ip]         = idx
+                added += 1
+            else:
+                skipped += 1
+
         save_setting_key('olts', olts)
         invalidate_settings_cache()
 

@@ -735,6 +735,8 @@ def v1_onu_register_auto(olt_name):
     except ValueError as e:
         return err(str(e))
     marked = None
+    claimed_redis = False
+    cd_key = ''
     try:
         if service_rpc:
             from olt_rpc_adapter import OltReadOnlyRpcAdapter
@@ -805,6 +807,7 @@ def v1_onu_register_auto(olt_name):
                          f'{cd // 60} мин назад. Повторите через {wait} с или передайте force:true', 429)
                 r_[0].headers['Retry-After'] = str(wait)
                 return r_
+            claimed_redis = bool(shared_cd[0])
         else:
             with _REG_AUTO_LOCK:
                 for k_ in [k_ for k_, t_ in _REG_AUTO_LAST.items() if now - t_ > 3600]:
@@ -817,9 +820,12 @@ def v1_onu_register_auto(olt_name):
                     r_[0].headers['Retry-After'] = str(wait)
                     return r_
                 _REG_AUTO_LAST[key] = now
+                marked = now
         resp = _reg_execute(olt_name, d)
         if isinstance(resp, tuple):              # failed → allow an immediate retry
-            release_cooldown(cd_key)
+            if claimed_redis:
+                release_cooldown(cd_key)
+                claimed_redis = False
             with _REG_AUTO_LOCK:
                 _REG_AUTO_LAST.pop(key, None)
         # add the diagnostics link to a successful answer
@@ -834,6 +840,8 @@ def v1_onu_register_auto(olt_name):
             return jsonify(j)
         return resp
     except Exception as e:
+        if claimed_redis:
+            release_cooldown(cd_key)
         if marked is not None:                   # our own mark only; allow a retry
             with _REG_AUTO_LOCK:
                 if _REG_AUTO_LAST.get((olt_name, sn)) == marked:

@@ -64,6 +64,12 @@ def _chain(olt: str, topo: dict) -> list[str]:
 
 def run_rca() -> list[int]:
     """Возвращает id вновь созданных мастер-аварий (для уведомления)."""
+    from cluster_state import dist_lock
+    with dist_lock('incident_rca', ttl_sec=30, wait_sec=15.0):
+        return _run_rca_locked()
+
+
+def _run_rca_locked() -> list[int]:
     c = I.cfg()
     topo = c.get('topology') or {}
     since = I._ago(c['rca_window_min'] * 60)

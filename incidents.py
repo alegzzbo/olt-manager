@@ -22,6 +22,7 @@ import re
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 
 from db import db_conn, db_type, execute, fetchall, fetchone, load_settings
@@ -30,7 +31,15 @@ log = logging.getLogger(__name__)
 
 ACTIVE = ('active', 'partial')
 DEDUP = ACTIVE + ('merged',)        # merged = дочерняя авария внутри мастера (Этап 4)
-_lock = threading.RLock()           # один воркер — достаточно process-lock
+_lock = threading.RLock()           # дополняется cluster_state.dist_lock при нескольких воркерах
+
+
+@contextmanager
+def _cross_worker_lock(name: str, *, ttl_sec: int = 20, wait_sec: float = 15.0):
+    """Serialize multi-worker webhook/expiration transitions via Redis lock + local RLock."""
+    from cluster_state import dist_lock
+    with dist_lock(name, ttl_sec=ttl_sec, wait_sec=wait_sec), _lock:
+        yield
 
 
 def _is_retryable_db_lock(exc: Exception) -> bool:
@@ -424,8 +433,8 @@ def process_webhook(payload: dict) -> dict:
     touched: set = set()
     recov: set = set()
 
-    for al in payload.get('alerts') or []:
-        with _lock:
+    with _cross_worker_lock('incident_webhook', ttl_sec=20, wait_sec=15.0):
+        for al in payload.get('alerts') or []:
             _process_webhook_alert(al, payload, c, skip_re, res, touched, recov)
     res['recovery_checks'] = sorted(recov)
     if touched or recov:
@@ -1147,7 +1156,7 @@ def _refresh_master(pid: int) -> None:
 
 
 def _close_expired_incidents() -> None:
-    with _lock:
+    with _cross_worker_lock('incident_webhook', ttl_sec=20, wait_sec=15.0):
         now = datetime.datetime.now()
         with db_conn() as c:
             rows = fetchall(c, "SELECT id, last_signal_at, timeout_sec FROM incidents "

@@ -56,6 +56,64 @@ cp deploy/olt-man.service.example olt-man.service      # поправьте пу
 | `GUNICORN_WORKERS` | число воркеров Gunicorn (по умолчанию `1`; значение `>1` разрешено только с `OLT_CONNECTION_OWNER=service`, MariaDB и Redis) |
 | `OLT_DB_POOL_SIZE` | размер пула соединений БД на воркер (по умолчанию `16`, при `GUNICORN_WORKERS>1` масштабируется автоматически) |
 
+### Обратный прокси nginx (WebSocket и несколько воркеров)
+
+Готовый шаблон конфигурации — [deploy/nginx-olt-man.conf.example](../deploy/nginx-olt-man.conf.example). При `GUNICORN_WORKERS > 1` в `upstream` **обязателен `ip_hash;`**, иначе HTTP long-polling пакеты Engine.IO (`/socket.io/?EIO=4&transport=polling&sid=...`) до перехода на WebSocket попадают на разные воркеры и обрываются с `400 Invalid session`:
+
+```nginx
+upstream olt_man_backend {
+    ip_hash;
+    server 127.0.0.1:5000;
+    keepalive 32;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name olt-man.example.com;
+
+    location /socket.io/ {
+        proxy_pass http://olt_man_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+
+    location = /api/address/import {
+        proxy_pass http://olt_man_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 256m;
+        proxy_request_buffering off;
+        proxy_read_timeout 600s;
+    }
+
+    location / {
+        proxy_pass http://olt_man_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+}
+```
+
+Для работы за nginx в `.env` обязательно задайте `OLT_TRUSTED_PROXIES=1` (и `OLT_HTTPS=1` при TLS на прокси). При масштабировании воркеров учитывайте лимит `max_connections` в MariaDB (`workers * OLT_DB_POOL_SIZE` + пулы `olt-connection` и `olt-event-bridge`; при 4 воркерах суммарно расходуется около 60–70 соединений из стандартных 151).
+
 ## 2. Первая настройка (в браузере)
 
 1. **Настройки → BRAS** — добавьте BRAS (адрес, логин, пароль).

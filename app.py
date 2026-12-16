@@ -110,15 +110,17 @@ def _get_or_create_secret() -> str:
         if key and key.lower() not in _PLACEHOLDER_SECRETS:
             return key
     try:
-        from db import load_settings, save_settings
-        s = load_settings()
-        if s.get('_secret_key'):
-            return s['_secret_key']
-        key = secrets.token_hex(32)
-        s['_secret_key'] = key
-        save_settings(s)
-        log.info('SECRET_KEY сгенерирован и сохранён в БД (для продакшена задайте OLT_SECRET)')
-        return key
+        from cluster_state import dist_lock
+        from db import invalidate_settings_cache, load_settings, save_setting_key
+        with dist_lock('secret_key_init', ttl_sec=15, wait_sec=10.0):
+            invalidate_settings_cache()
+            s = load_settings()
+            if s.get('_secret_key'):
+                return s['_secret_key']
+            key = secrets.token_hex(32)
+            save_setting_key('_secret_key', key)
+            log.info('SECRET_KEY сгенерирован и сохранён в БД (для продакшена задайте OLT_SECRET)')
+            return key
     except Exception as e:
         log.warning(f'SECRET_KEY не удалось сохранить в БД ({e!r}): ключ временный, '
                     f'сессии сбросятся при перезапуске')

@@ -413,3 +413,82 @@ class OptionalLiveRedisLuaTests(unittest.TestCase):
             ok2, tok2 = cluster_state.try_dist_lock("testlua_lk", ttl_sec=30)
             self.assertTrue(ok2)
             cluster_state.release_dist_lock("testlua_lk", tok2)
+
+
+class AdditionalMultiWorkerLocksTests(unittest.TestCase):
+    def setUp(self):
+        self.fake = _FakeRedis()
+
+    def test_incident_webhook_and_rca_use_dist_locks(self):
+        import incidents
+        import incident_rca
+        with patch("cluster_state.get_redis", return_value=self.fake):
+            # Webhook lock held elsewhere -> second caller fails fast when wait_sec exhausted
+            self.fake.set("oltman:state:lock:incident_webhook", "other:tok", ex=30)
+            with patch.object(cluster_state.time, "monotonic", side_effect=[0.0, 20.0]):
+                with cluster_state.dist_lock("incident_webhook", ttl_sec=20, wait_sec=15.0) as ok:
+                    self.assertFalse(ok)
+            self.fake.delete("oltman:state:lock:incident_webhook")
+
+            seen = []
+            real_dist_lock = cluster_state.dist_lock
+
+            def spy_lock(name, **kw):
+                seen.append(name)
+                return real_dist_lock(name, **kw)
+
+            with patch("cluster_state.dist_lock", side_effect=spy_lock), \
+                 patch("incidents._lock"):
+                res = incidents.process_webhook({"alerts": []})
+            self.assertEqual(res["created"], [])
+            self.assertIn("incident_webhook", seen)
+
+            seen.clear()
+            with patch("cluster_state.dist_lock", side_effect=spy_lock), \
+                 patch("incident_rca._run_rca_locked", return_value=[11]):
+                self.assertEqual(incident_rca.run_rca(), [11])
+            self.assertEqual(seen, ["incident_rca"])
+
+    def test_secret_and_enc_key_init_use_dist_lock(self):
+        seen = []
+        real_dist_lock = cluster_state.dist_lock
+
+        def spy_lock(name, **kw):
+            seen.append(name)
+            return real_dist_lock(name, **kw)
+
+        with patch("cluster_state.get_redis", return_value=self.fake), \
+             patch("cluster_state.dist_lock", side_effect=spy_lock), \
+             patch.dict(os.environ, {"OLT_SECRET": ""}, clear=False), \
+             patch("app._CONFIG_SECRET", ""), \
+             patch("db.load_settings", return_value={"_secret_key": "shared-secret"}), \
+             patch("db.invalidate_settings_cache"):
+            self.assertEqual(appmod._get_or_create_secret(), "shared-secret")
+        self.assertIn("secret_key_init", seen)
+
+        seen.clear()
+        import crypto
+        from cryptography.fernet import Fernet
+        fkey = Fernet.generate_key().decode()
+        with patch("cluster_state.get_redis", return_value=self.fake), \
+             patch("cluster_state.dist_lock", side_effect=spy_lock), \
+             patch.dict(os.environ, {"OLT_ENCRYPT_KEY": ""}, clear=False), \
+             patch("db.db_conn"), \
+             patch("db.fetchone", return_value={"value": fkey}):
+            f = crypto._get_fernet_uncached()
+            self.assertIsNotNone(f)
+        self.assertIn("enc_key_init", seen)
+
+    def test_manual_oxidized_sync_rejects_concurrent_worker(self):
+        from flask import Flask
+        from routes.oxidized import oxidized_bp
+        app = Flask(__name__)
+        app.secret_key = "test"
+        app.register_blueprint(oxidized_bp)
+        client = app.test_client()
+        self.fake.set("oltman:state:lock:oxidized_autosync", "other:worker", ex=600)
+        with patch("cluster_state.get_redis", return_value=self.fake), \
+             patch("auth.refresh_session", return_value={"role": "admin"}), \
+             patch("routes.oxidized._get_cfg", return_value={"url": "https://oxd.example.com"}):
+            resp = client.post("/api/oxidized/sync", json={"force": False})
+        self.assertEqual(resp.status_code, 409)

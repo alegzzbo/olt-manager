@@ -1,0 +1,61 @@
+# Пример конфигурации nginx для OLT Manager за обратным прокси
+# (поддерживает 1 и несколько воркеров Gunicorn при OLT_CONNECTION_OWNER=service).
+
+upstream olt_man_backend {
+    # Sticky sessions по IP клиента обязательны при GUNICORN_WORKERS > 1:
+    # Engine.IO HTTP long-polling (/socket.io/?transport=polling&sid=...)
+    # должен попадать на один и тот же воркер до апгрейда на WebSocket.
+    ip_hash;
+    server 127.0.0.1:5000;
+    keepalive 32;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name olt-man.example.com;
+
+    # ssl_certificate     /etc/ssl/certs/olt-man.crt;
+    # ssl_certificate_key /etc/ssl/private/olt-man.key;
+
+    # Socket.IO (long-polling -> WebSocket)
+    location /socket.io/ {
+        proxy_pass http://olt_man_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+    }
+
+    # Импорт дампа Telegram (в приложении лимит 256 МБ после входа)
+    location = /api/address/import {
+        proxy_pass http://olt_man_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 256m;
+        proxy_request_buffering off;
+        proxy_read_timeout 600s;
+    }
+
+    # Веб-интерфейс и REST API
+    location / {
+        proxy_pass http://olt_man_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 600s;   # под timeout = 600 в gunicorn.conf.py
+        proxy_send_timeout 600s;
+    }
+}
