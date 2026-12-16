@@ -45,6 +45,10 @@ API: `POST /select/logsql/query` (`query`, `start`, `end`, `limit`, базовы
 - Уведомления на странице (`incident_new` / `incident_update`) содержат OLT/порт/объект, число Stop и прогресс восстановления; клик по уведомлению открывает вкладку **Аварии** и нужную карточку.
 - Фоновый цикл сверки (`start_background()` в `incidents.py`) запускается только в процессе-владельце соединений (`olt-connection.service` при `OLT_CONNECTION_OWNER=service`). Записи в `incident_sessions`/`incident_logs`/`incidents` защищены от гонок `INSERT IGNORE`/`INSERT OR IGNORE` (с детерминированной сортировкой) и повтором транзакции при MariaDB deadlock `1213`.
 
+![Активные аварии](screenshots/incidents.webp)
+
+![Архив аварий и карточка RCA с восстановленными сессиями](screenshots/incidents-archive.webp)
+
 ## Аварии коммутаторов (их нет в OLTman)
 Алерт с label `switch` (или `device`) вместо `olt`; интерфейс — `ifname`/`interface`; IP — `ip`/`instance`
 (или `topology.switches.<имя>.ip`). Имена labels: `label_switch`, `label_iface` в settings.incidents.

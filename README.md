@@ -57,5 +57,29 @@ parsers.py, validators.py, olt_profiles.py
 routes/                    # страницы и API (diag, reg, copy_onu, api_v1, bras, monitor, ...)
 templates/, static/        # внешний вид (index.html, installer.html, login.html)
 deploy/                    # примеры systemd-юнитов (olt-man, olt-connection, olt-event-bridge)
-docs/                      # документация
+docs/                      # документация и скриншоты интерфейса (docs/screenshots/)
 ```
+
+## Интерфейс (скриншоты)
+
+![Диагностика ONU](docs/screenshots/diagonu.webp)
+
+<details>
+<summary>Остальные экраны: BRAS, порт, регистрация, Unconfigured ONU, поиск и аварии</summary>
+
+- **BRAS — Сессии:**  
+  ![BRAS — Сессии](docs/screenshots/bras.webp)
+- **Диагностика PON-порта (`PORT`):**  
+  ![Диагностика PON-порта](docs/screenshots/diagport.webp)
+- **Регистрация и замена ONU:**  
+  ![Регистрация ONU](docs/screenshots/reg.webp)
+- **Unconfigured ONU:**  
+  ![Unconfigured ONU](docs/screenshots/uncfg.webp)
+- **Поиск абонента (ESB):**  
+  ![Поиск абонента (ESB)](docs/screenshots/esb.webp)
+- **Аварии (активные):**  
+  ![Аварии — активные](docs/screenshots/incidents.webp)
+- **Аварии (архив и карточка RCA):**  
+  ![Аварии — архив](docs/screenshots/incidents-archive.webp)
+
+</details>
