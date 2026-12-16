@@ -183,7 +183,7 @@ class CrashRestartAcceptanceTests(unittest.TestCase):
 
     def test_connection_service_systemd_policy_supports_restart_and_drain(self):
         unit = (ROOT / "deploy" / "olt-connection.service.example").read_text()
-        self.assertIn("ExecStart=/opt/olt-man/venv/bin/python -m olt_connection_service", unit)
+        self.assertIn("ExecStart=/home/alegzz/olt-man/venv/bin/python -m olt_connection_service", unit)
         self.assertIn("Restart=on-failure", unit)
         self.assertIn("RuntimeDirectory=olt-connection", unit)
         self.assertIn("RuntimeDirectoryMode=0750", unit)

@@ -5,16 +5,16 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=olt-man
-Group=olt-man
-WorkingDirectory=/opt/olt-man
-EnvironmentFile=/opt/olt-man/.env
+User=alegzz
+Group=alegzz
+WorkingDirectory=/home/alegzz/olt-man
+EnvironmentFile=/home/alegzz/olt-man/.env
 Environment=OLT_CONNECTION_PROCESS=service
 Environment=OLT_ENABLE_SERVICE_MONITORS=1
 RuntimeDirectory=olt-connection
 RuntimeDirectoryMode=0750
 UMask=0007
-ExecStart=/opt/olt-man/venv/bin/python -m olt_connection_service
+ExecStart=/home/alegzz/olt-man/venv/bin/python -m olt_connection_service
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM

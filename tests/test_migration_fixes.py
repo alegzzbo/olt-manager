@@ -193,7 +193,12 @@ class PackagingAndServiceUnitTests(unittest.TestCase):
                 self.assertNotIn("/home/alegzz/olt-m/", text)
                 self.assertIn("/home/alegzz/olt-man/venv/bin/", text)
         for name in ("olt-man.service.example", "olt-connection.service.example", "olt-event-bridge.service.example"):
-            self.assertTrue((ROOT / "deploy" / name).is_file())
+            example_path = ROOT / "deploy" / name
+            self.assertTrue(example_path.is_file())
+            example_text = example_path.read_text(encoding="utf-8")
+            self.assertNotIn("/opt/olt-man", example_text)
+            self.assertNotIn("/home/alegzz/olt-m/", example_text)
+            self.assertIn("/home/alegzz/olt-man/venv/bin/", example_text)
         self.assertIn(
             "Environment=OLT_ENABLE_SERVICE_MONITORS=1",
             (ROOT / "deploy" / "olt-connection.service.example").read_text(encoding="utf-8"),
