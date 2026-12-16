@@ -65,6 +65,9 @@ td{padding:7px 10px;border-bottom:1px solid var(--b1);color:var(--txt2);vertical
 tr:last-child td{border-bottom:none}
 tr:hover td{background:var(--s2);color:var(--txt);cursor:pointer}
 tr.sel td{background:rgba(79,142,247,.1);color:var(--txt)}
+tr.inc-detail-row > td{padding:10px 12px;background:var(--bg);cursor:default}
+tr.inc-detail-row:hover > td{background:var(--bg);color:var(--txt2);cursor:default}
+tr.inc-detail-row .card{margin-bottom:0}
 .mono{font-family:var(--mono)}
 /* BADGES */
 .badge{display:inline-block;padding:2px 6px;border-radius:4px;font-size:10px;font-weight:600}

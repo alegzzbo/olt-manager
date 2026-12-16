@@ -284,6 +284,12 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertIn('toast-wide', js)
         self.assertIn("'Восстановлена' : 'Закрыта'", js)
         self.assertIn("['active','partial','merged','recovered'].includes(i.status)", js)
+        self.assertIn('function incCollapse(', js)
+        self.assertIn('function _incMountCard(', js)
+        self.assertIn('tr.inc-detail-row', open(os.path.join(_ROOT, 'static', 'css', 'style.css'), encoding='utf-8').read())
+        self.assertIn("insertAdjacentElement('afterend', detailTr)", js)
+        # Clicking an incident row must toggle inline without scrolling down to #inc-card
+        self.assertNotIn("getElementById('inc-card').scrollIntoView", js)
 
     def test_recovered_incident_reconciles_vlogs_start_dates_and_preserves_closed_at(self):
         cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.svc.ccs.ru', vlogs_user='oltman',

@@ -6746,6 +6746,7 @@ function _esbCollectCfg(s) {
 let _incArchive = 0;
 let _incList = [];
 let _incCurr = null;
+let _incOpenSeq = 0;
 let _incLoadTimer = null;
 
 function _incScheduleLoad(delay = 500) {
@@ -6785,11 +6786,11 @@ function _incMarkSeen(key) {
   return false;
 }
 
-function _incOpenFromToast(id) {
+async function _incOpenFromToast(id) {
   const navEl = document.querySelector(".ni[onclick*=\"nav('inc'\"]");
   if(navEl) nav('inc', navEl);
-  incLoad();
-  if(id) incOpen(id);
+  await incLoad();
+  if(id) await incOpen(id, {toggle: false, scrollToRow: true});
 }
 
 function _incTargetText(d) {
@@ -6859,6 +6860,8 @@ function _incNotify(d){
 
 function incTab(a){
   _incArchive = a;
+  _incOpenSeq++;
+  _incCurr = null;
   document.getElementById('inc-tab-a').className = 'btn bsm ' + (a ? 'bg' : 'bw');
   document.getElementById('inc-tab-h').className = 'btn bsm ' + (a ? 'bw' : 'bg');
   incLoad();
@@ -6879,6 +6882,7 @@ function _incRecovery(i){
 function incRender(){
   const el = document.getElementById('inc-out');
   if(!el) return;
+  const prevFilter = document.getElementById('inc-sess-filter')?.value || '';
   const q = (document.getElementById('inc-filter')?.value || '').trim().toLowerCase();
   const from = document.getElementById('inc-date-from')?.value || '';
   const to = document.getElementById('inc-date-to')?.value || '';
@@ -6890,6 +6894,7 @@ function incRender(){
   });
   if(!list.length){
     el.innerHTML = `<div class="empty"><div class="ei">${_incList.length ? '🔎' : '✅'}</div>${_incList.length ? 'По фильтру ничего не найдено' : 'Нет аварий'}</div>`;
+    _incMountCard(prevFilter);
     return;
   }
   const hdr = _incArchive
@@ -6902,11 +6907,12 @@ function incRender(){
     return (reason ? E(reason) : '—') + (by ? ` <span style="font-size:10px;color:var(--txt3)">(${E(by)})</span>` : '');
   };
   el.innerHTML = `<div class="tw"><table><thead>${hdr}</thead><tbody>` +
-    list.map(i => `<tr style="cursor:pointer" onclick="incOpen(${i.id})">
+    list.map(i => `<tr data-inc-id="${i.id}" class="${_incCurr && _incCurr.id === i.id ? 'sel' : ''}" style="cursor:pointer" onclick="incOpen(${i.id})">
       <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
       <td>${E(i.started_at)}</td>${_incArchive ? `<td>${E(i.closed_at || '—')}</td>` : ''}<td>${i.peak_stops}</td>
       <td>${_incRecovery(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_INC_ST[i.status]||E(i.status)}</td>
       <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
+  _incMountCard(prevFilter);
 }
 let _incRequest = 0;
 async function incLoad(){
@@ -6930,7 +6936,7 @@ async function incLoad(){
 async function incDiag(id){
   try {
     const i = await GET('/incidents/'+id);
-    if(['switch','rca'].includes(i.scope)) { await incOpen(id); toast('Выберите дочернюю аварию OLT','warn'); return; }
+    if(['switch','rca'].includes(i.scope)) { await incOpen(id, {toggle: false}); toast('Выберите дочернюю аварию OLT','warn'); return; }
     const p = new URLSearchParams({module:'diag',olt:i.olt});
     const port = _parsePort(i.port || '');
     if(port) p.set('port',port); else p.set('check','olt');
@@ -6969,10 +6975,7 @@ function _incRenderSessions() {
     (on.length ? `<div class="ct" style="margin-top:12px">Восстановились (${on.length})</div><div class="tw" style="max-height:200px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>Поднялся</th></tr></thead><tbody>${on.map(row).join('')}</tbody></table></div>` : '');
 }
 
-async function incOpen(id){
-  const prevFilter = (_incCurr && _incCurr.id === id) ? (document.getElementById('inc-sess-filter')?.value || '') : '';
-  const i = await GET('/incidents/'+id);
-  _incCurr = i;
+function _incCardHtml(i, prevFilter = ''){
   const sess = i.sessions || [];
   const snmp = i.cause ? Object.entries(i.cause.causes).map(([k,v])=>k+': '+v).join(', ') : '';
   const term = i.terminate ? Object.entries(i.terminate).map(([k,v])=>k+': '+v).join(', ') : '';
@@ -6983,7 +6986,7 @@ async function incOpen(id){
       (i.closed_by ? ` (${E(i.closed_by)})` : '') +
       (i.close_reason ? ` · <b>Причина закрытия:</b> ${E(i.close_reason)}` : '')
     : '';
-  document.getElementById('inc-card').innerHTML = `<div class="card"><div class="ct">Авария #${i.id} — ${E(i.title)}</div>
+  return `<div class="card"><div class="ct">Авария #${i.id} — ${E(i.title)}<button class="btn bg bsm bic" style="margin-left:auto" title="Свернуть" onclick="incCollapse()">✕</button></div>
     <div style="font-size:12px;line-height:1.8">
       ${_INC_ST[i.status]||E(i.status)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
       ${i.recovery_pct>=0 ? `Восстановление: <b>${i.recovery_pct}%</b> (${i.sessions_recovered} из ${i.sessions_total} сессий)<br>` : ''}
@@ -7000,7 +7003,7 @@ async function incOpen(id){
       ${['active','partial','merged','recovered'].includes(i.status) ? `<button class="btn bg bsm" onclick="incRefresh(${i.id})">🔄 Обновить данные</button>` : ''}
       ${['active','partial'].includes(i.status) ? `<button class="btn be bsm" onclick="incClose(${i.id})">Закрыть аварию</button>` : ''}
     </div>
-    ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}
+    ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id}, {toggle: false})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}
     ${ev && ev.syslog?.length ? `<div class="ct" style="margin-top:12px">Syslog коммутатора</div><div style="font-size:11px;font-family:monospace">${ev.syslog.map(l=>E(l.ts+' '+l.msg)).join('<br>')}</div>` : ''}
     ${sess.length ? `<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <input class="fc" id="inc-sess-filter" placeholder="Фильтр абонентов: логин, MAC, ONU или порт..."
@@ -7009,18 +7012,60 @@ async function incOpen(id){
     </div><div id="inc-sess-tables"></div>` : ''}
     ${i.logs?.length ? `<div class="ct" style="margin-top:12px">Syslog оборудования (${i.logs.length})</div><div style="font-size:11px;font-family:monospace;max-height:260px;overflow:auto">${i.logs.map(l=>E(l.ts+' '+l.host+' '+l.msg)).join('<br>')}</div>` : ''}
   </div>`;
-  if(sess.length) _incRenderSessions();
-  document.getElementById('inc-card').scrollIntoView({behavior:'smooth'});
+}
+function _incMountCard(prevFilter = ''){
+  document.querySelectorAll('#inc-out tr.inc-detail-row').forEach(tr => tr.remove());
+  document.querySelectorAll('#inc-out tbody tr.sel').forEach(tr => tr.classList.remove('sel'));
+  const fallback = document.getElementById('inc-card');
+  if(fallback) fallback.innerHTML = '';
+  if(!_incCurr) return;
+  const html = _incCardHtml(_incCurr, prevFilter);
+  const row = document.querySelector(`#inc-out tbody tr[data-inc-id="${_incCurr.id}"]`);
+  if(row) {
+    row.classList.add('sel');
+    const detailTr = document.createElement('tr');
+    detailTr.className = 'inc-detail-row';
+    const td = document.createElement('td');
+    td.colSpan = row.children.length || (_incArchive ? 10 : 8);
+    td.innerHTML = html;
+    detailTr.appendChild(td);
+    row.insertAdjacentElement('afterend', detailTr);
+  } else if(fallback && !_incList.some(x => x.id === _incCurr.id)) {
+    fallback.innerHTML = html;
+  }
+  if((_incCurr.sessions || []).length && document.getElementById('inc-sess-tables')) _incRenderSessions();
+}
+function incCollapse(){
+  _incOpenSeq++;
+  _incCurr = null;
+  _incMountCard();
+}
+async function incOpen(id, opts = {}){
+  const { toggle = true, scrollToRow = false } = opts;
+  if(toggle && _incCurr && _incCurr.id === id) {
+    incCollapse();
+    return;
+  }
+  const seq = ++_incOpenSeq;
+  const prevFilter = (_incCurr && _incCurr.id === id) ? (document.getElementById('inc-sess-filter')?.value || '') : '';
+  const i = await GET('/incidents/'+id);
+  if(seq !== _incOpenSeq) return;
+  _incCurr = i;
+  _incMountCard(prevFilter);
+  if(scrollToRow) {
+    const row = document.querySelector(`#inc-out tbody tr[data-inc-id="${i.id}"]`);
+    (row || document.getElementById('inc-card'))?.scrollIntoView({behavior:'smooth', block:'nearest'});
+  }
 }
 async function incRefresh(id){
   toast('Обновляю…','ok');
-  try{ await POST('/incidents/'+id+'/refresh', {}); await incOpen(id); incLoad(); }
+  try{ await POST('/incidents/'+id+'/refresh', {}); await incOpen(id, {toggle: false}); incLoad(); }
   catch(e){ toast(e.message||'Ошибка','err'); }
 }
 async function incClose(id){
   const reason = prompt('Причина закрытия (необязательно):');
   if(reason === null) return;
-  try{ await POST('/incidents/'+id+'/close', {reason}); toast('Авария закрыта','ok'); document.getElementById('inc-card').innerHTML=''; incLoad(); }
+  try{ await POST('/incidents/'+id+'/close', {reason}); toast('Авария закрыта','ok'); incCollapse(); incLoad(); }
   catch(e){ toast(e.message||'Ошибка','err'); }
 }
 
