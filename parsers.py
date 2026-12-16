@@ -326,6 +326,11 @@ class OltOutputError(RuntimeError):
     """Raised when OLT CLI returns an error or unexpected unparseable output."""
 
 
+class OltOnuNotFoundError(LookupError):
+    """Raised when the OLT reports that the requested ONU does not exist."""
+    rpc_error_code = "olt_not_found"
+
+
 _RE_WRITE_FAILURE = re.compile(
     r'^\s*(?:%\s*(?:Error|Code|Invalid|Unknown|Failed|Failure)\b|'
     r'(?:Failed|Failure)\b|(?:Command|Save|Write)\s+failed\b)', re.I)

@@ -91,10 +91,14 @@ def _safe_err(e: Exception, code: int = 500) -> tuple:
     """Log full error, return generic message to client."""
     import logging, os, traceback
     from connection_manager import OltUnreachable
-    from olt_rpc_adapter import OltRpcBadRequest, OltRpcUnavailable
+    from olt_rpc_adapter import (
+        OltRpcBadRequest, OltRpcNotFound, OltRpcOltUnreachable, OltRpcUnavailable,
+    )
     if isinstance(e, OltRpcBadRequest):
         return err(str(e), 400)
-    if isinstance(e, (OltUnreachable, OltRpcUnavailable)):
+    if isinstance(e, OltRpcNotFound):
+        return err(str(e), 404)
+    if isinstance(e, (OltUnreachable, OltRpcOltUnreachable, OltRpcUnavailable)):
         return err(str(e), 503)
     if isinstance(e, ValueError) and str(e).startswith('OLT ') and str(e).endswith(' not found in settings'):
         return err('Unknown OLT', 404)
@@ -391,8 +395,13 @@ def _onu_full(olt_name: str, onu_addr: str):
     Returns (data, timestamp, None) or (None, None, error_response).
     """
     if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-        from olt_rpc_adapter import OltReadOnlyRpcAdapter
-        return OltReadOnlyRpcAdapter().detail(olt_name, onu_addr), observation_time(), None
+        from olt_rpc_adapter import OltReadOnlyRpcAdapter, OltRpcBadRequest, OltRpcNotFound
+        try:
+            return OltReadOnlyRpcAdapter().detail(olt_name, onu_addr), observation_time(), None
+        except OltRpcNotFound as exc:
+            return None, None, err(str(exc), 404)
+        except OltRpcBadRequest as exc:
+            return None, None, err(str(exc), 400)
     from olt_driver import get_olt_config, cmd as vcmd, olt_run
     from parsers import parse_onu_detail_info, parse_signals, parse_mac_table, _mac_vendor
     import snmp_first

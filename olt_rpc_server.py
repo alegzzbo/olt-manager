@@ -171,9 +171,13 @@ class RpcServer:
                         response = make_response(request_id, error=("timeout", "operation timed out"))
                     except (ValueError, TypeError):
                         response = make_response(request_id, error=("bad_request", "invalid operation parameters"))
-                    except Exception:
-                        # Do not expose credentials, command output or tracebacks over RPC.
-                        response = make_response(request_id, error=("internal", "operation failed"))
+                    except Exception as exc:
+                        rpc_code = getattr(exc, "rpc_error_code", None)
+                        if rpc_code in ("olt_not_found", "olt_unreachable"):
+                            response = make_response(request_id, error=(rpc_code, str(exc)))
+                        else:
+                            # Do not expose credentials, command output or tracebacks over RPC.
+                            response = make_response(request_id, error=("internal", "operation failed"))
                 try:
                     writer.write(encode_message(response))
                     await writer.drain()

@@ -71,7 +71,10 @@ def _mac_sync(olt_name: str, onu: str) -> dict:
 def _detail_sync(olt_name: str, onu: str) -> dict:
     """Return the same full ONU diagnostic payload used by the REST API."""
     from olt_driver import cmd, olt_run
-    from parsers import parse_onu_detail_info, parse_signals, parse_mac_table, _mac_vendor
+    from parsers import (
+        OltOnuNotFoundError, OltOutputError,
+        parse_onu_detail_info, parse_signals, parse_mac_table, _mac_vendor,
+    )
     import snmp_first
 
     cfg = _resolve_cfg(olt_name)
@@ -80,9 +83,14 @@ def _detail_sync(olt_name: str, onu: str) -> dict:
         raise RuntimeError("ONU detail diagnostic is unavailable for this vendor")
     output = olt_run(olt_name, [(detail_command, cfg["prompt"])], 30, cfg=cfg)
     raw_detail = output[0] if output else ""
+    if isinstance(raw_detail, str) and raw_detail.startswith("ERROR:"):
+        from connection_manager import OltUnreachable
+        if "недоступна" in raw_detail:
+            raise OltUnreachable(raw_detail[len("ERROR: "):])
+        raise OltOutputError(raw_detail)
     info, history = parse_onu_detail_info(raw_detail)
     if info.get("_olt_error"):
-        raise RuntimeError(f"OLT error: {info['_olt_error']}")
+        raise OltOnuNotFoundError(f"OLT: {info['_olt_error']}")
 
     signals = snmp_first.onu_signals(cfg, onu)
     mac_rows = snmp_first.onu_macs(cfg, onu)

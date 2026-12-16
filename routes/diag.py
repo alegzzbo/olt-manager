@@ -80,6 +80,20 @@ def _onu_parts(onu_addr: str):
     return m.group(1), m.group(2), f'gpon-olt_{m.group(1)}'
 
 
+def _diag_rpc_error(exc: Exception, *, fallback_msg: str | None = None):
+    """Map typed OLT RPC errors without masking missing ONUs as service outages."""
+    from olt_rpc_adapter import OltRpcBadRequest, OltRpcNotFound, OltRpcOltUnreachable
+    if isinstance(exc, OltRpcNotFound):
+        return jsonify({'error': str(exc)}), 404
+    if isinstance(exc, (OltRpcBadRequest, ValueError)):
+        return jsonify({'error': str(exc)}), 400
+    if isinstance(exc, OltRpcOltUnreachable):
+        return jsonify({'error': str(exc)}), 503
+    if fallback_msg is not None:
+        return jsonify({'error': fallback_msg}), 503
+    return jsonify({'error': safe_error(exc)}), 503
+
+
 @diag_bp.post('/onu')
 @login_required
 def onu():
@@ -101,7 +115,7 @@ def onu():
             from olt_rpc_adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter(timeout=60.0).onu_aggregate(olt_name, onu_addr))
         except Exception as e:
-            return jsonify({"error": safe_error(e)}), 503
+            return _diag_rpc_error(e)
     try:
         cfg = get_olt_config(olt_name)
         prompt   = cfg['prompt']
@@ -1456,11 +1470,11 @@ def card_info():
                             'raw_detail': result.get('raw_detail', ''),
                             'onu_status': status.get('status', 'unknown'),
                             'last_change': status.get('last_change', '')})
-        except ValueError as exc:
-            return jsonify({'error': str(exc)}), 400
-        except Exception:
-            log.exception("ONU card info RPC failed")
-            return jsonify({'error': 'OLT service unavailable'}), 503
+        except Exception as exc:
+            from olt_rpc_adapter import OltRpcBadRequest, OltRpcNotFound, OltRpcOltUnreachable
+            if not isinstance(exc, (OltRpcNotFound, OltRpcBadRequest, ValueError, OltRpcOltUnreachable)):
+                log.exception("ONU card info RPC failed")
+            return _diag_rpc_error(exc, fallback_msg='OLT service unavailable')
     try:
         cfg  = get_olt_config(olt_name)
         outs = olt_run(olt_name, [(vcmd(cfg, 'detail_info', onu=onu_addr), cfg['prompt'])], 15)

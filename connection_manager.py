@@ -58,6 +58,7 @@ def _keepalive_reconnect_enabled() -> bool:
 
 class OltUnreachable(ConnectionError):
     """OLT не отвечает на TCP/23 — операция прервана без ожидания таймаутов."""
+    rpc_error_code = "olt_unreachable"
 
 
 _PROBE_TIMEOUT = 3.0   # сек на TCP-проверку порта 23

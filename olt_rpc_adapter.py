@@ -23,6 +23,14 @@ class OltRpcBadRequest(ValueError):
     """The service rejected a typed RPC request as invalid input."""
 
 
+class OltRpcNotFound(LookupError):
+    """The OLT reported that the requested entity does not exist."""
+
+
+class OltRpcOltUnreachable(ConnectionError):
+    """The target OLT is unreachable; the Connection Service itself is healthy."""
+
+
 def _mark_rpc_unavailable() -> bool:
     """Mark the active Flask request and report whether one was available."""
     try:
@@ -64,10 +72,13 @@ class OltReadOnlyRpcAdapter:
             try:
                 return asyncio.run(client.call(method, params or {}))
             except RpcError as exc:
-                # A typed validation error is a client error, not a transport
-                # outage. Every other remote failure is terminal for this route.
+                # A typed validation or OLT-domain error is not a service outage.
                 if exc.code == "bad_request":
                     raise OltRpcBadRequest(str(exc)) from exc
+                if exc.code == "olt_not_found":
+                    raise OltRpcNotFound(str(exc)) from exc
+                if exc.code == "olt_unreachable":
+                    raise OltRpcOltUnreachable(str(exc)) from exc
                 _mark_rpc_unavailable()
                 raise OltRpcUnavailable("OLT Connection Service RPC operation failed") from exc
             except (OSError, TimeoutError, RpcProtocolError) as exc:
