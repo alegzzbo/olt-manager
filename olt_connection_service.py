@@ -1,0 +1,534 @@
+"""Stage 5B Beta: separate process owning one ConnectionManager instance.
+
+The service starts without opening equipment connections. It exposes read-only
+supervision endpoints and an explicit pool-close operation. Production command
+routing from Flask remains disabled until a separately tested client adapter is
+installed; this prevents Gunicorn and this process from both owning OLT sessions.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import time
+from typing import Any
+
+from olt_rpc_server import RpcServer
+from olt_connection_service_lock import OwnershipLock
+from olt_service_config import load_olt_inventory
+
+
+def build_handlers(manager: Any, inventory_state: dict | None = None, operation_ledger=None, event_relay=None) -> dict:
+    """Build the narrow RPC surface while preserving Beta and Gamma callers.
+
+    ``build_handlers(manager)`` is the Stage 5B Beta contract. Gamma tests and
+    integrations may optionally pass ``{"snapshot": ...}``; production keeps
+    the latest snapshot on the service-owned manager instance.
+    """
+    inventory_state = inventory_state if inventory_state is not None else None
+    if event_relay is None:
+        event_relay = getattr(manager, "_rpc_event_relay", None)
+    if operation_ledger is None:
+        # The service process may attach a durable ledger to its manager before
+        # handler construction. Direct callers retain the Beta/Gamma default.
+        operation_ledger = getattr(manager, "_operation_ledger", None)
+    if operation_ledger is None:
+        from olt_rpc_operations import OperationLedger
+        operation_ledger = OperationLedger()
+    async def health_ping(params: dict) -> dict:
+        return {"service": "olt-connection", "state": "beta-ready",
+                "equipment_manager": "attached", "pid": os.getpid()}
+
+    async def olt_list(params: dict) -> dict:
+        snapshot = (inventory_state.get("snapshot") if inventory_state is not None
+                    else getattr(manager, "_olt_inventory_snapshot", None))
+        if snapshot is None:
+            return {"state": "unavailable", "count": 0, "olts": []}
+        return {"state": "observed", **snapshot}
+
+    async def manager_status(params: dict) -> dict:
+        return await asyncio.to_thread(manager.status_snapshot)
+
+    async def telnet_stats(params: dict) -> dict:
+        return await asyncio.to_thread(manager.telnet_read_stats)
+
+    from olt_rpc_diagnostics import optical, mac, detail, eth, olt_status
+    from olt_rpc_state import (state_all as diagnostics_state_all,
+                               port_state_time as diagnostics_port_state_time,
+                               olt_state_time as diagnostics_olt_state_time,
+                               onu_interface as diagnostics_onu_interface,
+                               port_interface as diagnostics_port_interface)
+    from olt_rpc_port_reads import (port_state as diagnostics_port_state,
+                                    port_signals as diagnostics_port_signals,
+                                    olt_ports as diagnostics_olt_ports)
+    from olt_rpc_diag_search import search_by_sn, search_by_mac
+    from olt_rpc_diag_extra import (
+        onu_aggregate, signal_poll, onu_config, iface_config, apply_cfg,
+        olt_clock, olt_uptime, olt_signals_all, snmp_sysinfo,
+        snmp_interfaces, snmp_walk_debug,
+    )
+    from olt_rpc_incidents import (
+        olt_enrichment as incidents_olt_enrichment,
+        port_offline_summary as incidents_port_offline_summary,
+        host_alive as incidents_host_alive,
+    )
+    from olt_rpc_reg import free_lead as reg_free_lead, check_replace as reg_check_replace
+    from olt_rpc_reg import profiles as reg_profiles, vlan_from_profile as reg_vlan_from_profile, detect as reg_detect
+    from olt_rpc_reg import unconfigured as reg_unconfigured
+
+    from olt_rpc_copy_read import read_by_sn as onu_read_by_sn
+
+    async def onu_read_by_sn_handler(params: dict) -> dict:
+        return await onu_read_by_sn(params)
+
+    from olt_rpc_copy_oxidized import read_port_oxidized as onu_read_port_oxidized
+
+    async def onu_read_port_oxidized_handler(params: dict) -> dict:
+        return await onu_read_port_oxidized(params)
+
+    from olt_rpc_copy_port import read_port as onu_read_port
+    from olt_rpc_copy_oxidized import discover_port as onu_copy_discover_oxidized_port
+
+    from olt_rpc_oxidized import check_duplicates, delete_duplicates
+
+    async def oxidized_duplicates_check(params: dict) -> dict:
+        return await check_duplicates(params)
+
+    async def oxidized_duplicates_delete(params: dict) -> dict:
+        return await delete_duplicates(params)
+
+    async def onu_read_port_handler(params: dict) -> dict:
+        return await onu_read_port(params, event_relay=event_relay)
+
+    async def onu_register(params: dict) -> dict:
+        from olt_rpc_operations import register_onu
+        return await register_onu(params, operation_ledger)
+
+    async def onu_delete(params: dict) -> dict:
+        from olt_rpc_operations import delete_onu
+        return await delete_onu(params, operation_ledger)
+
+    async def onu_action(params: dict) -> dict:
+        from olt_rpc_actions import onu_action as execute_onu_action
+        return await execute_onu_action(params, operation_ledger)
+
+    async def port_action(params: dict) -> dict:
+        from olt_rpc_actions import port_action as execute_port_action
+        return await execute_port_action(params, operation_ledger)
+
+    async def onu_flap(params: dict) -> dict:
+        from olt_rpc_actions import onu_flap as execute_onu_flap
+        return await execute_onu_flap(params, operation_ledger)
+
+    async def onu_migrate(params: dict) -> dict:
+        # Legacy synchronous operation remains available for compatibility.
+        from olt_rpc_migration import migrate_onus
+        return await migrate_onus(params, operation_ledger)
+
+    from olt_rpc_migration import MigrationJobManager
+    migration_jobs = getattr(manager, "_migration_job_manager", None)
+    if migration_jobs is None:
+        migration_jobs = MigrationJobManager(operation_ledger, event_relay=event_relay)
+        # Real ConnectionManager instances retain the job manager across
+        # handler construction. Lightweight test doubles / immutable objects
+        # may not allow attributes; the closure still safely owns this instance.
+        try:
+            setattr(manager, "_migration_job_manager", migration_jobs)
+        except (AttributeError, TypeError):
+            pass
+
+    async def onu_migrate_start(params: dict) -> dict:
+        return await migration_jobs.start(params)
+
+    async def onu_migrate_status(params: dict) -> dict:
+        operation_id = params.get("operation_id")
+        return await migration_jobs.status(operation_id)
+
+    async def onu_operation_status(params: dict) -> dict:
+        operation_id = params.get("operation_id")
+        if not isinstance(operation_id, str) or not operation_id:
+            raise ValueError("operation_id is required")
+        return await operation_ledger.status(operation_id)
+
+    async def events_poll(params: dict) -> dict:
+        if event_relay is None:
+            return {"instance_id": None, "events": [], "next_cursor": 0, "dropped_total": 0}
+        return event_relay.poll(cursor=params.get("cursor", 0),
+                                instance_id=params.get("instance_id"),
+                                limit=params.get("limit", 100))
+
+
+    def _service_settings() -> dict:
+        from db import load_settings
+        settings = load_settings()
+        if not isinstance(settings, dict):
+            raise RuntimeError("settings unavailable")
+        return settings
+
+    async def bras_status(params: dict) -> dict:
+        return await asyncio.to_thread(manager.bras_status)
+
+    async def bras_connect(params: dict) -> dict:
+        settings = await asyncio.to_thread(_service_settings)
+        cfgs = settings.get("bras", [])
+        if not isinstance(cfgs, list):
+            raise ValueError("invalid BRAS configuration")
+        return await asyncio.to_thread(manager.init_bras, cfgs)
+
+    async def bras_search(params: dict) -> dict:
+        query = params.get("query")
+        if not isinstance(query, str):
+            raise ValueError("query is required")
+        query = query.strip()
+        if not query or len(query) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in query):
+            raise ValueError("invalid search query")
+        import re
+        is_mac = bool(re.fullmatch(
+            r"(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}|"
+            r"(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|[0-9a-fA-F]{12}", query))
+        if not is_mac and not re.fullmatch(r"[\w.@:+-]{1,128}", query, re.UNICODE):
+            raise ValueError("invalid search query")
+        sessions, errors = await asyncio.to_thread(manager.bras_search, query)
+        return {"sessions": sessions, "errors": errors}
+
+    def _validated_bras_target(data: dict, settings: dict) -> tuple[str, str]:
+        from validators import safe_bras_name, safe_bras_interface
+        if not isinstance(data, dict):
+            raise ValueError("invalid request")
+        name = safe_bras_name(data.get("bras"), settings)
+        iface = safe_bras_interface(data.get("interface"))
+        return name, iface
+
+    async def bras_clear(params: dict) -> dict:
+        settings = await asyncio.to_thread(_service_settings)
+        name, iface = _validated_bras_target(params, settings)
+        command = f"clear subscriber session identifier interface {iface}"
+        output = await asyncio.to_thread(manager.bras_cmd, name, command, 30)
+        return {"result": output or ""}
+
+    async def bras_clear_all(params: dict) -> dict:
+        settings = await asyncio.to_thread(_service_settings)
+        sessions = params.get("sessions")
+        if not isinstance(sessions, list) or not sessions or len(sessions) > 200:
+            raise ValueError("sessions must contain 1..200 entries")
+        clean = []
+        for item in sessions:
+            name, iface = _validated_bras_target(item, settings)
+            clean.append({"bras": name, "interface": iface})
+        ok, fail = await asyncio.to_thread(manager.bras_clear_all, clean)
+        return {"ok": int(ok), "fail": int(fail)}
+
+    async def bras_traffic(params: dict) -> dict:
+        settings = await asyncio.to_thread(_service_settings)
+        name, iface = _validated_bras_target(params, settings)
+        command = f"show interfaces {iface}"
+        output = await asyncio.to_thread(manager.bras_cmd, name, command, 60)
+        if not output:
+            raise RuntimeError("no response from BRAS")
+        from parsers import parse_traffic
+        return parse_traffic(output)
+
+    async def monitor_snapshot(params: dict) -> dict:
+        settings = await asyncio.to_thread(_service_settings)
+        olts = [o for o in settings.get("olts", []) if isinstance(o, dict) and o.get("host")]
+        bras = [b for b in settings.get("bras", []) if isinstance(b, dict) and b.get("host")]
+        probe = params.get("probe", False)
+        if not isinstance(probe, bool):
+            raise ValueError("probe must be boolean")
+        return await asyncio.to_thread(manager.monitor_snapshot, olts, bras, probe)
+
+    async def monitor_reset_olt(params: dict) -> dict:
+        settings = await asyncio.to_thread(_service_settings)
+        host = params.get("host")
+        allowed = {str(o.get("host")) for o in settings.get("olts", [])
+                   if isinstance(o, dict) and o.get("host")}
+        if not isinstance(host, str) or host not in allowed:
+            raise ValueError("unknown OLT host")
+        await asyncio.to_thread(manager.reset_olt_pool, host, restore=True)
+        return {"host": host, "state": "accepted"}
+
+    async def monitor_reconcile_pools(params: dict) -> dict:
+        """Reconcile service-owned pools after the web app saves OLT settings."""
+        settings = await asyncio.to_thread(_service_settings)
+        current_hosts = {
+            str(item.get("host")).strip()
+            for item in settings.get("olts", [])
+            if isinstance(item, dict) and item.get("host")
+        }
+        pools = getattr(manager, "_olt_pools", {})
+        existing_hosts = list(pools.keys()) if isinstance(pools, dict) else []
+        reset_hosts, closed_hosts = [], []
+        for host in existing_hosts:
+            if host in current_hosts:
+                await asyncio.to_thread(manager.reset_olt_pool, host, restore=True)
+                reset_hosts.append(host)
+            else:
+                await asyncio.to_thread(manager.close_pool_sync, host)
+                closed_hosts.append(host)
+        return {"reset": reset_hosts, "closed": closed_hosts}
+
+    async def uncfg_configure(params: dict) -> dict:
+        """Apply the current DB rogue-polling settings in the service process."""
+        if os.environ.get("OLT_ENABLE_SERVICE_MONITORS") != "1":
+            manager.stop_rogue_timer()
+            return {"enabled": False, "reason": "service monitors disabled"}
+        settings = await asyncio.to_thread(_service_settings)
+        manager.stop_rogue_timer()
+        if not settings.get("rogue_enabled"):
+            return {"enabled": False}
+        try:
+            interval = max(30, min(86400, int(settings.get("rogue_check_interval", 300))))
+        except (TypeError, ValueError):
+            interval = 300
+        manager.start_rogue_timer(interval)
+        return {"enabled": True, "interval": interval}
+
+    async def uncfg_status(params: dict) -> dict:
+        return await asyncio.to_thread(manager.get_rogue)
+
+    async def uncfg_check(params: dict) -> dict:
+        # The service builds credentials and vendor commands from its own DB.
+        # RPC callers cannot supply hosts, credentials, or CLI command strings.
+        settings = await asyncio.to_thread(_service_settings)
+        from olt_driver import get_olt_config, cmd as vcmd
+        tasks = []
+        seen_hosts = set()
+        for item in settings.get("olts", []):
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            try:
+                cfg = await asyncio.to_thread(get_olt_config, item["name"])
+                host = cfg.get("host")
+                if not host or host in seen_hosts:
+                    continue
+                seen_hosts.add(host)
+                tasks.append({
+                    "name": cfg["name"], "host": host,
+                    "community": cfg.get("community", ""),
+                    "vendor": cfg.get("vendor", "zte"),
+                    "username": cfg["username"], "password": cfg["password"],
+                    "prompt": cfg["prompt"],
+                    "username_prompt": cfg["username_prompt"],
+                    "password_prompt": cfg["password_prompt"],
+                    "uncfg_cmd": vcmd(cfg, "uncfg"),
+                })
+            except Exception:
+                # A single malformed/unavailable OLT must not abort other scans.
+                continue
+        if not tasks:
+            return {"ok": True, "olts": 0}
+        manager.check_uncfg_tasks(tasks)
+        return {"ok": True, "olts": len(tasks)}
+
+    async def uncfg_remove(params: dict) -> dict:
+        import re
+        olt = params.get("olt")
+        sn = params.get("sn")
+        if not isinstance(olt, str) or not olt.strip() or len(olt) > 128:
+            raise ValueError("valid OLT name is required")
+        if not isinstance(sn, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{4,64}", sn):
+            raise ValueError("valid ONU serial number is required")
+        sn = sn.upper()
+        lock = getattr(manager, "_rogue_lock", None)
+        if lock is None:
+            raise RuntimeError("uncfg cache unavailable")
+        with lock:
+            entry = getattr(manager, "_rogue", {}).get(olt, {})
+            old = entry.get("rogues", [])
+            new = [row for row in old if str(row.get("sn", "")).upper() != sn]
+            if len(new) != len(old):
+                manager._rogue[olt]["rogues"] = new
+        def delete_cache():
+            from db import db_conn, execute
+            with db_conn() as conn:
+                execute(conn, "DELETE FROM uncfg_cache WHERE olt_name=? AND sn=?", (olt, sn))
+        await asyncio.to_thread(delete_cache)
+        sio = getattr(manager, "_sio", None)
+        if sio:
+            raw = await asyncio.to_thread(manager.get_rogue)
+            checked = {k: v for k, v in raw.items()
+                       if "checked_at" in v or "error" in v}
+            total = sum(len(v.get("rogues", [])) for v in checked.values())
+            sio.emit("rogue_update", {"results": checked, "total": total}, to="operators")
+        return {"olt": olt, "sn": sn, "removed": len(new) != len(old)}
+
+    async def close_pool(params: dict) -> dict:
+        host = params.get("host")
+        if not isinstance(host, str) or not host or len(host) > 255:
+            raise ValueError("valid host is required")
+        await asyncio.to_thread(manager.close_pool_sync, host)
+        return {"host": host, "state": "closed"}
+
+    return {
+        "health.ping": health_ping,
+        "olt.list": olt_list,
+        "olt.status": lambda params: olt_status(manager, params),
+        "diagnostics.optical": optical,
+        "diagnostics.mac": mac,
+        "diagnostics.detail": detail,
+        "diagnostics.eth": eth,
+        "diagnostics.state_all": diagnostics_state_all,
+        "diagnostics.port_state": diagnostics_port_state,
+        "diagnostics.port_signals": diagnostics_port_signals,
+        "diagnostics.olt_ports": diagnostics_olt_ports,
+        "diagnostics.port_state_time": diagnostics_port_state_time,
+        "diagnostics.olt_state_time": diagnostics_olt_state_time,
+        "diagnostics.onu_interface": diagnostics_onu_interface,
+        "diagnostics.port_interface": diagnostics_port_interface,
+        "diagnostics.search_by_sn": search_by_sn,
+        "diagnostics.search_by_mac": search_by_mac,
+        "diagnostics.onu_aggregate": onu_aggregate,
+        "diagnostics.signal_poll": signal_poll,
+        "diagnostics.onu_config": onu_config,
+        "diagnostics.iface_config": iface_config,
+        "diagnostics.apply_cfg": apply_cfg,
+        "diagnostics.olt_clock": olt_clock,
+        "diagnostics.olt_uptime": olt_uptime,
+        "diagnostics.olt_signals_all": olt_signals_all,
+        "diagnostics.snmp_sysinfo": snmp_sysinfo,
+        "diagnostics.snmp_interfaces": snmp_interfaces,
+        "diagnostics.snmp_walk_debug": snmp_walk_debug,
+        "incidents.olt_enrichment": incidents_olt_enrichment,
+        "incidents.port_offline_summary": incidents_port_offline_summary,
+        "incidents.host_alive": incidents_host_alive,
+        "reg.free_lead": reg_free_lead,
+        "reg.check_replace": reg_check_replace,
+        "reg.profiles": reg_profiles,
+        "reg.vlan_from_profile": reg_vlan_from_profile,
+        "reg.detect": reg_detect,
+        "reg.unconfigured": reg_unconfigured,
+        "onu.copy.read_by_sn": onu_read_by_sn_handler,
+        "onu.copy.read_port": onu_read_port_handler,
+        "onu.copy.read_port_oxidized": onu_read_port_oxidized_handler,
+        "onu.copy.discover_oxidized_port": onu_copy_discover_oxidized_port,
+        "oxidized.duplicates.check": oxidized_duplicates_check,
+        "oxidized.duplicates.delete": oxidized_duplicates_delete,
+        "manager.status": manager_status,
+        "diagnostics.telnet_stats": telnet_stats,
+        "onu.register": onu_register,
+        "onu.delete": onu_delete,
+        "onu.action": onu_action,
+        "port.action": port_action,
+        "onu.flap": onu_flap,
+        "onu.migrate": onu_migrate,
+        "onu.migrate.start": onu_migrate_start,
+        "onu.migrate.status": onu_migrate_status,
+        "onu.operation.status": onu_operation_status,
+        "olt.pool.close": close_pool,
+        "events.poll": events_poll,
+        "bras.status": bras_status,
+        "bras.connect": bras_connect,
+        "bras.search": bras_search,
+        "bras.clear": bras_clear,
+        "bras.clear_all": bras_clear_all,
+        "bras.traffic": bras_traffic,
+        "monitor.snapshot": monitor_snapshot,
+        "monitor.reset_olt": monitor_reset_olt,
+        "monitor.reconcile_pools": monitor_reconcile_pools,
+        "uncfg.status": uncfg_status,
+        "uncfg.configure": uncfg_configure,
+        "uncfg.check": uncfg_check,
+        "uncfg.remove": uncfg_remove,
+    }
+
+
+async def _run() -> None:
+    # Explicitly distinguish the service process from Flask even though both
+    # read the shared EnvironmentFile and use OLT_CONNECTION_OWNER=service.
+    os.environ["OLT_CONNECTION_PROCESS"] = "service"
+    socket_path = os.environ.get("OLT_RPC_SOCKET", "/run/olt-connection/rpc.sock")
+    lock_path = os.environ.get("OLT_CONNECTION_LOCK", "/run/olt-connection/owner.lock")
+    token = os.environ.get("OLT_RPC_TOKEN", "")
+    if len(token) < 32:
+        raise RuntimeError("OLT_RPC_TOKEN must be configured (at least 32 characters)")
+
+    ownership = OwnershipLock(lock_path)
+    ownership.acquire()
+    cm = None
+    server = None
+    try:
+        # Import the module singleton in this process: exactly one manager instance
+        # is created here. Do not start production routing from Gunicorn yet.
+        from connection_manager import cm as manager
+        cm = manager
+        cm._olt_inventory_snapshot = None
+        from olt_redis_events import RedisStreamEventRelay
+        # ConnectionManager keeps its existing synchronous _sio.emit interface,
+        # while events are durably appended to Redis Streams.
+        cm._sio = RedisStreamEventRelay()
+        # The same Redis-backed relay serves both ConnectionManager.emit() and
+        # the RPC events.poll endpoint consumed by Flask.
+        cm._rpc_event_relay = cm._sio
+        # Durable write journal is initialized before the RPC listener accepts writes.
+        # Any operation left in `running` by a previous process is marked uncertain;
+        # it is never replayed automatically after restart.
+        from olt_operation_journal import OperationJournal
+        from olt_rpc_operations import OperationLedger
+        journal = OperationJournal()
+        await asyncio.to_thread(journal.mark_interrupted)
+        # Attach the durable ledger to the service-owned manager, then preserve the
+        # original one-argument build_handlers(cm) integration contract.
+        cm._operation_ledger = OperationLedger(journal=journal)
+        server = RpcServer(socket_path, token, build_handlers(cm))
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+            except NotImplementedError:
+                pass
+
+        await server.start()
+        # Incident recovery/RCA is a background producer too. Run its periodic
+        # worker beside the service-owned ConnectionManager, never in Gunicorn.
+        from incidents import ensure_tables as ensure_incident_tables, start_background as start_incident_background
+        await asyncio.to_thread(ensure_incident_tables)
+        await asyncio.to_thread(start_incident_background)
+        # OLT health/Uncfg loops are intentionally opt-in. They must not run
+        # until Delta 4 has transferred every Flask OLT operation to this
+        # process; otherwise both processes could open Telnet sessions.
+        from olt_service_monitors import start_service_monitors
+        monitor_state = start_service_monitors(cm)
+        if monitor_state.get("enabled"):
+            import logging
+            logging.getLogger(__name__).info(
+                "service OLT monitors enabled: health_targets=%s uncfg=%s",
+                monitor_state["health_targets"], monitor_state["uncfg_enabled"])
+        # Read-only config discovery remains active regardless of monitor mode.
+        while not stop.is_set():
+            try:
+                cm._olt_inventory_snapshot = await asyncio.to_thread(load_olt_inventory)
+            except Exception as exc:
+                # Preserve the last known good snapshot on DB outages. Never
+                # interpret a failed DB read as removal of every configured OLT.
+                import logging
+                logging.getLogger(__name__).warning(
+                    "OLT inventory refresh failed: %s", type(exc).__name__)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=30.0)
+            except asyncio.TimeoutError:
+                pass
+    finally:
+        try:
+            if server is not None:
+                await server.close()
+        finally:
+            try:
+                try:
+                    from incidents import stop_background as stop_incident_background
+                    await asyncio.to_thread(stop_incident_background)
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception("incident worker shutdown failed")
+                if cm is not None:
+                    await asyncio.to_thread(cm.shutdown)
+            finally:
+                ownership.release()
+
+
+def main() -> None:
+    asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    main()

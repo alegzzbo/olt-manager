@@ -324,6 +324,20 @@ _SCHEMA_SQLITE = '''
         marker    TEXT,
         synced_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS olt_operation_journal (
+        operation_id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        operation_type TEXT NOT NULL,
+        state TEXT NOT NULL,
+        olt TEXT NOT NULL DEFAULT '',
+        target TEXT NOT NULL DEFAULT '',
+        actor TEXT NOT NULL DEFAULT '',
+        result_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_olt_op_state ON olt_operation_journal(state);
+    CREATE INDEX IF NOT EXISTS idx_olt_op_olt ON olt_operation_journal(olt);
 '''
 
 _SCHEMA_MARIADB = '''
@@ -444,6 +458,21 @@ _SCHEMA_MARIADB = '''
     CREATE INDEX IF NOT EXISTS idx_reg_ts       ON registrations(timestamp);
     CREATE INDEX IF NOT EXISTS idx_reg_operator ON registrations(operator);
     CREATE INDEX IF NOT EXISTS idx_oxcache_iface ON oxidized_cache(onu_iface);
+
+    CREATE TABLE IF NOT EXISTS olt_operation_journal (
+        operation_id VARCHAR(96) NOT NULL PRIMARY KEY,
+        fingerprint CHAR(64) NOT NULL,
+        operation_type VARCHAR(32) NOT NULL,
+        state VARCHAR(16) NOT NULL,
+        olt VARCHAR(128) NOT NULL DEFAULT '',
+        target VARCHAR(255) NOT NULL DEFAULT '',
+        actor VARCHAR(128) NOT NULL DEFAULT '',
+        result_json LONGTEXT NULL,
+        created_at VARCHAR(32) NOT NULL,
+        updated_at VARCHAR(32) NOT NULL,
+        INDEX idx_olt_op_state (state),
+        INDEX idx_olt_op_olt (olt)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 '''
 
 
@@ -557,6 +586,20 @@ def migrate_db() -> None:
                         cur.execute(create_stmt)
                     except Exception:
                         pass  # table already exists
+                # Durable RPC write journal (safe to create on existing installations).
+                cur.execute("""CREATE TABLE IF NOT EXISTS olt_operation_journal (
+                    operation_id VARCHAR(96) NOT NULL PRIMARY KEY,
+                    fingerprint CHAR(64) NOT NULL,
+                    operation_type VARCHAR(32) NOT NULL,
+                    state VARCHAR(16) NOT NULL,
+                    olt VARCHAR(128) NOT NULL DEFAULT '',
+                    target VARCHAR(255) NOT NULL DEFAULT '',
+                    actor VARCHAR(128) NOT NULL DEFAULT '',
+                    result_json LONGTEXT NULL,
+                    created_at VARCHAR(32) NOT NULL,
+                    updated_at VARCHAR(32) NOT NULL,
+                    INDEX idx_olt_op_state (state), INDEX idx_olt_op_olt (olt)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4""")
                 # Add prefs column to app_users if missing
                 cur.execute("SHOW COLUMNS FROM app_users LIKE 'prefs'")
                 if not cur.fetchone():
@@ -575,15 +618,6 @@ def migrate_db() -> None:
                         cur.execute(idx_stmt)
                     except Exception:
                         pass  # index already exists
-                # Ensure default admin exists
-                cur.execute('SELECT COUNT(*) AS n FROM app_users')
-                n = cur.fetchone()['n']
-                if n == 0:
-                    from werkzeug.security import generate_password_hash as _gph
-                    cur.execute(
-                        'INSERT INTO app_users (username, password, role, prefs) VALUES (%s, %s, %s, %s)',
-                        ('admin', _gph('admin'), 'admin', '{}'))
-                    log.info('migrate_db (mariadb): created default admin user')
             conn.commit()
             conn.close()
         except Exception as e:
@@ -655,6 +689,15 @@ def migrate_db() -> None:
                 seen_at   TEXT NOT NULL,
                 PRIMARY KEY (olt_name, sn)
             );
+            CREATE TABLE IF NOT EXISTS olt_operation_journal (
+                operation_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
+                operation_type TEXT NOT NULL, state TEXT NOT NULL,
+                olt TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '',
+                actor TEXT NOT NULL DEFAULT '', result_json TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_olt_op_state ON olt_operation_journal(state);
+            CREATE INDEX IF NOT EXISTS idx_olt_op_olt ON olt_operation_journal(olt);
         ''')
 
         # ── 2. Add missing columns ────────────────────────────────────────────
@@ -791,15 +834,6 @@ def migrate_db() -> None:
                     )
                 conn.commit()
                 log.info(f'migrate_db: imported {len(users)} users from {USERS_FILE}')
-            else:
-                # Create default admin
-                conn.execute(
-                    'INSERT OR IGNORE INTO app_users (username, password, role) '
-                    'VALUES (?, ?, ?)',
-                    ('admin', generate_password_hash('admin'), 'admin')
-                )
-                conn.commit()
-                log.info('migrate_db: created default admin user')
 
         conn.close()
         log.info('DB migrations OK')
@@ -1010,15 +1044,7 @@ def load_users() -> dict:
         # fail closed: при ошибке БД НЕ подставляем admin/admin
         log.error(f'load_users DB error: {e}')
         return {}
-    # Fallback: legacy JSON file
-    try:
-        from config import USERS_FILE
-        if os.path.exists(USERS_FILE):
-            with open(USERS_FILE, encoding='utf-8') as f:
-                return json.load(f)
-    except Exception:
-        pass
-    return {'admin': {'password': generate_password_hash('admin'), 'role': 'admin'}}
+    return {}
 
 
 def save_users(users: dict) -> None:
@@ -1067,15 +1093,19 @@ def set_user_pref(username: str, key: str, value) -> None:
 
 
 def ensure_default_users() -> None:
-    """Create default admin if app_users is empty."""
+    """Bootstrap only an empty database, with an explicitly configured password."""
     try:
         with db_conn() as conn:
             n = fetchone(conn, 'SELECT COUNT(*) AS n FROM app_users')['n']
-        if n == 0:
-            save_users({'admin': {
-                'password': generate_password_hash('admin'),
-                'role': 'admin',
-            }})
-            log.info('Default admin user created')
+            if n:
+                return
+            password = os.environ.get('OLT_INITIAL_ADMIN_PASSWORD', '')
+            if len(password) < 12 or password.lower() == 'admin' or len(password) > 1024:
+                log.error('Empty user database: set OLT_INITIAL_ADMIN_PASSWORD (12–1024 characters) and restart')
+                return
+            sql = ('INSERT IGNORE' if db_type() == 'mariadb' else 'INSERT OR IGNORE')
+            execute(conn, sql + ' INTO app_users (username, password, role, prefs) VALUES (?,?,?,?)',
+                    ('admin', generate_password_hash(password), 'admin', '{}'))
+        _invalidate_users_cache()
     except Exception as e:
         log.warning(f'ensure_default_users: {e}')

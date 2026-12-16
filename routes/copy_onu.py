@@ -1,5 +1,7 @@
 """ONU copy/migration routes — /api/copy/"""
+from olt_service_ownership import olt_rpc_route_enabled
 import re
+import os
 import logging
 import datetime
 import uuid
@@ -308,6 +310,25 @@ def read_by_sn(data):
     sns         = data['sns']
     force_iface = request.json.get('_force_iface', '') if request.json else ''
 
+    # Delta 4D4A: opt-in routing keeps the legacy path available until the
+    # service owner and RPC socket are deployed and integration-tested.
+    import os
+    if olt_rpc_route_enabled("OLT_RPC_COPY_READ"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=180.0).onu_read_by_sn(
+                olt_name, sns, force_iface)
+            if not isinstance(result, dict) or not all(
+                    isinstance(result.get(key), list) for key in ("onus", "errors", "conflicts")):
+                return jsonify({"error": "invalid OLT service response"}), 502
+            return jsonify({
+                "onus": result["onus"], "errors": result["errors"],
+                "conflicts": result["conflicts"],
+            })
+        except Exception as exc:
+            log.exception("ONU read-by-SN RPC failed")
+            return jsonify({"error": "OLT service unavailable; legacy route remains disabled"}), 503
+
     try:
         cfg = get_olt_config(olt_name)
         p   = cfg['prompt']
@@ -380,10 +401,51 @@ def read():
         return jsonify({'error': str(e)}), 400
     if not olt_name:
         return jsonify({'error': 'olt required'}), 400
+    if phase_filter not in ('all', 'not_working'):
+        return jsonify({'error': 'invalid phase_filter'}), 400
+
+    # Delta 4D4B: Flask only dispatches a typed RPC request. The service owns
+    # SNMP/Telnet access and publishes copy_read_progress through Redis.
+    import os
+    if olt_rpc_route_enabled("OLT_RPC_COPY_READ_PORT"):
+        user = get_current_user()
+        from flask import current_app
+        app_obj = current_app._get_current_object()
+        sio = app_obj.extensions.get("socketio")
+        def _rpc_read_port():
+            room = f"user:{user}" if user else "no-recipient"
+            try:
+                from olt_rpc_adapter import OltReadOnlyRpcAdapter
+                result = OltReadOnlyRpcAdapter(timeout=600.0).onu_read_port(
+                    olt_name, olt_port, phase_filter, user=user or "", task_id=task_id)
+                if not isinstance(result, dict):
+                    raise RuntimeError("invalid OLT service response")
+                payload = {
+                    "task_id": task_id,
+                    "msg": f"✅ Прочитано {len(result.get('onus', []))} ONU"
+                           + (f", ошибок: {len(result.get('errors', []))}"
+                              if result.get("errors") else ""),
+                    "done": True,
+                    "error": result.get("error", ""),
+                    "onus": result.get("onus", []),
+                    "errors": result.get("errors", []),
+                }
+                if sio:
+                    sio.emit("copy_read_progress", payload, to=room)
+            except Exception as exc:
+                log.exception("ONU port read RPC failed")
+                if sio:
+                    sio.emit("copy_read_progress", {
+                        "task_id": task_id, "msg": "OLT service unavailable",
+                        "done": True, "error": "OLT service unavailable",
+                    }, to=room)
+        threading.Thread(target=_rpc_read_port, name=f"olt-copy-read-{task_id}",
+                         daemon=True).start()
+        return jsonify({"task_id": task_id})
 
     from connection_manager import cm
     user = get_current_user()
-    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {}
+    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {'to': 'no-recipient'}
 
     def _emit(msg, done=False, error='', onus=None, errors=None):
         payload = {'task_id': task_id, 'msg': msg, 'done': done, 'error': error}
@@ -495,7 +557,7 @@ def read():
             log.error(f'copy /read error: {traceback.format_exc()}')
             _emit(f'❌ Ошибка: {e}', done=True, error=str(e))
 
-    cm._submit_bg(_run_read())
+    cm._submit_bg(lambda: _run_read())
     return jsonify({'task_id': task_id})
 
 
@@ -572,6 +634,41 @@ def _vlan_signature(onu: dict, sections: tuple[str, ...]) -> list[tuple[str, str
 @login_required
 @validated(parse_copy_write)
 def write(data):
+    # Delta 4D5C-B: the connection service owns discovery, ID allocation,
+    # command construction and every equipment write. Flask only submits
+    # validated business data; it never sends CLI command arrays over RPC.
+    if olt_rpc_route_enabled("OLT_RPC_COPY_WRITE"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            user = get_current_user()
+            if not isinstance(user, str) or not user or user in ("unknown", "system"):
+                return jsonify({"error": "Authenticated operator identity is required"}), 403
+            raw = request.json or {}
+            operation_id = raw.get("operation_id")
+            if operation_id in (None, ""):
+                operation_id = uuid.uuid4().hex
+            params = {
+                **data,
+                "operation_id": operation_id,
+                "user": user,
+            }
+            result = OltReadOnlyRpcAdapter(timeout=30.0).onu_migrate_start(params)
+            task_id = result.get("task_id") or result.get("operation_id")
+            if not task_id:
+                return jsonify({"error": "OLT service did not return a task identifier"}), 502
+            return jsonify({
+                "task_id": task_id,
+                "operation_id": result.get("operation_id", task_id),
+                "count": len(data.get("onus", [])),
+                "state": result.get("state", "queued"),
+                "deduplicated": bool(result.get("deduplicated", False)),
+            }), 200
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception:
+            log.exception("copy/write RPC start failed")
+            return jsonify({"error": "OLT service unavailable"}), 503
+
     try:
         cfg = get_olt_config(data['olt'])
     except Exception as e:
@@ -650,7 +747,7 @@ def _start_copy(data, cfg, port_key, cleanup):
 
     # Return task_id immediately — execution streams via Socket.IO
     from connection_manager import cm
-    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {}
+    sio_kw = {'to': f'user:{user}'} if user and user not in ('unknown', 'system') else {'to': 'no-recipient'}
 
     def _emit(msg: str, done: bool = False, error: str = ''):
         try:
@@ -728,12 +825,7 @@ def _start_copy(data, cfg, port_key, cleanup):
         finally:
             _release_copy_port(port_key)
 
-    job = _run_copy()
-    try:
-        cm._submit_bg(job)
-    except Exception:
-        job.close()
-        raise
+    cm._submit_bg(lambda: _run_copy())
     cleanup.pop_all()  # the submitted job now owns the reservation
     return jsonify({'task_id': task_id, 'count': len(assigned),
                     'assigned': [{'sn': a['sn'], 'new_port': a['new_port']} for a in assigned]})
@@ -1049,6 +1141,25 @@ def read_port_oxidized():
         olt_port = safe_olt_port(olt_port)
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+    if phase_filter not in ("all", "not_working"):
+        return jsonify({"error": "invalid phase_filter"}), 400
+
+    # Delta 4D5C-C: live phase discovery and Oxidized parsing both execute
+    # inside the connection service. When enabled, RPC failure is terminal;
+    # never open a second OLT session from the Flask/Gunicorn process.
+    if olt_rpc_route_enabled("OLT_RPC_COPY_READ_PORT_OXIDIZED"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=150.0).onu_read_port_oxidized(
+                olt_name, olt_port, phase_filter)
+            if (not isinstance(result, dict)
+                    or not isinstance(result.get("onus"), list)
+                    or not isinstance(result.get("errors"), list)):
+                return jsonify({"error": "invalid OLT service response"}), 502
+            return jsonify(result)
+        except Exception:
+            log.exception("ONU Oxidized port read RPC failed")
+            return jsonify({"error": "OLT service unavailable"}), 503
 
     from routes.oxidized import _oxidized_get
     from db import load_settings as _ls
@@ -1058,45 +1169,64 @@ def read_port_oxidized():
     if not oxd_url:
         return jsonify({'error': 'Oxidized URL не настроен'}), 400
 
-    try:
-        cfg = get_olt_config(olt_name)
-        p   = cfg['prompt']
+    import os
+    if olt_rpc_route_enabled("OLT_RPC_COPY_READ_PORT"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            metadata = OltReadOnlyRpcAdapter(timeout=90.0).onu_copy_discover_oxidized_port(
+                olt_name, olt_port, phase_filter)
+            if not isinstance(metadata, dict) or not all(
+                    isinstance(metadata.get(key), expected)
+                    for key, expected in (("sn_map", dict), ("profile_map", dict),
+                                          ("allowed_ids", list))):
+                return jsonify({"error": "invalid OLT service response"}), 502
+            sn_map = metadata["sn_map"]
+            prof_map = metadata["profile_map"]
+            allowed_ids = set(metadata["allowed_ids"])
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception:
+            log.exception("Oxidized copy-port discovery RPC failed")
+            return jsonify({"error": "OLT service unavailable"}), 503
+    else:
+        try:
+            cfg = get_olt_config(olt_name)
+            p   = cfg['prompt']
 
-        # 1. ONU phases of the port: SNMP first, Telnet 'sh gpon onu state' as fallback
-        import snmp_first
-        port_states = snmp_first.port_states(cfg, olt_port)
-        state_raw   = ''
-        if port_states is None:
-            outs_state = olt_run(olt_name, [(f'sh gpon onu state {olt_port}', p)], 30)
-            state_raw  = outs_state[0] if outs_state else ''
+            # 1. ONU phases of the port: SNMP first, Telnet fallback.
+            import snmp_first
+            port_states = snmp_first.port_states(cfg, olt_port)
+            state_raw   = ''
+            if port_states is None:
+                outs_state = olt_run(olt_name, [(f'sh gpon onu state {olt_port}', p)], 30)
+                state_raw  = outs_state[0] if outs_state else ''
 
-        # 2. Get port running config for onu_type + profile lines
-        outs_port = olt_run(olt_name, [(_olt_port_cmd(cfg, olt_port), p)], 60)
-        port_raw  = outs_port[0] if outs_port else ''
+            # 2. Get port running config for onu_type + profile lines.
+            outs_port = olt_run(olt_name, [(_olt_port_cmd(cfg, olt_port), p)], 60)
+            port_raw  = outs_port[0] if outs_port else ''
 
-        sn_map   = {m.group(1): {'type': m.group(2), 'sn': m.group(3)}
-                    for m in re.finditer(r'onu\s+(\d+)\s+type\s+(\S+)\s+sn\s+(\S+)', port_raw)}
-        prof_map = {m.group(1): m.group(2).strip()
-                    for m in re.finditer(r'(?<![\w-])onu\s+(\d+)\s+profile\s+(.+)', port_raw)}
+            sn_map   = {m.group(1): {'type': m.group(2), 'sn': m.group(3)}
+                        for m in re.finditer(r'onu\s+(\d+)\s+type\s+(\S+)\s+sn\s+(\S+)', port_raw)}
+            prof_map = {m.group(1): m.group(2).strip()
+                        for m in re.finditer(r'(?<![\w-])onu\s+(\d+)\s+profile\s+(.+)', port_raw)}
 
-        # Filter by phase
-        allowed_ids: set[str] = set()
-        if port_states is not None:
-            pairs = [(st['idx'].rsplit(':', 1)[-1], st['phase'].lower()) for st in port_states]
-        else:
-            pairs = []
-            for line in state_raw.splitlines():
-                m = re.match(r'\s*\d+/\d+/\d+:(\d+)\s+\S+\s+\S+\s+(\S+)', line)
-                if m:
-                    pairs.append((m.group(1), m.group(2).lower()))
-        for onu_id, phase in pairs:
-            if phase_filter == 'all' or phase != 'working':
-                allowed_ids.add(onu_id)
-        if not allowed_ids:
-            allowed_ids = set(sn_map.keys())
+            allowed_ids: set[str] = set()
+            if port_states is not None:
+                pairs = [(st['idx'].rsplit(':', 1)[-1], st['phase'].lower()) for st in port_states]
+            else:
+                pairs = []
+                for line in state_raw.splitlines():
+                    m = re.match(r'\s*\d+/\d+/\d+:(\d+)\s+\S+\s+\S+\s+(\S+)', line)
+                    if m:
+                        pairs.append((m.group(1), m.group(2).lower()))
+            for onu_id, phase in pairs:
+                if phase_filter == 'all' or phase != 'working':
+                    allowed_ids.add(onu_id)
+            if not allowed_ids:
+                allowed_ids = set(sn_map.keys())
 
-    except Exception as e:
-        return jsonify({'error': f'Ошибка подключения к OLT: {e}'}), 500
+        except Exception as e:
+            return jsonify({'error': f'Ошибка подключения к OLT: {e}'}), 500
 
     # 3. Fetch Oxidized config for this OLT
     try:

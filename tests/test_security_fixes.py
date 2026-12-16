@@ -178,6 +178,15 @@ class AppSecurityTests(unittest.TestCase):
         with patch('auth.load_users', return_value=self.USERS):      # сессия очищена: нужен новый вход
             self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
 
+    def test_password_change_revokes_session(self):
+        with patch('auth.load_users', return_value=self.USERS):
+            self.assertEqual(self.login().status_code, 200)
+        changed = {'bob': {**self.USERS['bob'], 'password': generate_password_hash('new-secret123')}}
+        with patch('auth.load_users', return_value=changed):
+            self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+        with patch('auth.load_users', return_value=self.USERS):
+            self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+
     def test_db_outage_does_not_wipe_session(self):
         with patch('auth.load_users', return_value=self.USERS):
             self.login()
@@ -316,11 +325,7 @@ class UrlGuardTests(unittest.TestCase):
 
 class CryptoStrictTests(unittest.TestCase):
     SETTINGS = {'olts': [{'name': 'o', 'password': 'pw'}], 'api_keys': [{'name': 'k', 'key': 'secretkey'}],
-<<<<<<< HEAD
-                'esb': {'token': 'esbtok'}, '_secret_key': 'sess'}
-=======
                 'esb': {'token': 'esbtok', 'url': 'https://esb.example.com/webhook/abc'}, '_secret_key': 'sess'}
->>>>>>> origin/main
 
     def test_fail_closed_without_cipher(self):
         with patch('crypto._get_fernet', return_value=None):
@@ -341,16 +346,11 @@ class CryptoStrictTests(unittest.TestCase):
             enc = crypto.encrypt_settings(self.SETTINGS, strict=True)
             self.assertTrue(enc['api_keys'][0]['key'].startswith('enc:'))
             self.assertTrue(enc['esb']['token'].startswith('enc:'))
-<<<<<<< HEAD
-            self.assertTrue(enc['_secret_key'].startswith('enc:'))
-            self.assertEqual(crypto.decrypt_settings(enc), self.SETTINGS)
-=======
             self.assertTrue(enc['esb']['url'].startswith('enc:'))
             self.assertTrue(enc['_secret_key'].startswith('enc:'))
             self.assertEqual(crypto.decrypt_settings(enc), self.SETTINGS)
             empty_esb = {'esb': {'token': 'esbtok', 'url': ''}}
             self.assertEqual(crypto.decrypt_settings(crypto.encrypt_settings(empty_esb, strict=True)), empty_esb)
->>>>>>> origin/main
 
     def test_invalid_env_key_has_no_db_fallback(self):
         with patch.dict(os.environ, {'OLT_ENCRYPT_KEY': 'not-a-fernet-key'}), \
@@ -440,11 +440,7 @@ class AuditFixesTests(unittest.TestCase):
             s['user'] = 'bob'
         fake_settings = {
             'olts': [], 'bras': [], 'olt_credentials': {}, 'api_keys': [{'name': 'k', 'key': 'secret'}],
-<<<<<<< HEAD
-            'esb': {'token': 'esb-secret'},
-=======
             'esb': {'token': 'esb-secret', 'url': 'https://esb.example.com/webhook/secret'},
->>>>>>> origin/main
             'zabbix': {'token': 'z-tok', 'api_token': 'z-api-tok'},
         }
         with patch('routes.settings.load_settings', return_value=fake_settings), \
@@ -452,16 +448,11 @@ class AuditFixesTests(unittest.TestCase):
             r = client.get('/api/settings')
         self.assertEqual(r.status_code, 200)
         self.assertEqual(r.json['esb']['token'], '***')
-<<<<<<< HEAD
-=======
         self.assertEqual(r.json['esb']['url'], '***')
->>>>>>> origin/main
         self.assertEqual(r.json['zabbix']['token'], '***')
         self.assertEqual(r.json['zabbix']['api_token'], '***')
         self.assertNotIn('api_keys', r.json)
 
-<<<<<<< HEAD
-=======
     def test_esb_base_url_from_settings_and_ui_field(self):
         from routes import esb
         with patch('db.load_settings', return_value={'esb': {'url': 'https://esb.example.com/hook/'}}):
@@ -474,7 +465,6 @@ class AuditFixesTests(unittest.TestCase):
             html = f.read()
         self.assertIn('id="c-esb-url"', html)
 
->>>>>>> origin/main
     def test_socketio_requires_authenticated_session(self):
         import app as appmod
         with patch('auth.load_users', return_value={'bob': {'role': 'user', 'password': '', 'prefs': {}}}):
@@ -531,12 +521,8 @@ class AuditFixesTests(unittest.TestCase):
         self.assertEqual(result, {})
         self.assertEqual(max_id, 37)
 
-<<<<<<< HEAD
-    def test_esb_failure_returns_502_and_does_not_negative_cache(self):
-=======
     @staticmethod
     def _esb_client():
->>>>>>> origin/main
         from routes.esb import esb_bp, _mem, _mem_lock
         app = Flask(__name__)
         app.secret_key = 't'
@@ -546,8 +532,6 @@ class AuditFixesTests(unittest.TestCase):
             s['user'] = 'bob'
         with _mem_lock:
             _mem.clear()
-<<<<<<< HEAD
-=======
         return client, _mem, _mem_lock
 
     @staticmethod
@@ -563,7 +547,6 @@ class AuditFixesTests(unittest.TestCase):
 
     def test_esb_failure_returns_502_and_does_not_negative_cache(self):
         client, _mem, _mem_lock = self._esb_client()
->>>>>>> origin/main
         with patch('routes.esb._get_esb_token', return_value='tok'), \
              patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \
              patch('routes.esb.safe_urlopen', side_effect=TimeoutError('esb down')):
@@ -572,8 +555,6 @@ class AuditFixesTests(unittest.TestCase):
         with _mem_lock:
             self.assertNotIn(('neg', 'abon1'), _mem)
 
-<<<<<<< HEAD
-=======
     def test_esb_empty_200_body_and_invalid_json_handling(self):
         db.init_db()
         client, _mem, _mem_lock = self._esb_client()
@@ -661,7 +642,6 @@ class AuditFixesTests(unittest.TestCase):
         with _mem_lock:
             self.assertNotIn(('neg', 'missing_after_500'), _mem)
 
->>>>>>> origin/main
     def test_load_settings_does_not_cache_defaults_on_db_error(self):
         db.invalidate_settings_cache()
         with patch('db.db_conn', side_effect=RuntimeError('db down')):
@@ -733,3 +713,29 @@ class AuditFixesTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class BootstrapAdminTests(unittest.TestCase):
+    def test_empty_db_requires_explicit_password(self):
+        with patch('db.fetchone', return_value={'n': 0}), \
+             patch('db.db_conn'), patch('db.execute') as execute, \
+             patch.dict(os.environ, {'OLT_INITIAL_ADMIN_PASSWORD': ''}):
+            db.ensure_default_users()
+            execute.assert_not_called()
+
+    def test_bootstrap_does_not_overwrite_existing_users(self):
+        with patch('db.fetchone', return_value={'n': 1}), \
+             patch('db.db_conn'), patch('db.execute') as execute, \
+             patch.dict(os.environ, {'OLT_INITIAL_ADMIN_PASSWORD': 'long-test-password'}):
+            db.ensure_default_users()
+            execute.assert_not_called()
+
+    def test_bootstrap_hashes_configured_password(self):
+        from werkzeug.security import check_password_hash
+        with patch('db.fetchone', return_value={'n': 0}), \
+             patch('db.db_conn'), patch('db.execute') as execute, \
+             patch.dict(os.environ, {'OLT_INITIAL_ADMIN_PASSWORD': 'long-test-password'}):
+            db.ensure_default_users()
+            args = execute.call_args.args[2]
+            self.assertEqual(args[0], 'admin')
+            self.assertTrue(check_password_hash(args[1], 'long-test-password'))

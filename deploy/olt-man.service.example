@@ -9,6 +9,7 @@ User=olt-man
 Group=olt-man
 WorkingDirectory=/opt/olt-man
 EnvironmentFile=/opt/olt-man/.env
+Environment=OLT_CONNECTION_PROCESS=flask
 ExecStart=/opt/olt-man/venv/bin/gunicorn -c gunicorn.conf.py 'app:create_app()'
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure

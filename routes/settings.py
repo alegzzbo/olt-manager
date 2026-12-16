@@ -47,6 +47,21 @@ def settings_get():
             if s.get(key): s[key] = '***'
         # Non-admins see no API keys at all
         s.pop('api_keys', None)
+        # Also cover nested integration credentials added by future settings.
+        def redact(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key.lower() in {'password', 'community', 'token', 'api_token',
+                                       'api_key', 'secret', 'secret_key', '_secret_key',
+                                       'client_secret', 'access_token', 'refresh_token'}:
+                        if item:
+                            value[key] = '***'
+                    else:
+                        redact(item)
+            elif isinstance(value, list):
+                for item in value:
+                    redact(item)
+        redact(s)
     else:
         # Admins see keys masked to first 8 chars (full key only shown on creation)
         s['api_keys'] = [
@@ -81,6 +96,42 @@ def settings_post():
         except Exception:
             pass
 
+    from olt_service_ownership import flask_owns_olt_connections
+
+    # OLT pools and rogue polling belong to exactly one process. When the
+    # standalone service owns OLT sessions, Flask must not mutate its local CM.
+    if flask_owns_olt_connections():
+        _apply_local_olt_runtime_settings(old, d)
+    else:
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            rpc = OltReadOnlyRpcAdapter(timeout=30.0)
+            olt_keys = ("olts", "olt_credentials", "olt_pool_size")
+            if any(old.get(key) != d.get(key) for key in olt_keys):
+                rpc.monitor_reconcile_pools()
+            rogue_keys = ("rogue_enabled", "rogue_check_interval")
+            if any(old.get(key) != d.get(key) for key in rogue_keys):
+                rpc.uncfg_configure()
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception(
+                "OLT service runtime settings reconciliation failed")
+            return jsonify({
+                'error': 'OLT service unavailable; settings were saved',
+                'settings_saved': True,
+            }), 503
+
+    # Oxidized sync is an HTTP integration, not an OLT Telnet poller; it
+    # intentionally remains owned by the web application in both modes.
+    cm.stop_oxidized_timer()
+    oxd = d.get('oxidized', {})
+    if oxd.get('auto_sync') and oxd.get('url'):
+        cm.start_oxidized_timer(int(oxd.get('auto_sync_interval', 3600)))
+    return jsonify({'ok': True})
+
+
+def _apply_local_olt_runtime_settings(old: dict, d: dict) -> None:
+    """Apply OLT pool and rogue timer changes only in Flask-owner mode."""
     # Reset pools for OLTs whose credentials changed
     old_creds_global = old.get('olt_credentials', {})
     new_creds_global = d.get('olt_credentials', {})
@@ -106,12 +157,6 @@ def settings_post():
     cm.stop_rogue_timer()
     if d.get('rogue_enabled'):
         cm.start_rogue_timer(d.get('rogue_check_interval', 300))
-    # Oxidized auto-sync timer
-    cm.stop_oxidized_timer()
-    oxd = d.get('oxidized', {})
-    if oxd.get('auto_sync') and oxd.get('url'):
-        cm.start_oxidized_timer(int(oxd.get('auto_sync_interval', 3600)))
-    return jsonify({'ok': True})
 
 
 @settings_bp.get('/api/olts')

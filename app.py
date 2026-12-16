@@ -55,7 +55,7 @@ _API_RL_MAX     = 60           # requests
 _API_RL_WIN     = 60           # per N seconds
 _API_RL_CLEANUP = 200          # run cleanup every N requests regardless of map size
 
-def check_api_rate_limit(ip: str) -> bool:
+def check_api_rate_limit(ip: str, limit: int = _API_RL_MAX) -> bool:
     """Returns True if request is allowed."""
     global _api_rl_req_count
     now = _time_m.time()
@@ -70,7 +70,7 @@ def check_api_rate_limit(ip: str) -> bool:
         dq = _api_rl.setdefault(ip, _collections.deque())
         while dq and now - dq[0] > _API_RL_WIN:
             dq.popleft()
-        if len(dq) >= _API_RL_MAX:
+        if len(dq) >= limit:
             return False
         dq.append(now)
         return True
@@ -138,6 +138,23 @@ def create_app() -> Flask:
     _logging.getLogger('socketio').setLevel(_logging.WARNING)
 
     app = Flask(__name__)
+
+    @app.after_request
+    def _olt_ownership_violation_response(response):
+        # Some legacy route handlers catch broad Exception and would otherwise
+        # downgrade OltOwnershipError to HTTP 500. Preserve the fail-closed API
+        # contract regardless of the route's local error handling.
+        from flask import g, jsonify, make_response
+        if getattr(g, "olt_ownership_violation", False):
+            return make_response(jsonify({
+                "error": "OLT access is owned by the Connection Service; RPC is required"
+            }), 503)
+        if getattr(g, "olt_rpc_unavailable", False):
+            return make_response(jsonify({
+                "error": "OLT Connection Service is unavailable; no local fallback was attempted"
+            }), 503)
+        return response
+
     # Auto-generate and persist SECRET_KEY so sessions survive restarts
     app.secret_key = _get_or_create_secret()
 
@@ -257,11 +274,15 @@ def create_app() -> Flask:
         # Exempt login and SSE streams
         exempt = ('/api/auth/login',)
         if request.path.startswith('/api/') and request.path not in exempt:
-            # API key requests are exempt from rate limit and CSRF
-            if _valid_api_key(request.headers.get('X-API-Key')):
-                return
-            ip = request.remote_addr or ''
-            if not check_api_rate_limit(ip):
+            # Valid integration keys have a separate quota; invalid keys use the IP quota.
+            key = (request.headers.get('X-API-Key') or '').strip()
+            if key and _valid_api_key(key):
+                import hashlib
+                bucket = 'key:' + hashlib.sha256(key.encode()).hexdigest()
+                allowed = check_api_rate_limit(bucket, limit=300)
+            else:
+                allowed = check_api_rate_limit(request.remote_addr or '')
+            if not allowed:
                 return jsonify({'error': 'Слишком много запросов'}), 429
 
     @app.before_request
@@ -377,25 +398,43 @@ def create_app() -> Flask:
         app,
         cors_allowed_origins=_cors_list or None,  # None = same origin only
         async_mode='threading',   # must match gunicorn worker: gthread
+        message_queue=os.environ.get('OLT_SOCKETIO_REDIS_URL') or None,
+        channel=os.environ.get('OLT_SOCKETIO_CHANNEL', 'olt-manager'),
     )
+
+    # Redis Streams are consumed by the dedicated olt-event-bridge service;
+    # do not start a competing consumer in each Gunicorn worker.
 
     @socketio.on('connect')
     def _sio_connect(auth_data=None):
         from auth import refresh_session
-        u = refresh_session()
-        if u is None:
-            return False
-        from flask import session as _sess
+        from flask import session as _sess, request as _req
         from flask_socketio import join_room
-        uname = _sess.get('user')
-        if uname:
+        from socket_access import lock, clients
+        with lock:
+            u = refresh_session()
+            if u is None or u.get('role') not in ('admin', 'user'):
+                return False
+            uname = _sess.get('user')
+            if not uname:
+                return False
             join_room(f'user:{uname}')
-        if u.get('role', 'user') in ('admin', 'user'):
             join_room('operators')
+            clients[_req.sid] = uname
 
+    @socketio.on('disconnect')
+    def _sio_disconnect(reason=None):
+        from flask import request as _req
+        from socket_access import lock, clients
+        with lock:
+            clients.pop(_req.sid, None)
+
+    # Flask must not open OLT sessions when the standalone Connection Service
+    # is the configured owner. BRAS and HTTP startup remain unaffected.
+    from olt_service_ownership import flask_olt_warmup_enabled, flask_olt_health_enabled
     # Warm OLT Telnet pools after (re)start so reload doesn't slow the first request.
     # Disable with OLT_WARMUP=0.
-    if os.environ.get('OLT_WARMUP', '1') != '0':
+    if flask_olt_warmup_enabled():
         import threading
 
         def _warmup():
@@ -420,9 +459,13 @@ def create_app() -> Flask:
     if os.environ.get('OLT_HEALTH', '1') != '0':
         def _health_targets():
             from db import load_settings
+            from olt_service_ownership import flask_olt_health_enabled
             s = load_settings()
-            t = [{'kind': 'olt', 'name': o.get('name'), 'host': (o.get('host') or '').strip()}
-                 for o in s.get('olts', []) if o.get('host')]
+            # Keep Flask-owned BRAS health checks, but never probe OLTs from
+            # this process when the standalone Connection Service owns them.
+            t = ([{'kind': 'olt', 'name': o.get('name'), 'host': (o.get('host') or '').strip()}
+                  for o in s.get('olts', []) if o.get('host')]
+                 if flask_olt_health_enabled() else [])
             t += [{'kind': 'bras', 'name': b.get('name'), 'host': (b.get('host') or '').strip()}
                   for b in s.get('bras', []) if b.get('host')]
             return t
@@ -461,16 +504,20 @@ def _do_background_init(cm, load_settings):
                     log.warning(f'BRAS init: {e}')
 
             from olt_driver import get_olt_config
-            olt_cfgs = []
-            for olt in s.get('olts', []):
-                try:
-                    olt_cfgs.append(get_olt_config(olt['name']))
-                except Exception:
-                    pass
-            if olt_cfgs:
-                cm.warm_olt_pool(olt_cfgs)
+            from olt_service_ownership import (
+                flask_owns_olt_connections, flask_olt_rogue_timer_enabled,
+            )
+            if flask_owns_olt_connections():
+                olt_cfgs = []
+                for olt in s.get('olts', []):
+                    try:
+                        olt_cfgs.append(get_olt_config(olt['name']))
+                    except Exception:
+                        pass
+                if olt_cfgs:
+                    cm.warm_olt_pool(olt_cfgs)
 
-            if s.get('rogue_enabled'):
+            if s.get('rogue_enabled') and flask_olt_rogue_timer_enabled():
                 cm.start_rogue_timer(
                     s.get('rogue_check_interval', 300),
                 )

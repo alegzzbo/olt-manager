@@ -1,7 +1,10 @@
 """ONU diagnostics routes — /api/diag/"""
+from olt_service_ownership import olt_rpc_route_enabled
+import os
 import re
 import logging
 import threading
+import uuid
 log = logging.getLogger(__name__)
 _olt_state_locks: dict = {}
 _olt_state_locks_lock = threading.Lock()
@@ -37,6 +40,10 @@ def _fast_fail_dead_olt():
     """OLT признан dead/недоступным (TCP/23) → сразу ошибка, без SNMP-таймаутов (5–20 с)
     и telnet-попыток. Явные SNMP-инструменты (/snmp/*) не трогаем."""
     if request.method != 'POST' or '/snmp/' in request.path:
+        return None
+    # In service-owner mode the service owns reachability probes too. A Flask
+    # preflight TCP probe would otherwise be an untracked transport bypass.
+    if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
         return None
     d = request.get_json(silent=True)
     olt_name = d.get('olt') if isinstance(d, dict) else None
@@ -89,6 +96,12 @@ def onu():
         return jsonify({'error': f'Неверный формат: {onu_addr}  (ожидается gpon-onu_X/X/X:Y)'}), 400
 
     port_path, onu_id, olt_port = _onu_parts(onu_addr)
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter(timeout=60.0).onu_aggregate(olt_name, onu_addr))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
         prompt   = cfg['prompt']
@@ -126,7 +139,8 @@ def onu():
             offline_cause = onu_status['status']
             try:
                 from incidents import port_offline_summary
-                port_summary = port_offline_summary(cfg, olt_port, timeout=4.0)
+                port_summary = port_offline_summary(
+                    cfg, olt_port, timeout=4.0, olt_name=olt_name)
             except Exception as _e:
                 log.debug(f'port_offline_summary: {_e}')
         return jsonify({
@@ -155,6 +169,12 @@ def signal_poll():
         except ValueError as _e: return jsonify({'error': str(_e)}), 400
     if not _RE_ONU.match(onu_addr):
         return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter().signal_poll(olt_name, onu_addr))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
         sigs = _sf.onu_signals(cfg, onu_addr)            # SNMP first
@@ -200,6 +220,31 @@ def port_delete_onu():
     if not clear_all and not onu_nums:
         return jsonify({'error': 'onu_nums обязателен если clear_all=false'}), 400
 
+    if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+        operation_id = d.get('operation_id') or uuid.uuid4().hex
+        if not isinstance(operation_id, str) or not re.fullmatch(
+                r'[A-Za-z0-9][A-Za-z0-9_.:-]{7,95}', operation_id):
+            return jsonify({'error': 'invalid operation_id'}), 400
+        user = get_current_user()
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=90.0).onu_delete({
+                'olt': olt_name, 'olt_port': olt_port,
+                'onu_nums': [] if clear_all else onu_nums,
+                'clear_all': clear_all, 'user': user,
+                'operation_id': operation_id,
+            })
+        except Exception:
+            return jsonify({'error': 'OLT service unavailable; verify ONU state before retry',
+                            'operation_id': operation_id, 'state': 'uncertain'}), 503
+        if result.get('state') != 'completed':
+            return jsonify({'error': result.get('message', 'delete outcome is uncertain; verify OLT state'),
+                            'operation_id': operation_id,
+                            'state': result.get('state', 'uncertain')}), 409
+        return jsonify({'ok': True, 'result': result.get('deleted'),
+                        'raw': result.get('output', ''),
+                        'operation_id': operation_id})
+
     try:
         cfg  = get_olt_config(olt_name)
         p    = cfg['prompt']
@@ -225,7 +270,6 @@ def port_delete_onu():
         _raise_if_error(outs)
         raw  = '\n'.join(outs)
 
-        from logger import get_current_user, audit
         user = get_current_user()
         detail = 'clear_all' if clear_all else f'onu_nums={onu_nums}'
         audit(user, 'delete_onu', olt_name, f'port={olt_port} {detail}')
@@ -290,6 +334,16 @@ def port_state():
     _, _, olt_port = _onu_parts(onu_addr)
     if not olt_port:
         return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=45.0).port_state(olt_name, olt_port)
+            return jsonify({'states': result.get('states', [])})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("port state RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg = get_olt_config(olt_name)
         return jsonify({'states': _port_states_any(olt_name, cfg, olt_port)})
@@ -309,6 +363,17 @@ def port_signals():
     _, _, olt_port = _onu_parts(onu_addr)
     if not olt_port:
         return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=45.0).port_signals(olt_name, olt_port)
+            return jsonify({'entries': result.get('entries', []),
+                            'source': result.get('source', '')})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("port signals RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg       = get_olt_config(olt_name)
         community = cfg.get('community', '')
@@ -356,6 +421,60 @@ def port_action():
     user     = get_current_user()
 
     _, onu_id, olt_port = _onu_parts(onu_addr)
+
+    if action == 'flap' and olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+        if (not isinstance(ports, list) or not 1 <= len(ports) <= 4 or
+                any(str(p) not in {'1', '2', '3', '4'} for p in ports) or
+                len({str(p) for p in ports}) != len(ports)):
+            return jsonify({'error': 'ports must be a unique selection from 1, 2, 3, 4'}), 400
+        operation_id = (d.get('operation_id') or uuid.uuid4().hex)
+        if not isinstance(operation_id, str) or not re.fullmatch(
+                r'[A-Za-z0-9][A-Za-z0-9_.:-]{7,95}', operation_id):
+            return jsonify({'error': 'invalid operation_id'}), 400
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=120.0).onu_flap({
+                'olt': olt_name, 'onu_addr': onu_addr, 'ports': ports,
+                'user': user, 'operation_id': operation_id,
+            })
+        except Exception:
+            return jsonify({'error': 'OLT service unavailable; verify ONU Ethernet port state',
+                            'operation_id': operation_id, 'state': 'uncertain'}), 503
+        if result.get('state') != 'completed':
+            return jsonify({'error': result.get('message', 'flap outcome is uncertain'),
+                            'operation_id': operation_id,
+                            'state': result.get('state', 'uncertain')}), 409
+        return jsonify({'result': result.get('result', ''),
+                        'operation_id': operation_id})
+
+    if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+        allowed_actions = {
+            'disable_onu', 'enable_onu', 'shutdown_onu', 'no_shutdown_onu',
+            'shutdown', 'enable', 'reset', 'reboot', 'delete', 'save',
+        }
+        if action not in allowed_actions:
+            return jsonify({'error': f'Неизвестное действие: {action}'}), 400
+        if not isinstance(olt_name, str) or not olt_name.strip() or not onu_addr:
+            return jsonify({'error': 'olt and onu_addr are required'}), 400
+        operation_id = d.get('operation_id') or uuid.uuid4().hex
+        if not isinstance(operation_id, str) or not re.fullmatch(
+                r'[A-Za-z0-9][A-Za-z0-9_.:-]{7,95}', operation_id):
+            return jsonify({'error': 'invalid operation_id'}), 400
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=90.0).onu_action({
+                'olt': olt_name, 'onu_addr': onu_addr, 'action': action,
+                'user': user, 'operation_id': operation_id,
+            })
+        except Exception:
+            return jsonify({'error': 'OLT service unavailable; verify ONU/port state before retry',
+                            'operation_id': operation_id, 'state': 'uncertain'}), 503
+        if result.get('state') != 'completed':
+            return jsonify({'error': result.get('message', 'action outcome is uncertain; verify OLT state'),
+                            'operation_id': operation_id,
+                            'state': result.get('state', 'uncertain')}), 409
+        return jsonify({'result': result.get('result', ''),
+                        'operation_id': operation_id})
 
     try:
         cfg = get_olt_config(olt_name)
@@ -492,6 +611,17 @@ def onu_interface():
         except ValueError as _e: return jsonify({'error': str(_e)}), 400
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=30.0).onu_interface(olt_name, onu_addr)
+            raw = result.get('raw', '')
+            return jsonify({'raw': raw, 'stats': _parse_interface_stats(raw)})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("ONU interface RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
         outs = olt_run(olt_name, [(f'sh interface {onu_addr}', cfg['prompt'])], 20)
@@ -514,6 +644,18 @@ def port_interface():
     _, _, olt_port = _onu_parts(onu_addr)
     if not olt_port:
         return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=30.0).port_interface(olt_name, olt_port)
+            raw = result.get('raw', '')
+            return jsonify({'raw': raw, 'stats': _parse_interface_stats(raw, port=True),
+                            'source': 'telnet'})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("OLT port interface RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
         outs = olt_run(olt_name, [(f'sh interface {olt_port}', cfg['prompt'])], 20)
@@ -552,6 +694,12 @@ def onu_config():
         vport_idx = _parse_vport_idx(d.get('vport_idx'))
     except (TypeError, ValueError):
         return jsonify({'error': 'Некорректный vport_idx (ожидается 1..64)'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter().onu_config(olt_name, onu_addr, vport_idx))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = _od.get_olt_config(olt_name)
         if cfg['vendor'] == 'zte_c620':
@@ -583,6 +731,12 @@ def iface_config():
         except ValueError as _e: return jsonify({'error': str(_e)}), 400
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter().iface_config(olt_name, onu_addr))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     try:
         cfg  = get_olt_config(olt_name)
         if cfg['vendor'] == 'zte_c620':
@@ -637,6 +791,25 @@ def apply_cfg():
         return jsonify({'error': str(e)}), 400
     if not _RE_ONU.match(onu_addr):
         return jsonify({'error': 'bad onu_addr'}), 400
+
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=120.0).apply_cfg({
+                "olt": olt_name, "onu": onu_addr,
+                "iface_cmds": "\n".join(iface_lines),
+                "vport_cmds": "\n".join(vport_lines),
+                "pon_mng_cmds": "\n".join(pon_mng_lines),
+                "vport_idx": vport_idx, "do_write": do_write,
+            })
+            from logger import audit, get_current_user
+            audit(get_current_user(), 'apply_cfg', olt_name,
+                  f'{onu_addr} iface={len(iface_lines)} vport={len(vport_lines)} pon={len(pon_mng_lines)} write={do_write}')
+            return jsonify(result)
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
 
     try:
         cfg  = _od.get_olt_config(olt_name)
@@ -694,6 +867,12 @@ def olt_clock():
     """show clock + set clock to current time"""
     d = request.json or {}
     olt_name = d.get('olt'); action = d.get('action', 'show')
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter().olt_clock(olt_name, action))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name); p = cfg['prompt']
         if action == 'set':
@@ -720,6 +899,12 @@ def olt_uptime():
     """
     d = request.json or {}
     olt_name = d.get('olt')
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter().olt_uptime(olt_name))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
         community = cfg.get('community', '')
@@ -752,6 +937,12 @@ def olt_signals_all():
     _RE_POWER = _re.compile(r'(-?\d+\.?\d*)\(dbm\)')
     d = request.json or {}
     olt_name = d.get('olt')
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter(timeout=90.0).olt_signals_all(olt_name))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     try:
         cfg  = get_olt_config(olt_name); p = cfg['prompt']
         community = _sf.community_of(cfg)
@@ -874,6 +1065,17 @@ def port_state_time():
     _, _, olt_port = _onu_parts(onu_addr)
     if not olt_port:
         return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=180.0).port_state_time(
+                olt_name, olt_port, idx_list)
+            return jsonify(result)
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("port state-time RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg = get_olt_config(olt_name)
         community = cfg.get('community', '')
@@ -983,8 +1185,13 @@ def olt_state_all():
     try:
         if not olt_name:
             return jsonify({'error': 'olt required'}), 400
-        cfg    = get_olt_config(olt_name)
-        states = _olt_states_any(olt_name, cfg)
+        if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=90.0).state_all(olt_name)
+            states = result.get('states', [])
+        else:
+            cfg = get_olt_config(olt_name)
+            states = _olt_states_any(olt_name, cfg)
         return jsonify({'states': states, 'summary': _states_summary(states)})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
@@ -1005,6 +1212,16 @@ def olt_state_time():
     idx_list = d.get('idx_list', [])
     if not idx_list:
         return jsonify({'times': {}})
+    if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter(timeout=180.0).olt_state_time(
+                olt_name, idx_list))
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("OLT state-time RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
         p    = cfg['prompt']
@@ -1055,6 +1272,16 @@ def search_by_sn():
         sn = safe_sn(sn_raw)
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_SEARCH"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=30.0).search_by_sn(olt_name, sn)
+            return jsonify({'found': result.get('found', []), 'raw': result.get('raw', '')})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("ONU search-by-SN RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
         outs = olt_run(olt_name, [(f'sh gpon onu by sn {sn}', cfg['prompt'])], 20)
@@ -1076,6 +1303,18 @@ def search_by_mac():
     mac = _re.sub(r'[^0-9a-fA-F]', '', d.get('mac', '') or '').lower()
     if len(mac) != 12:
         return jsonify({'error': 'bad mac: нужно 12 hex-символов'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_SEARCH"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=75.0).search_by_mac(olt_name, mac)
+            return jsonify({'found': result.get('found', []),
+                            'rows': result.get('rows', []),
+                            'mac': result.get('mac', f'{mac[:4]}.{mac[4:8]}.{mac[8:]}' )})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("ONU search-by-MAC RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg = get_olt_config(olt_name)
         community = cfg.get('community', '')
@@ -1099,6 +1338,17 @@ def card_signal():
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=30.0).optical(olt_name, onu_addr)
+            return jsonify({'signals': result.get('signals', {}),
+                            'raw_signal': '', 'source': result.get('source', 'rpc')})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("ONU card signal RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
         sigs = _sf.onu_signals(cfg, onu_addr)            # SNMP first
@@ -1118,6 +1368,17 @@ def card_mac():
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=30.0).mac(olt_name, onu_addr)
+            return jsonify({'macs': result.get('macs', []),
+                            'source': result.get('source', 'rpc')})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("ONU card MAC RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg       = get_olt_config(olt_name)
         community = cfg.get('community', '')
@@ -1158,6 +1419,16 @@ def card_eth():
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=30.0).eth(olt_name, onu_addr)
+            return jsonify({'eth_ifaces': result.get('eth_ifaces', [])})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("ONU card Ethernet RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
         outs = olt_run(olt_name, [(vcmd(cfg, 'eth_interfaces', onu=onu_addr), cfg['prompt'])], 15)
@@ -1173,6 +1444,23 @@ def card_info():
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    from parsers import onu_status_from_history
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=60.0).detail(olt_name, onu_addr)
+            status = onu_status_from_history(result.get('history', []),
+                                             result.get('info', {}))
+            return jsonify({'info': result.get('info', {}),
+                            'history': result.get('history', []),
+                            'raw_detail': result.get('raw_detail', ''),
+                            'onu_status': status.get('status', 'unknown'),
+                            'last_change': status.get('last_change', '')})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("ONU card info RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
         outs = olt_run(olt_name, [(vcmd(cfg, 'detail_info', onu=onu_addr), cfg['prompt'])], 15)
@@ -1181,7 +1469,9 @@ def card_info():
         onu_status = onu_status_from_history(history, info)
         return jsonify({'info': info, 'history': history, 'raw_detail': raw,
                         'onu_status': onu_status['status'], 'last_change': onu_status['last_change']})
-    except Exception as e: return jsonify({'error': safe_error(e)}), 500
+    except Exception as e:
+        log.exception("ONU card info legacy path failed")
+        return jsonify({'error': safe_error(e)}), 500
 
 
 @diag_bp.post('/snmp/sysinfo')
@@ -1193,6 +1483,12 @@ def snmp_sysinfo():
     """
     d = request.json or {}
     olt_name = d.get('olt', '')
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter().snmp_sysinfo(olt_name))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
         from snmp import snmp_sys_info_sync
@@ -1212,6 +1508,13 @@ def snmp_interfaces():
     """
     d = request.json or {}
     olt_name = d.get('olt', '')
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            interval = max(3.0, min(30.0, float(d.get('interval', 5))))
+            return jsonify(OltReadOnlyRpcAdapter(timeout=90.0).snmp_interfaces(olt_name, interval))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     try:
         interval = max(3.0, min(30.0, float(d.get('interval', 5))))
         cfg = get_olt_config(olt_name)
@@ -1237,11 +1540,21 @@ def snmp_walk_debug():
     oid      = d.get('oid', '').strip()
     if not oid:
         return jsonify({'error': 'oid required'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter(timeout=60.0).snmp_walk_debug(olt_name, oid))
+        except Exception as e:
+            return jsonify({"error": safe_error(e)}), 503
     # Basic OID format check
     import re as _re
     if not _re.match(r'^[\d.]+$', oid):
         return jsonify({'error': 'invalid OID format'}), 400
     try:
+        # This debug endpoint constructs SnmpSession directly instead of using
+        # snmp._session(); enforce the same owner boundary explicitly.
+        from olt_service_ownership import assert_flask_direct_olt_access_allowed
+        assert_flask_direct_olt_access_allowed()
         cfg = get_olt_config(olt_name)
         community = cfg.get('community', '')
         if not community:

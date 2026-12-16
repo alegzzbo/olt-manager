@@ -281,6 +281,8 @@ def olt_run(olt_name: str, commands: list, timeout: int = 30, *, cfg=None) -> li
     Looks up credentials and login prompts from settings (per-OLT or global).
     commands: list of str or (str, prompt) tuples.
     """
+    from olt_service_ownership import assert_flask_direct_olt_access_allowed
+    assert_flask_direct_olt_access_allowed()
     if cfg is None:
         cfg = get_olt_config(olt_name)
     return cm.olt_run(
@@ -302,6 +304,8 @@ def olt_run_write(olt_name: str, commands: list, timeout: int = 30, *,
     Use for any config-modifying operations (register, delete, copy)
     to prevent concurrent writes to the same OLT.
     """
+    from olt_service_ownership import assert_flask_direct_olt_access_allowed
+    assert_flask_direct_olt_access_allowed()
     if cfg is None:
         cfg = get_olt_config(olt_name)
     return cm.olt_run_write(
@@ -322,6 +326,8 @@ def olt_cmd(olt_name: str, key: str, timeout: int = 30, **fmt) -> str:
     Run a single named command on an OLT, return output string.
     Example: olt_cmd('OLT1', 'detail_info', onu='gpon-onu_1/5/3:12')
     """
+    from olt_service_ownership import assert_flask_direct_olt_access_allowed
+    assert_flask_direct_olt_access_allowed()
     cfg = get_olt_config(olt_name)
     c = cmd(cfg, key, **fmt)
     if not c:

@@ -2,7 +2,7 @@
 from flask import Blueprint, jsonify, request
 from auth import login_required
 from validators import safe_bras_interface, safe_bras_name
-from connection_manager import cm
+import os
 from parsers import enrich_session, parse_traffic
 from db import load_settings
 from logger import audit, get_current_user
@@ -13,19 +13,36 @@ except ImportError:
 
 bras_bp = Blueprint('bras', __name__, url_prefix='/api/bras')
 
+def _rpc_enabled():
+    return os.environ.get("OLT_RPC_ROUTING") == "1"
+
+
+def _manager():
+    from connection_manager import cm
+    return cm
+
+
+def _rpc():
+    from olt_rpc_adapter import OltReadOnlyRpcAdapter
+    return OltReadOnlyRpcAdapter()
+
+
 
 @bras_bp.get('/status')
 @login_required
 def status():
-    return jsonify(cm.bras_status())
+    return jsonify(_rpc().bras_status() if _rpc_enabled() else _manager().bras_status())
 
 
 @bras_bp.post('/connect')
 @login_required
 def connect():
-    s = load_settings()
     try:
-        result = cm.init_bras(s.get('bras', []))
+        if _rpc_enabled():
+            result = _rpc().bras_connect()
+        else:
+            s = load_settings()
+            result = _manager().init_bras(s.get('bras', []))
         return jsonify({'status': result})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
@@ -38,7 +55,11 @@ def search():
     if not query:
         return jsonify({'error': 'Пустой запрос'}), 400
     try:
-        sessions, errors = cm.bras_search(query)
+        if _rpc_enabled():
+            result = _rpc().bras_search(query)
+            sessions, errors = result.get('sessions', []), result.get('errors', [])
+        else:
+            sessions, errors = _manager().bras_search(query)
         olts_cfg = load_settings()['olts']
         for sess in sessions:
             enrich_session(sess, olts_cfg)
@@ -55,7 +76,9 @@ def clear():
     try:
         bras_name = safe_bras_name(d.get('bras', ''), load_settings())
         iface     = safe_bras_interface(d.get('interface', ''))
-        out = cm.bras_cmd(bras_name, f"clear subscriber session identifier interface {iface}")
+        out = (_rpc().bras_clear(bras_name, iface).get("result", "")
+               if _rpc_enabled() else
+               _manager().bras_cmd(bras_name, f"clear subscriber session identifier interface {iface}"))
         audit(user, 'bras_clear', bras_name, f"interface={iface}")
         return jsonify({'result': out or ''})
     except ValueError as e:
@@ -83,7 +106,11 @@ def clear_all():
                            for s_ in sessions):
         return jsonify({'error': 'Некорректные сессии'}), 400
     try:
-        ok, fail = cm.bras_clear_all(sessions)
+        if _rpc_enabled():
+            result = _rpc().bras_clear_all(sessions)
+            ok, fail = result.get('ok', 0), result.get('fail', 0)
+        else:
+            ok, fail = _manager().bras_clear_all(sessions)
         bras_names = list({s['bras'] for s in sessions})
         audit(user, 'bras_clear_all', ','.join(bras_names),
               f'total={len(sessions)} ok={ok} fail={fail}')
@@ -99,7 +126,9 @@ def traffic():
     try:
         bras_name = safe_bras_name(d.get('bras', ''), load_settings())
         iface     = safe_bras_interface(d.get('interface', ''))
-        out = cm.bras_cmd(bras_name, f"show interfaces {iface}", 60)
+        if _rpc_enabled():
+            return jsonify(_rpc().bras_traffic(bras_name, iface))
+        out = _manager().bras_cmd(bras_name, f"show interfaces {iface}", 60)
         if not out:
             return jsonify({'error': 'Нет ответа от BRAS'}), 500
         return jsonify(parse_traffic(out))

@@ -29,9 +29,13 @@ Thumbs.db
 
 config.py
 olt-man.service
+olt-connection.service
+olt-event-bridge.service
 settings.json
 users.json
 deploy.sh
 commit.cmd
 patch/
+patches/
 /archives/
+connection.env

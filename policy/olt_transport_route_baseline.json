@@ -1,0 +1,1015 @@
+{
+  "schema_version": 1,
+  "policy": "No new direct OLT transport sites in Flask routes or mixed Flask/background modules without review/migration.",
+  "source_checkpoint": "Delta 4D5E-D1",
+  "route_call_sites": [
+    {
+      "path": "app.py",
+      "scope": "create_app._warmup",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.warmup_olts",
+      "ordinal": 1,
+      "line_at_baseline": 451
+    },
+    {
+      "path": "app.py",
+      "scope": "create_app",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.start_health",
+      "ordinal": 1,
+      "line_at_baseline": 473
+    },
+    {
+      "path": "app.py",
+      "scope": "_do_background_init._init",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.init_bras",
+      "ordinal": 1,
+      "line_at_baseline": 502
+    },
+    {
+      "path": "app.py",
+      "scope": "_do_background_init._init",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.warm_olt_pool",
+      "ordinal": 1,
+      "line_at_baseline": 518
+    },
+    {
+      "path": "app.py",
+      "scope": "_do_background_init._init",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.start_rogue_timer",
+      "ordinal": 1,
+      "line_at_baseline": 521
+    },
+    {
+      "path": "incidents.py",
+      "scope": "host_alive.one",
+      "category": "raw_tcp_transport",
+      "symbol": "asyncio.open_connection",
+      "ordinal": 1,
+      "line_at_baseline": 569
+    },
+    {
+      "path": "incidents.py",
+      "scope": "port_offline_summary",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_port_offline_info_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 638
+    },
+    {
+      "path": "incidents.py",
+      "scope": "_snmp_summary",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_port_offline_info_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 654
+    },
+    {
+      "path": "incidents.py",
+      "scope": "_snmp_summary",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_olt_offline_info_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 658
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "_olt_cmd",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 302
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "_onu_full",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 404
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "_onu_full",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.onu_signals",
+      "ordinal": 1,
+      "line_at_baseline": 409
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "_onu_full",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.onu_macs",
+      "ordinal": 1,
+      "line_at_baseline": 410
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "_onu_full",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 417
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_onu_signal",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.onu_signals",
+      "ordinal": 1,
+      "line_at_baseline": 459
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_onu_signal",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 461
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_onu_action",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 1,
+      "line_at_baseline": 564
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_onu_search",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 850
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_onu_macs",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.onu_macs",
+      "ordinal": 1,
+      "line_at_baseline": 874
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_onu_macs",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 876
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_onu_eth",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 898
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_olt_unconfigured_all",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.get_rogue",
+      "ordinal": 1,
+      "line_at_baseline": 992
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_olt_profiles",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1044
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_olt_ports",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_gpon_ports_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1134
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_port_signals",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.snmp_port_signals_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1179
+    },
+    {
+      "path": "routes/api_v1.py",
+      "scope": "v1_port_action",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 1,
+      "line_at_baseline": 1277
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "_get_onu_full_config",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 260
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "_get_onu_full_config",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 270
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "_get_onu_full_config",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 3,
+      "line_at_baseline": 274
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "read_by_sn",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 344
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "read_by_sn",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 368
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "read._run_read._run",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 466
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "read._run_read",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.port_states",
+      "ordinal": 1,
+      "line_at_baseline": 476
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "_verify_registered",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 690
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "_start_copy",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_occupied_leads_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 720
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "_start_copy",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 723
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "_start_copy._run_copy._run_write",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 1,
+      "line_at_baseline": 767
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "read_port_oxidized",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.port_states",
+      "ordinal": 1,
+      "line_at_baseline": 1203
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "read_port_oxidized",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1206
+    },
+    {
+      "path": "routes/copy_onu.py",
+      "scope": "read_port_oxidized",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 1210
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_fast_fail_dead_olt",
+      "category": "olt_reachability_probe",
+      "symbol": "connection_manager.host_is_down",
+      "ordinal": 1,
+      "line_at_baseline": 58
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "onu",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.onu_signals",
+      "ordinal": 1,
+      "line_at_baseline": 111
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "onu",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.onu_macs",
+      "ordinal": 1,
+      "line_at_baseline": 112
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "onu",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 119
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "signal_poll",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.onu_signals",
+      "ordinal": 1,
+      "line_at_baseline": 180
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "signal_poll",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 183
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "port_delete_onu",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 1,
+      "line_at_baseline": 269
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_port_states_any",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.port_states",
+      "ordinal": 1,
+      "line_at_baseline": 293
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_port_states_any",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 299
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_port_states_any",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.community_of",
+      "ordinal": 1,
+      "line_at_baseline": 304
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_port_states_any",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_port_onus_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 308
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_port_states_any",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 321
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "port_signals",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.snmp_port_signals_sync",
+      "ordinal": 1,
+      "line_at_baseline": 385
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "port_signals",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_port_onus_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 389
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "port_signals",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 403
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "port_action",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 1,
+      "line_at_baseline": 495
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_flap_ports",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 1,
+      "line_at_baseline": 588
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_flap_ports",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 2,
+      "line_at_baseline": 595
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "onu_interface",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 627
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "port_interface",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 661
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "onu_config",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 708
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "onu_config",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 718
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "iface_config",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 743
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "iface_config",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 745
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "apply_cfg",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 1,
+      "line_at_baseline": 851
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "apply_cfg",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 853
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_clock",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 885
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_clock",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 888
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_uptime",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.snmp_uptime_sync",
+      "ordinal": 1,
+      "line_at_baseline": 913
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_uptime",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 919
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_signals_all",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.community_of",
+      "ordinal": 1,
+      "line_at_baseline": 948
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_signals_all",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_olt_tx_signals_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 952
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_signals_all",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 957
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_signals_all",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 974
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "port_state_time",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_port_offline_info_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1086
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "port_state_time",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1106
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_olt_states_any",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.olt_states",
+      "ordinal": 1,
+      "line_at_baseline": 1126
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_olt_states_any",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1129
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_olt_states_any",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.community_of",
+      "ordinal": 1,
+      "line_at_baseline": 1150
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "_olt_states_any",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_all_onus_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1154
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_state_time",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.community_of",
+      "ordinal": 1,
+      "line_at_baseline": 1229
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_state_time",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.detect_platform_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1234
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_state_time",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_olt_offline_info_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1235
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_state_time",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp._decode_port_ifindex",
+      "ordinal": 1,
+      "line_at_baseline": 1236
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "olt_state_time",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1248
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "search_by_sn",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1287
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "search_by_mac",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.find_onu_by_mac_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1324
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "card_signal",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.onu_signals",
+      "ordinal": 1,
+      "line_at_baseline": 1354
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "card_signal",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1357
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "card_mac",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.snmp_onu_macs_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1391
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "card_mac",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1406
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "card_eth",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1434
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "card_info",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 1466
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "snmp_sysinfo",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.snmp_sys_info_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1493
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "snmp_interfaces",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.snmp_interfaces_with_traffic_sync",
+      "ordinal": 1,
+      "line_at_baseline": 1523
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "snmp_walk_debug._walk",
+      "category": "snmp_transport_or_helper",
+      "symbol": "gufo.snmp.aio.SnmpSession",
+      "ordinal": 1,
+      "line_at_baseline": 1566
+    },
+    {
+      "path": "routes/oxidized.py",
+      "scope": "_sync_olts_from_nodes",
+      "category": "connection_manager_olt_mutation",
+      "symbol": "connection_manager.cm.reset_olt_pool",
+      "ordinal": 1,
+      "line_at_baseline": 483
+    },
+    {
+      "path": "routes/oxidized.py",
+      "scope": "duplicates_check.check_olt_snmp",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.snmp_onu_states_get",
+      "ordinal": 1,
+      "line_at_baseline": 661
+    },
+    {
+      "path": "routes/oxidized.py",
+      "scope": "duplicates_check.check_olt_telnet",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 681
+    },
+    {
+      "path": "routes/oxidized.py",
+      "scope": "duplicates_delete._delete_on_olt",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 1,
+      "line_at_baseline": 814
+    },
+    {
+      "path": "routes/oxidized.py",
+      "scope": "duplicates_delete._delete_on_olt",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 2,
+      "line_at_baseline": 822
+    },
+    {
+      "path": "routes/oxidized.py",
+      "scope": "sync_ips_from_oxidized",
+      "category": "connection_manager_olt_mutation",
+      "symbol": "connection_manager.cm.reset_olt_pool",
+      "ordinal": 1,
+      "line_at_baseline": 1214
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_get_vlan_from_profile",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 123
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_uncfg_list",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.snmp_uncfg_onus_sync",
+      "ordinal": 1,
+      "line_at_baseline": 153
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_uncfg_list",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 176
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_free_lead",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.get_free_lead_snmp_sync",
+      "ordinal": 1,
+      "line_at_baseline": 217
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_free_lead",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 220
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "get_profiles",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 274
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_detect_core",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 365
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_poll_onu_signals",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp_first.onu_signals",
+      "ordinal": 1,
+      "line_at_baseline": 429
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_poll_onu_signals",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 432
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_do_register",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 547
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_do_register",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 1,
+      "line_at_baseline": 592
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_do_register",
+      "category": "olt_write",
+      "symbol": "olt_driver.olt_run_write",
+      "ordinal": 2,
+      "line_at_baseline": 594
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_do_register",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm._rogue.get",
+      "ordinal": 1,
+      "line_at_baseline": 620
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_do_register",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.get_rogue",
+      "ordinal": 1,
+      "line_at_baseline": 633
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "_c620_types_telnet",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 833
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "check_replace",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 1,
+      "line_at_baseline": 979
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "check_replace",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 2,
+      "line_at_baseline": 995
+    },
+    {
+      "path": "routes/reg.py",
+      "scope": "check_replace",
+      "category": "olt_cli_read_or_write",
+      "symbol": "olt_driver.olt_run",
+      "ordinal": 3,
+      "line_at_baseline": 999
+    },
+    {
+      "path": "routes/rogue.py",
+      "scope": "status",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.get_rogue",
+      "ordinal": 1,
+      "line_at_baseline": 30
+    },
+    {
+      "path": "routes/rogue.py",
+      "scope": "check_now",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.check_uncfg_tasks",
+      "ordinal": 1,
+      "line_at_baseline": 92
+    },
+    {
+      "path": "routes/settings.py",
+      "scope": "_apply_local_olt_runtime_settings",
+      "category": "connection_manager_olt_mutation",
+      "symbol": "connection_manager.cm.reset_olt_pool",
+      "ordinal": 1,
+      "line_at_baseline": 152
+    },
+    {
+      "path": "routes/settings.py",
+      "scope": "_apply_local_olt_runtime_settings",
+      "category": "connection_manager_olt_mutation",
+      "symbol": "connection_manager.cm.close_removed_olt_pools",
+      "ordinal": 1,
+      "line_at_baseline": 156
+    },
+    {
+      "path": "routes/settings.py",
+      "scope": "_apply_local_olt_runtime_settings",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.stop_rogue_timer",
+      "ordinal": 1,
+      "line_at_baseline": 157
+    },
+    {
+      "path": "routes/settings.py",
+      "scope": "_apply_local_olt_runtime_settings",
+      "category": "connection_manager_olt_api",
+      "symbol": "connection_manager.cm.start_rogue_timer",
+      "ordinal": 1,
+      "line_at_baseline": 159
+    }
+  ]
+}

@@ -6,6 +6,7 @@ timeout, empty answer) — the caller then runs the Telnet command as before.
 """
 from __future__ import annotations
 import logging
+from read_singleflight import read_once
 
 log = logging.getLogger(__name__)
 
@@ -29,7 +30,8 @@ def onu_signals(cfg: dict, onu_addr: str, timeout: float = 8.0):
         return None
     try:
         from snmp import snmp_onu_signals_sync
-        s = snmp_onu_signals_sync(cfg['host'], comm, onu_addr, timeout=timeout)
+        s = read_once(('snmp', 'signals', cfg['host'], comm, cfg.get('vendor', 'zte'), onu_addr, timeout),
+                      lambda: snmp_onu_signals_sync(cfg['host'], comm, onu_addr, timeout=timeout))
     except Exception as e:
         log.debug(f'snmp signals {onu_addr}: {e}')
         return None
@@ -57,7 +59,8 @@ def onu_macs(cfg: dict, onu_addr: str, timeout: float = 10.0):
         return None
     try:
         from snmp import snmp_onu_macs_sync
-        rows = snmp_onu_macs_sync(cfg['host'], comm, onu_addr, timeout=timeout)
+        rows = read_once(('snmp', 'macs', cfg['host'], comm, cfg.get('vendor', 'zte'), onu_addr, timeout),
+                      lambda: snmp_onu_macs_sync(cfg['host'], comm, onu_addr, timeout=timeout))
     except Exception as e:
         log.debug(f'snmp macs {onu_addr}: {e}')
         return None
@@ -73,7 +76,8 @@ def port_states(cfg: dict, olt_port: str, timeout: float = 10.0):
         return None
     try:
         from snmp import get_port_states_snmp_sync
-        rows = get_port_states_snmp_sync(cfg['host'], comm, olt_port, timeout=timeout)
+        rows = read_once(('snmp', 'port_states', cfg['host'], comm, cfg.get('vendor', 'zte'), olt_port, timeout),
+                      lambda: get_port_states_snmp_sync(cfg['host'], comm, olt_port, timeout=timeout))
     except Exception as e:
         log.debug(f'snmp port states {olt_port}: {e!r}')
         return None
@@ -89,7 +93,8 @@ def olt_states(cfg: dict, timeout: float = 20.0):
         return None
     try:
         from snmp import get_olt_states_snmp_sync
-        rows = get_olt_states_snmp_sync(cfg['host'], comm, timeout=timeout)
+        rows = read_once(('snmp', 'olt_states', cfg['host'], comm, cfg.get('vendor', 'zte'), timeout),
+                      lambda: get_olt_states_snmp_sync(cfg['host'], comm, timeout=timeout))
     except Exception as e:
         log.debug(f'snmp olt states {cfg.get("host")}: {e!r}')
         return None

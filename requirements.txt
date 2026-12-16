@@ -10,3 +10,6 @@ cryptography>=41.0,<52
 requests>=2.31,<3
 zabbix-utils>=2.0.0,<3
 gunicorn>=21.2,<28
+
+# Redis Streams event relay and Flask-SocketIO multi-worker fan-out
+redis>=5.0,<7

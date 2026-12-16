@@ -1,6 +1,9 @@
 """ONU registration routes — /api/reg/"""
+from olt_service_ownership import olt_rpc_route_enabled
 import re
+import os
 import logging
+import uuid
 log = logging.getLogger(__name__)
 from flask import Blueprint, jsonify, request
 from auth import login_required
@@ -188,6 +191,17 @@ def unconfigured():
     olt_name = d.get('olt', '')
     if not olt_name:
         return jsonify({'error': 'olt required'}), 400
+    if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=45.0).reg_unconfigured(olt_name)
+            return jsonify({'onus': result.get('onus', []),
+                            'source': result.get('source', '')})
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
+        except Exception:
+            log.exception("unconfigured ONU RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         onus, source = _uncfg_list(olt_name)
         return jsonify({'onus': onus, 'source': source})
@@ -213,6 +227,17 @@ def _free_lead(olt_name: str, olt_port: str):
 @validated(_parse_free_lead)
 def free_lead(data):
     """Return first free ONU lead on given port. SNMP first, telnet fallback."""
+    if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=30.0).reg_free_lead(
+                data['olt'], data['olt_port'])
+            return jsonify(result)
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+        except Exception:
+            log.exception("free-lead RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         lead, source = _free_lead(data['olt'], data['olt_port'])
         return jsonify({'lead': lead, 'source': source})
@@ -228,6 +253,15 @@ def get_profiles():
     First tries Oxidized cache, falls back to telnet.
     """
     d = request.json or {}
+    if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter(timeout=45.0).reg_profiles(d.get("olt")))
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception:
+            log.exception("registration profiles RPC failed")
+            return jsonify({"error": "OLT service unavailable"}), 503
     try:
         cfg = get_olt_config(d['olt'])
         # Try Oxidized first
@@ -255,6 +289,16 @@ def vlan_from_profile():
     profile  = d.get('profile', '').strip()
     if not profile:
         return jsonify({'vlan': ''})
+    if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter(timeout=45.0).reg_vlan_from_profile(
+                olt_name, profile))
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception:
+            log.exception("registration profile VLAN RPC failed")
+            return jsonify({"error": "OLT service unavailable"}), 503
     try:
         # Try Oxidized cache first
         oxd = _get_profiles_cached(olt_name)
@@ -366,6 +410,16 @@ def _detect_core(olt_name: str, sn: str) -> dict:
 @login_required
 def detect_onu():
     d = request.json or {}
+    if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter(timeout=60.0).reg_detect(
+                d.get("olt", ""), d.get("sn", "")))
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception:
+            log.exception("ONU auto-detect RPC failed")
+            return jsonify({"error": "OLT service unavailable"}), 503
     return jsonify(_detect_core(d.get('olt', ''), d.get('sn', '').strip()))
 
 
@@ -442,7 +496,7 @@ def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = ''
                                         f'Затухание: {atten:.1f} dB'
                                         + (f' | SN: {sn_ref[0]}' if sn_ref[0] else '')
                                     ),
-                                })
+                                }, to='operators')
                         except Exception:
                             pass
 
@@ -454,7 +508,7 @@ def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = ''
         logging.getLogger(__name__).info(f'Signal poll timeout: {onu_iface} never came online')
 
     # Fire and forget — runs in CM's asyncio event loop
-    cm._submit_bg(_poll())
+    cm._submit_bg(lambda: _poll())
 
 
 def _do_register(data: dict, user: str):
@@ -580,7 +634,7 @@ def _do_register(data: dict, user: str):
                     raw = _cm.get_rogue()
                     checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
                     total = sum(len(v.get('rogues', [])) for v in checked.values())
-                    _sio.emit('rogue_update', {'results': checked, 'total': total})
+                    _sio.emit('rogue_update', {'results': checked, 'total': total}, to='operators')
             except Exception:
                 pass
         except Exception:
@@ -606,8 +660,60 @@ def _do_register(data: dict, user: str):
 @login_required
 @validated(parse_reg_register)
 def register(data):
-    body, code = _do_register(data, get_current_user())
+    user = get_current_user()
+    if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+        # Preserve a client-supplied idempotency key when present. If the UI
+        # does not yet send one, generate one and return it so an uncertain
+        # result can be checked instead of blindly repeating the write.
+        raw = request.get_json(silent=True) or {}
+        operation_id = raw.get("operation_id") or uuid.uuid4().hex
+        params = {**data, "user": user, "operation_id": operation_id}
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter, OltRpcBadRequest
+            result = OltReadOnlyRpcAdapter(timeout=150.0).onu_register(params)
+        except OltRpcBadRequest as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            log.exception("ONU registration RPC failed")
+            return jsonify({"error": "OLT service unavailable; verify ONU state before retry",
+                            "operation_id": operation_id, "state": "uncertain"}), 503
+
+        state = result.get("state", "uncertain")
+        if state != "completed":
+            return jsonify({
+                "error": result.get("message", "ONU registration outcome is uncertain"),
+                "operation_id": operation_id,
+                "state": state,
+            }), 409
+        body = result.get("body")
+        if not isinstance(body, dict):
+            return jsonify({"error": "invalid registration response",
+                            "operation_id": operation_id, "state": "uncertain"}), 502
+        body = dict(body)
+        body["operation_id"] = operation_id
+        return jsonify(body), int(result.get("http_status", 200))
+
+    body, code = _do_register(data, user)
     return jsonify(body), code
+
+
+@reg_bp.post('/operation_status')
+@login_required
+def registration_operation_status():
+    """Check a previously returned RPC registration operation ID."""
+    raw = request.get_json(silent=True) or {}
+    operation_id = raw.get("operation_id")
+    if not isinstance(operation_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{7,95}", operation_id):
+        return jsonify({"error": "invalid operation_id"}), 400
+    if not olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+        return jsonify({"error": "RPC routing is not enabled"}), 409
+    try:
+        from olt_rpc_adapter import OltReadOnlyRpcAdapter
+        result = OltReadOnlyRpcAdapter().onu_operation_status(operation_id)
+        return jsonify(result)
+    except Exception:
+        log.exception("ONU operation status RPC failed")
+        return jsonify({"error": "OLT service unavailable"}), 503
 
 
 def _build_reg_cmds(cfg, olt_port, onu_iface, sn, onu_type,
@@ -856,6 +962,18 @@ def check_replace():
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
 
+    if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=60.0).reg_check_replace(
+                olt_name, replace_sn, target_vlan, selected_port)
+            return jsonify(result)
+        except ValueError as e:
+            return jsonify({'error': str(e)}), 400
+        except Exception:
+            log.exception("check-replace RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
+
     try:
         cfg  = get_olt_config(olt_name)
         p    = cfg['prompt']
@@ -1006,8 +1124,13 @@ def save_signal():
         return jsonify({'error': 'olt and onu_iface required'}), 400
 
     try:
-        cfg  = get_olt_config(olt_name)
-        sigs = _poll_onu_signals(olt_name, cfg, onu_iface)
+        if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=30.0).signal_poll(olt_name, onu_iface)
+            sigs = result.get('signals') or {}
+        else:
+            cfg = get_olt_config(olt_name)
+            sigs = _poll_onu_signals(olt_name, cfg, onu_iface)
 
         rx = sigs.get('onu_rx') or sigs.get('olt_rx')
         tx = sigs.get('onu_tx') or sigs.get('olt_tx')
@@ -1024,5 +1147,12 @@ def save_signal():
                     (rx, tx, onu_iface, olt_name))
 
         return jsonify({'ok': True, 'signals': sigs, 'rx': rx, 'tx': tx})
+    except ValueError as e:
+        if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+            return jsonify({'error': str(e)}), 400
+        return jsonify({'error': str(e)}), 500
     except Exception as e:
+        if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+            log.exception("save-signal RPC failed")
+            return jsonify({'error': 'OLT service unavailable'}), 503
         return jsonify({'error': str(e)}), 500

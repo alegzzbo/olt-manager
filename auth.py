@@ -10,6 +10,8 @@ from werkzeug.security import generate_password_hash, check_password_hash
 from db import load_users, save_users
 import time
 import threading
+import hashlib
+import hmac
 
 auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
 
@@ -33,9 +35,21 @@ def refresh_session():
     if not u:
         session.clear()
         return None
+    stamp = session.get('password_stamp')
+    if u.get('password') and (not isinstance(stamp, str) or not hmac.compare_digest(stamp, _password_stamp(u))):
+        session.clear()
+        return None
     if session.get('role') != u.get('role'):
         session['role'] = u.get('role', 'user')
     return u
+
+
+def _password_stamp(user: dict) -> str:
+    from flask import current_app
+    key = current_app.secret_key
+    if isinstance(key, str):
+        key = key.encode()
+    return hmac.new(key, user.get('password', '').encode(), hashlib.sha256).hexdigest()
 
 
 def _json_dict() -> dict | None:
@@ -192,6 +206,7 @@ def login():
     session.permanent = True
     session['user'] = username
     session['role'] = user['role']
+    session['password_stamp'] = _password_stamp(user)
     redir = '/installer' if user['role'] == 'installer' else '/'
     return jsonify({'ok': True, 'user': username, 'role': user['role'], 'redirect': redir})
 
@@ -199,9 +214,19 @@ def _admin_count(users: dict) -> int:
     return sum(1 for u in users.values() if u.get('role') == 'admin')
 
 
+def _revoke_sockets(name):
+    from socket_access import clients, revoke_user
+    if clients:
+        from app import socketio
+        revoke_user(socketio, name)
+
+
 @auth_bp.post('/logout')
 def logout():
+    name = session.get('user')
     session.clear()
+    if name:
+        _revoke_sockets(name)
     return jsonify({'ok': True})
 
 
@@ -288,7 +313,11 @@ def users_post():
     else:
         return jsonify({'error': f'Неизвестное действие: {action}'}), 400
 
-    save_users(users)
+    from socket_access import lock
+    with lock:
+        save_users(users)
+        if action in ('change_password', 'change_role', 'delete'):
+            _revoke_sockets(target)
     return jsonify({'ok': True})
 
 

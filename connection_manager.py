@@ -3,9 +3,8 @@ Connection manager.
 
 BRAS  — persistent single connections with keep-alive (unchanged).
 OLT   — persistent session pool (POOL_SIZE per host), keep-alive, reconnect.
-        Commands are queued via asyncio.Queue per host — never concurrent.
-        Pool of 2 means 2 pre-authenticated sessions available; commands are
-        dispatched to a free session. If both busy — queued, not dropped.
+        Commands pass through a bounded priority queue per host, then dispatch
+        to the pool's available sessions. Running writes are never preempted.
 """
 from __future__ import annotations
 
@@ -22,6 +21,10 @@ import telnetlib3
 from parsers import check_write_reply, OltOutputError
 from cli_safe import assert_safe_cmd
 from timeutil import utcnow
+from telnet_read_cache import TelnetReadCache, optical_read
+from contextlib import nullcontext
+from hashlib import sha256
+from olt_priority_queue import OltPriorityQueue, Priority
 
 log = logging.getLogger(__name__)
 
@@ -84,8 +87,14 @@ def _mark_up(host: str) -> None:
     _down_hosts.pop(host, None)
 
 
-async def _probe_tcp(host: str, port: int = 23, timeout: float = _PROBE_TIMEOUT) -> str | None:
-    """None — порт отвечает; иначе строка-причина."""
+async def _probe_tcp(host: str, port: int = 23, timeout: float = _PROBE_TIMEOUT,
+                     resource_kind: str = "olt") -> str | None:
+    """None — порт отвечает; otherwise a reason. OLT probes obey ownership; BRAS probes do not."""
+    if resource_kind == "olt":
+        from olt_service_ownership import assert_flask_direct_olt_access_allowed
+        assert_flask_direct_olt_access_allowed()
+    elif resource_kind != "bras":
+        raise ValueError("resource_kind must be olt or bras")
     try:
         _r, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
         try:
@@ -308,6 +317,7 @@ class OltSession:
         self._fail_count = 0
         self._ka_retry_at = 0.0
         self._ka_ping_fails = 0
+        self._retired = False
 
     def _get_raw_socket(self):
         """Get the actual underlying socket.socket object from telnetlib3 transport."""
@@ -425,11 +435,9 @@ class OltSession:
                 return buf.decode('utf-8', errors='replace')
 
     async def connect(self):
+        if self._retired:
+            return False
         reason = host_is_down(self.host)
-        if reason is None:
-            reason = await _probe_tcp(self.host)
-            if reason:
-                _mark_down(self.host, reason)
         if reason:
             log.warning(f'OLT {self.host}[{self.index}] unreachable: {reason}')
             self.connected = False
@@ -633,6 +641,8 @@ class OltSession:
 
     async def reconnect(self):
         async with self._reconnect_lock:
+            if self._retired:
+                return False
             if self.connected and self._is_socket_alive():
                 return True
             if not self.connected and self.writer is not None:
@@ -747,6 +757,8 @@ class OltSession:
                     if checked and tail:
                         result += '\n' + tail.decode('utf-8', errors='replace')
 
+                self._last_ok = _monotime.time()
+                self._last_error = None
                 return result
             except asyncio.TimeoutError:
                 # хвост вывода может прийти позже и испортить следующую команду -> чистый реконнект
@@ -772,6 +784,7 @@ class OltSession:
         self._ka_task = asyncio.create_task(self._keepalive())
 
     async def stop(self):
+        self._retired = True
         if self._ka_task:
             self._ka_task.cancel()
             await asyncio.gather(self._ka_task, return_exceptions=True)
@@ -780,7 +793,7 @@ class OltSession:
             await self.disconnect()
 
     async def _keepalive(self):
-        while True:
+        while not self._retired:
             try:
                 await self._keepalive_loop()
             except asyncio.CancelledError:
@@ -880,7 +893,7 @@ class OltSession:
                     except Exception as e:
                         await self._handle_ka_failure(f'error: {e}', f'keepalive: {e}')
         except asyncio.CancelledError:
-            pass
+            raise
 
 
 class OltPool:
@@ -896,6 +909,7 @@ class OltPool:
         ]
         self._sem = asyncio.Semaphore(size)
         self._closed = False
+        self.waiting = 0
 
     async def start(self) -> None:
         for s in self.sessions:
@@ -915,12 +929,19 @@ class OltPool:
         reason = host_is_down(self.host)
         if reason:
             return [_unreachable_msg(self.host, reason)] * len(commands)
-        async with self._sem:
+        self.waiting += 1
+        try:
+            await self._sem.acquire()
+        finally:
+            self.waiting -= 1
+        try:
             if self._closed:
-                return ['ERROR: OLT pool reset; retry operation'] * len(commands)
+                raise ConnectionError('OLT pool reset; retry operation')
             free = [s for s in self.sessions if not s.batch_lock.locked()]
             sess = next((s for s in free if s.connected), (free or self.sessions)[0])
             async with sess.batch_lock:
+                if self._closed:
+                    raise ConnectionError('OLT pool reset; retry operation')
                 try:
                     return await self._run_batch(sess, commands, shell_prompt, timeout, checked)
                 except (Exception, asyncio.CancelledError) as e:
@@ -931,6 +952,8 @@ class OltPool:
                         else:
                             await sess.graceful_close()          # таймаут/обрыв — закрыть
                     raise
+        finally:
+            self._sem.release()
 
     async def _run_batch(self, sess, commands, shell_prompt, timeout, checked):
         if not sess.connected:
@@ -968,11 +991,19 @@ class ConnectionManager:
     _c620_logged: set = set()
     def __init__(self, socketio=None):
         self._loop = asyncio.new_event_loop()
+        # Lifecycle admission is synchronized across request threads. The loop
+        # thread starts only after every field used by callbacks is initialized.
+        self._lifecycle_condition = threading.Condition()
+        self._lifecycle_state = "RUNNING"
+        self._active_submissions = 0
+        self._shutdown_call_lock = threading.Lock()
+        self._shutdown_future = None
+        self._shutdown_complete = threading.Event()
         self._thread = threading.Thread(
             target=self._run_loop, daemon=True, name='cm-loop')
-        self._thread.start()
         self._bras: dict[str, BrasClient] = {}
         self._olt_pools: dict[str, OltPool] = {}
+        self._olt_queues: dict[str, OltPriorityQueue] = {}
         self._pool_locks: dict[str, asyncio.Lock] = {}
         self._rogue: dict = {}
         self._rogue_lock = threading.Lock()
@@ -984,7 +1015,19 @@ class ConnectionManager:
         self._oxidized_timer_lock = threading.Lock()
         self._health: dict = {}          # host -> {dead, fails, reason, since, checked}
         self._health_started = False
+        # Track background tasks on the manager-owned event loop so shutdown
+        # can cancel and await them before stopping the loop.
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._bg_accepting = True
         self._restoring = set()
+        self._reset_states = {}
+        self._telnet_reads = TelnetReadCache()
+        self._thread.start()
+
+    @property
+    def lifecycle_state(self) -> str:
+        with self._lifecycle_condition:
+            return self._lifecycle_state
 
     def _get_write_lock(self, host: str) -> threading.Lock:
         with self._write_locks_lock:
@@ -997,20 +1040,90 @@ class ConnectionManager:
         self._loop.run_forever()
 
     def _submit(self, coro, timeout: float = 120):
-        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
+        # Admission and the active counter are atomic with shutdown's transition
+        # to STOPPING. The counter is released by the coroutine's own finally
+        # block, not by the waiting thread: a caller timeout/cancel request does
+        # not prove that the equipment operation has actually stopped.
+        with self._lifecycle_condition:
+            if self._lifecycle_state != "RUNNING":
+                close = getattr(coro, "close", None)
+                if close:
+                    close()
+                raise RuntimeError(
+                    f"ConnectionManager is {self._lifecycle_state.lower()}; "
+                    "new operations are not accepted")
+            self._active_submissions += 1
+
+        async def tracked():
+            try:
+                return await coro
+            finally:
+                with self._lifecycle_condition:
+                    self._active_submissions -= 1
+                    self._lifecycle_condition.notify_all()
+
+        tracked_coro = tracked()
+        try:
+            fut = asyncio.run_coroutine_threadsafe(tracked_coro, self._loop)
+        except Exception:
+            tracked_coro.close()
+            coro.close()
+            with self._lifecycle_condition:
+                self._active_submissions -= 1
+                self._lifecycle_condition.notify_all()
+            raise
         try:
             return fut.result(timeout)
         except Exception:
             fut.cancel()
             raise
 
-    def _submit_bg(self, coro) -> None:
-        async def _safe():
+    def _submit_bg(self, coro_factory) -> None:
+        """Schedule background work lazily on the manager loop.
+
+        Accept a coroutine factory, not an already-created coroutine. This
+        prevents 'coroutine was never awaited' warnings if shutdown races with
+        task submission. The task is tracked and drained during shutdown.
+        """
+        loop = self._loop
+        with self._lifecycle_condition:
+            accepting = self._lifecycle_state == "RUNNING"
+        if (not accepting or loop.is_closed() or not getattr(self, '_bg_accepting', True)
+                or not getattr(self, '_thread', None) or not self._thread.is_alive()):
+            return
+
+        def _start():
+            with self._lifecycle_condition:
+                accepting_now = self._lifecycle_state == "RUNNING"
+            if (not accepting_now or loop.is_closed() or getattr(loop, '_stopping', False)
+                    or not getattr(self, '_bg_accepting', True)):
+                return
             try:
-                await coro
-            except Exception as e:
-                log.warning(f'Background task error: {e}')
-        asyncio.run_coroutine_threadsafe(_safe(), self._loop)
+                coro = coro_factory()
+            except Exception:
+                log.exception('Could not create background coroutine')
+                return
+
+            async def _safe():
+                try:
+                    await coro
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    log.warning(f'Background task error: {e}')
+
+            task = loop.create_task(_safe())
+            tasks = getattr(self, '_bg_tasks', None)
+            if tasks is None:
+                tasks = self._bg_tasks = set()
+            tasks.add(task)
+            task.add_done_callback(tasks.discard)
+
+        try:
+            loop.call_soon_threadsafe(_start)
+        except RuntimeError:
+            # The loop may have closed between the state check and scheduling.
+            return
 
     # ── BRAS ─────────────────────────────────────────────────────────────────
 
@@ -1049,11 +1162,12 @@ class ConnectionManager:
                  'error': x._last_error,
                  'fails': x._fail_count}
             if kind == 'olt':
-                d['busy'] = x._lock.locked()
+                d['busy'] = x.batch_lock.locked()
+                d['retry_s'] = max(0, int(x._ka_retry_at - now_m)) if x._ka_retry_at else None
             return d
 
         async def _tcp(host):
-            return await _probe_tcp(host) if probe else None
+            return await self._health_probe(host) if probe else None
 
         o_res = await asyncio.gather(*[_tcp(o['host']) for o in olts]) if olts else []
         b_res = await asyncio.gather(*[_tcp(b['host']) for b in bras]) if bras else []
@@ -1064,6 +1178,9 @@ class ConnectionManager:
                 'name': o.get('name'), 'host': o['host'], 'vendor': o.get('vendor', 'zte'),
                 'pool': [_sess(x, 'olt') for x in pool.sessions] if pool else [],
                 'pool_started': pool is not None,
+                'configured_sessions': _get_olt_pool_size(o['host']),
+                'waiting': pool.waiting if pool else 0,
+                'reset': self._reset_states.get(o['host']),
                 'down_reason': host_is_down(o['host']),
                 'health': self._health_view(o['host']),
                 'tcp_error': tcp, 'probed': probe})
@@ -1165,6 +1282,10 @@ class ConnectionManager:
     async def _ensure_pool(self, host: str, user: str, pw: str,
                             username_prompt: str, password_prompt: str,
                             shell_prompt: str, term_cmd: str) -> OltPool:
+        # Last-resort boundary: no Flask-local manager may create an OLT Telnet
+        # pool once the standalone Connection Service owns the sessions.
+        from olt_service_ownership import assert_flask_direct_olt_access_allowed
+        assert_flask_direct_olt_access_allowed()
         lock = self._pool_locks.get(host)
         if lock is None:
             lock = self._pool_locks[host] = asyncio.Lock()
@@ -1182,6 +1303,16 @@ class ConnectionManager:
                 await pool.stop()
                 raise
             self._olt_pools[host] = pool
+            # Queue and pool share one lifecycle and the same concurrency ceiling.
+            # Some test doubles / compatibility pool implementations do not
+            # expose sessions; use the configured pool size in that case.
+            sessions = getattr(pool, 'sessions', None)
+            concurrency = len(sessions) if sessions is not None else _get_olt_pool_size(host)
+            queues = getattr(self, '_olt_queues', None)
+            if queues is None:
+                queues = self._olt_queues = {}
+            queues[host] = OltPriorityQueue(
+                concurrency=max(1, concurrency), max_pending=64, aging_seconds=5.0)
             return pool
 
     def warmup_olts(self, cfgs: list, concurrency: int = 5) -> None:
@@ -1201,7 +1332,7 @@ class ConnectionManager:
             sem = asyncio.Semaphore(concurrency)
             await asyncio.gather(*[_one(sem, c) for c in cfgs])
             log.info(f'OLT pools warmed up: {len(cfgs)} host(s)')
-        self._submit_bg(_all())
+        self._submit_bg(lambda: _all())
 
     # ── Фоновая проверка доступности (heartbeat) ──────────────────────────
     HEALTH_INTERVAL = 10.0   # сек между проверками
@@ -1212,7 +1343,7 @@ class ConnectionManager:
         if self._health_started:
             return
         self._health_started = True
-        self._submit_bg(self._health_loop(get_targets))
+        self._submit_bg(lambda: self._health_loop(get_targets))
 
     async def _health_loop(self, get_targets) -> None:
         await asyncio.sleep(3)
@@ -1224,9 +1355,12 @@ class ConnectionManager:
                     if t.get('host'):
                         hosts.setdefault(t['host'], []).append(t)   # OLT и BRAS на одном IP — оба
                 if hosts:
-                    res = await asyncio.gather(*[_probe_tcp(h) for h in hosts])
+                    res = await asyncio.gather(*[
+                        self._health_probe(h, ts) for h, ts in hosts.items()
+                    ])
                     for (h, ts), r in zip(hosts.items(), res):
-                        await self._health_apply(h, ts, r)
+                        if r is not False:
+                            await self._health_apply(h, ts, r)
                 for h in [x for x in self._health if x not in hosts]:
                     self._health.pop(h, None)
                     _mark_up(h)
@@ -1235,6 +1369,22 @@ class ConnectionManager:
             except Exception as e:
                 log.warning(f'health loop error: {e!r}')
             await asyncio.sleep(self.HEALTH_INTERVAL)
+
+    async def _health_probe(self, host, targets=None):
+        pool = self._olt_pools.get(host)
+        if pool and not pool._closed and any(
+                x.connected and x._is_socket_alive() and x.reader is not None
+                and not x.reader.at_eof() for x in pool.sessions):
+            return None
+        # Do not open a probe socket while login or pool replacement is in progress.
+        lock = self._pool_locks.get(host)
+        if lock and lock.locked():
+            return False  # unknown: login/reset in progress
+        # Flask may continue checking BRAS when the OLT Connection Service owns
+        # equipment sessions. A host shared by OLT and BRAS is treated as OLT.
+        kinds = {item.get("kind") for item in (targets or [])}
+        resource_kind = "bras" if kinds == {"bras"} else "olt"
+        return await _probe_tcp(host, resource_kind=resource_kind)
 
     def _health_alert(self, text: str) -> None:
         """Серверное уведомление (Telegram/webhook из настроек аварий) — не зависит от открытой вкладки."""
@@ -1257,14 +1407,56 @@ class ConnectionManager:
         h['checked'] = _monotime.time()
         label = ' + '.join(f"{x.get('kind', 'olt')} {x.get('name') or host}" for x in ts)
         if err is None:
-            if h['dead']:
+            was_dead = bool(h.get('dead'))
+            if was_dead:
                 _dur = int(_monotime.time() - (h['since'] or _monotime.time()))
                 log.warning(f'HEALTH {label} ({host}) RECOVERED after {_dur}s')
                 self._health_alert(f'🟢 {label} ({host}) восстановлен, простой {_dur} с')
+                sio = getattr(self, '_sio', None)
+                if sio:
+                    sio.emit('health_update', {
+                        'host': host, 'state': 'recovered', 'label': label,
+                        'duration': _dur,
+                    }, to='operators')
             h.update(dead=False, fails=0, reason=None, since=None)
             _mark_up(host)
-            if host not in self._olt_pools and any(x.get("kind") == "olt" for x in ts):
-                self._schedule_restore(host)
+
+            if any(x.get("kind") == "olt" for x in ts):
+                pool = self._olt_pools.get(host)
+                sessions = list(getattr(pool, 'sessions', ()) or ()) if pool else []
+
+                def _session_healthy(session):
+                    if not bool(getattr(session, 'connected', False)):
+                        return False
+                    alive = getattr(session, '_is_socket_alive', None)
+                    if callable(alive):
+                        try:
+                            if not alive():
+                                return False
+                        except Exception:
+                            return False
+                    reader = getattr(session, 'reader', None)
+                    at_eof = getattr(reader, 'at_eof', None)
+                    if callable(at_eof):
+                        try:
+                            if at_eof():
+                                return False
+                        except Exception:
+                            return False
+                    return True
+
+                # Keep a pool if at least one session is genuinely usable.
+                # A stale pool must be removed before scheduling a replacement.
+                pool_healthy = bool(pool and sessions and any(
+                    _session_healthy(session) for session in sessions))
+                if pool and not pool_healthy:
+                    try:
+                        await self._close_pool_async(host)
+                    except Exception as e:
+                        log.warning(f'HEALTH stale pool close failed {host}: {e!r}')
+                        return
+                if not pool_healthy:
+                    self._schedule_restore(host)
             return
         h['fails'] += 1
         h['reason'] = err
@@ -1276,6 +1468,12 @@ class ConnectionManager:
             h.update(dead=True, since=_monotime.time())
             log.warning(f'HEALTH {label} ({host}) DEAD: {err}')
             self._health_alert(f'🔴 {label} ({host}) недоступен: {err}')
+            sio = getattr(self, '_sio', None)
+            if sio:
+                sio.emit('health_update', {
+                    'host': host, 'state': 'dead', 'label': label,
+                    'reason': str(err)[:160],
+                }, to='operators')
             for x in ts:
                 try:
                     if x.get('kind') == 'bras':
@@ -1303,23 +1501,79 @@ class ConnectionManager:
                                             'scroll 512' if c['prompt'] == '>' else 'terminal length 0')
             finally:
                 self._restoring.discard(host)
-        self._submit_bg(restore())
+        self._submit_bg(lambda: restore())
 
     def reset_olt_pool(self, host: str, *, restore=False) -> None:
         async def _reset():
-            await self._close_pool_async(host)
-            if restore:
-                self._schedule_restore(host)
-        self._submit_bg(_reset())
+            if self._reset_states.get(host) in ('closing', 'connecting'):
+                return
+            self._reset_states[host] = 'closing'
+            try:
+                await self._close_pool_async(host)
+                if restore:
+                    self._reset_states[host] = 'connecting'
+                    from db import load_settings
+                    from olt_driver import get_olt_config
+                    row = next((o for o in load_settings().get('olts', []) if o.get('host') == host), None)
+                    if row is None:
+                        raise ValueError('OLT removed')
+                    err = await self._health_probe(host)
+                    if err:
+                        raise OltUnreachable(err)
+                    _mark_up(host)
+                    c = get_olt_config(row['name'])
+                    pool = await self._ensure_pool(host, c['username'], c['password'],
+                        c['username_prompt'], c['password_prompt'], c['prompt'],
+                        'scroll 512' if c['prompt'] == '>' else 'terminal length 0')
+                    self._reset_states[host] = 'ready' if all(x.connected for x in pool.sessions) else 'partial'
+                else:
+                    self._reset_states[host] = 'closed'
+            except Exception:
+                self._reset_states[host] = 'error'
+                raise
+        if hasattr(self, "_telnet_reads"):
+            self._telnet_reads.invalidate(host)
+        self._submit_bg(lambda: _reset())
 
     async def _olt_run_async(self, host: str, user: str, pw: str,
                               commands: list, timeout: float = 30,
                               username_prompt: str = 'Username:',
                               password_prompt: str = 'Password:',
-                              shell_prompt: str = '#', *, checked: bool = False) -> list[str]:
+                              shell_prompt: str = '#', *, checked: bool = False,
+                              priority: Priority = Priority.BACKGROUND) -> list[str]:
+        """Schedule one OLT operation through the host's bounded priority queue.
+
+        Public synchronous APIs select INTERACTIVE/WRITE. Internal monitoring
+        jobs default to BACKGROUND. The pool instance is captured before enqueue
+        so a reset cannot redirect an old queued job into a new pool generation.
+        """
+        term_cmd = 'scroll 512' if shell_prompt == '>' else 'terminal length 0'
+        pool = await self._ensure_pool(
+            host, user, pw, username_prompt, password_prompt, shell_prompt, term_cmd)
+        queue = self._olt_queues.get(host)
+        if queue is None:
+            # Compatibility for partially constructed managers in tests/recovery.
+            queue = self._olt_queues[host] = OltPriorityQueue(
+                concurrency=len(pool.sessions), max_pending=64, aging_seconds=5.0)
+
+        async def run_on_captured_pool():
+            return await self._olt_run_on_pool_async(
+                host, user, pw, commands, timeout, username_prompt,
+                password_prompt, shell_prompt, checked=checked, _pool=pool)
+
+        wait_timeout = max(30.0, min(120.0, timeout * max(len(commands), 1) + 30.0))
+        return await queue.submit(run_on_captured_pool, priority=priority,
+                                  wait_timeout=wait_timeout)
+
+    async def _olt_run_on_pool_async(self, host: str, user: str, pw: str,
+                              commands: list, timeout: float = 30,
+                              username_prompt: str = 'Username:',
+                              password_prompt: str = 'Password:',
+                              shell_prompt: str = '#', *, checked: bool = False,
+                              _pool: OltPool | None = None) -> list[str]:
         term_cmd = 'scroll 512' if shell_prompt == '>' \
                    else 'terminal length 0'
-        pool = await self._ensure_pool(
+        pool = _pool or await self._ensure_pool(
             host, user, pw, username_prompt, password_prompt, shell_prompt, term_cmd)
         # ZTE C620 uses gpon_onu-X/X/X:Y — app works in C320 form (gpon-onu_X/X/X:Y)
         from olt_driver import (host_is_c620, host_vendor_community,
@@ -1372,11 +1626,200 @@ class ConnectionManager:
         for c in commands:          # до подключения: ни одна команда не должна нести CR/LF/NUL
             assert_safe_cmd(c)
         total_t = timeout * max(len(commands), 1) + 30
-        return self._submit(
-            self._olt_run_async(host, user, pw, commands, timeout,
-                                username_prompt, password_prompt, shell_prompt, checked=checked),
-            timeout=total_t,
-        )
+        def execute():
+            return self._submit(
+                self._olt_run_async(host, user, pw, commands, timeout,
+                                    username_prompt, password_prompt, shell_prompt,
+                                    checked=checked, priority=Priority.INTERACTIVE),
+                timeout=total_t,
+            )
+        reads = getattr(self, '_telnet_reads', None)
+        if reads is None:
+            return execute()
+        if optical_read(commands, shell_prompt, checked):
+            from parsers import parse_signals
+            key = (host, user, sha256(pw.encode()).digest(), tuple(commands), timeout,
+                   username_prompt, password_prompt, shell_prompt)
+            def valid(result):
+                return (len(result) == 1 and isinstance(result[0], str)
+                        and not result[0].startswith('ERROR:') and bool(parse_signals(result[0])))
+            return reads.read(key, execute, valid, lambda: not host_is_down(host)
+                              and self._reset_states.get(host) not in ('closing', 'connecting'))
+        # Unclassified commands may mutate equipment; never coalesce or cache.
+        with reads.barrier(host):
+            return execute()
+
+    def telnet_read_stats(self):
+        return self._telnet_reads.snapshot()
+
+    async def _status_snapshot_async(self) -> dict:
+        pools = {}
+        for host, pool in self._olt_pools.items():
+            sessions = getattr(pool, 'sessions', []) or []
+            pools[host] = {
+                'sessions_total': len(sessions),
+                'sessions_connected': sum(1 for session in sessions if getattr(session, 'connected', False)),
+                'queue': (self._olt_queues[host].stats()
+                          if host in self._olt_queues else None),
+                'reset_state': self._reset_states.get(host, 'ready'),
+            }
+        return {
+            'manager': 'ConnectionManager',
+            'olt_pool_count': len(self._olt_pools),
+            'bras_count': len(self._bras),
+            'pools': pools,
+            'telnet_read_cache': self._telnet_reads.snapshot(),
+        }
+
+    def status_snapshot(self) -> dict:
+        """Return a JSON-safe, read-only snapshot for local service supervision."""
+        return self._submit(self._status_snapshot_async(), timeout=10)
+
+    async def _shutdown_async(self) -> None:
+        # Stop and await periodic/background producers before closing equipment
+        # sessions. This avoids orphaned coroutines during event-loop shutdown.
+        tasks = list(getattr(self, '_bg_tasks', ()))
+        current = asyncio.current_task()
+        tasks = [task for task in tasks if task is not current and not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self.stop_oxidized_timer()
+        timer = getattr(self, '_rogue_timer', None)
+        if timer:
+            timer.cancel()
+            self._rogue_timer = None
+        failures = []
+        for host in list(self._olt_pools):
+            try:
+                await self._close_pool_async(host)
+            except Exception as exc:
+                failures.append(f"OLT pool {host}: {type(exc).__name__}")
+                log.exception('OLT pool shutdown error for %s: %r', host, exc)
+        for key, client in list(self._bras.items()):
+            try:
+                await client.disconnect()
+                self._bras.pop(key, None)
+            except Exception as exc:
+                failures.append(f"BRAS {key}: {type(exc).__name__}")
+                log.warning('BRAS shutdown error for %s: %r', key, exc)
+        if failures:
+            # Keep failed resources registered so a later shutdown() retry can
+            # attempt cleanup again; never report STOPPED while they remain.
+            raise RuntimeError("resource cleanup incomplete: " + "; ".join(failures))
+
+        # Close the service-owned Redis event relay only after all producers and
+        # equipment resources have stopped. The same object may be exposed via
+        # both _sio and _rpc_event_relay; close it exactly once.
+        try:
+            from olt_redis_events import RedisStreamEventRelay
+            relays = []
+            for relay in (getattr(self, "_sio", None),
+                          getattr(self, "_rpc_event_relay", None)):
+                if isinstance(relay, RedisStreamEventRelay) and all(
+                        relay is not existing for existing in relays):
+                    relays.append(relay)
+            for relay in relays:
+                relay.close()
+        except Exception:
+            log.exception("Redis event relay shutdown failed")
+            raise
+
+    def _cancel_and_join_timer(self, timer, deadline: float) -> None:
+        if timer is None:
+            return
+        timer.cancel()
+        if timer is threading.current_thread():
+            return
+        remaining = max(0.0, deadline - _monotime.monotonic())
+        timer.join(remaining)
+        if timer.is_alive():
+            raise TimeoutError("background timer callback did not stop")
+
+    def shutdown(self, timeout: float = 30) -> None:
+        """Stop admission, drain submissions, then release manager resources.
+
+        A timeout leaves the manager in STOPPING with its event loop alive so a
+        later shutdown() call can continue safely. The loop is never force-stopped
+        while admitted work or resource cleanup is still running.
+        """
+        timeout = max(0.0, float(timeout))
+        deadline = _monotime.monotonic() + timeout
+        lock_timeout = max(0.0, deadline - _monotime.monotonic())
+        if not self._shutdown_call_lock.acquire(timeout=lock_timeout):
+            raise TimeoutError("another ConnectionManager shutdown is in progress")
+        try:
+            with self._lifecycle_condition:
+                if self._lifecycle_state == "STOPPED":
+                    return
+                if self._lifecycle_state == "RUNNING":
+                    self._lifecycle_state = "STOPPING"
+                    self._bg_accepting = False
+                self._lifecycle_condition.notify_all()
+
+            # Stop and join timer producers before waiting for admitted submissions.
+            with self._oxidized_timer_lock:
+                oxidized_timer = self._oxidized_timer
+            self._cancel_and_join_timer(oxidized_timer, deadline)
+            with self._oxidized_timer_lock:
+                if self._oxidized_timer is oxidized_timer:
+                    self._oxidized_timer = None
+            rogue_timer = getattr(self, "_rogue_timer", None)
+            self._cancel_and_join_timer(rogue_timer, deadline)
+            if self._rogue_timer is rogue_timer:
+                self._rogue_timer = None
+
+            with self._lifecycle_condition:
+                while self._active_submissions:
+                    remaining = deadline - _monotime.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"{self._active_submissions} ConnectionManager operation(s) "
+                            "still active during shutdown")
+                    self._lifecycle_condition.wait(remaining)
+
+            if not getattr(self, "_thread", None) or not self._thread.is_alive():
+                with self._lifecycle_condition:
+                    self._lifecycle_state = "STOPPED"
+                    self._shutdown_complete.set()
+                    self._lifecycle_condition.notify_all()
+                return
+
+            # Create exactly one cleanup future. If a caller times out waiting,
+            # the coroutine remains tracked and a later shutdown resumes waiting.
+            if self._shutdown_future is None:
+                self._shutdown_future = asyncio.run_coroutine_threadsafe(
+                    self._shutdown_async(), self._loop)
+            remaining = deadline - _monotime.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("shutdown deadline expired before resource cleanup")
+            try:
+                self._shutdown_future.result(remaining)
+            except TimeoutError:
+                if self._shutdown_future.done():
+                    self._shutdown_future = None
+                    raise
+                raise TimeoutError("ConnectionManager resource cleanup timed out")
+            except Exception:
+                if self._shutdown_future.done():
+                    self._shutdown_future = None
+                raise
+
+            self._loop.call_soon_threadsafe(self._loop.stop)
+            remaining = max(0.0, deadline - _monotime.monotonic())
+            self._thread.join(remaining)
+            if self._thread.is_alive():
+                raise TimeoutError("ConnectionManager event loop did not stop")
+            if not self._loop.is_closed():
+                self._loop.close()
+
+            with self._lifecycle_condition:
+                self._lifecycle_state = "STOPPED"
+                self._shutdown_complete.set()
+                self._lifecycle_condition.notify_all()
+        finally:
+            self._shutdown_call_lock.release()
 
     def olt_run_write(self, host: str, user: str, pw: str,
                       commands: list, timeout: float = 30,
@@ -1388,27 +1831,55 @@ class ConnectionManager:
             raise TimeoutError(f'OLT {host} заблокирован другой операцией записи (timeout 120s)')
         try:
             log.info(f'OLT {host} write lock acquired')
-            return self.olt_run(host, user, pw, commands, timeout,
-                                username_prompt, password_prompt, shell_prompt, checked=checked)
+            for c in commands:
+                assert_safe_cmd(c)
+            reads = getattr(self, "_telnet_reads", None)
+            with reads.barrier(host) if reads is not None else nullcontext():
+                return self._submit(
+                    self._olt_run_async(host, user, pw, commands, timeout,
+                                        username_prompt, password_prompt, shell_prompt,
+                                        checked=checked, priority=Priority.WRITE),
+                    timeout=timeout * max(len(commands), 1) + 30)
         finally:
             lock.release()
             log.info(f'OLT {host} write lock released')
 
     async def _close_pool_async(self, host: str) -> None:
-        async with self._pool_locks.setdefault(host, asyncio.Lock()):
-            pool = self._olt_pools.get(host)
-            if pool:
-                await pool.stop()
-                self._olt_pools.pop(host, None)
-                log.info(f'OLT pool {host} closed')
+        reads = getattr(self, "_telnet_reads", None)
+        with reads.barrier(host) if reads is not None else nullcontext():
+            locks = getattr(self, '_pool_locks', None)
+            if locks is None:
+                locks = self._pool_locks = {}
+            async with locks.setdefault(host, asyncio.Lock()):
+                queues = getattr(self, '_olt_queues', None)
+                if queues is None:
+                    queues = self._olt_queues = {}
+                queue = queues.get(host)
+                if queue:
+                    queue.close()  # reject/invalidate pending jobs; running jobs drain
+                    await queue.drain()
+                pool = self._olt_pools.get(host)
+                if pool:
+                    await pool.stop()
+                    self._olt_pools.pop(host, None)
+                    log.info(f'OLT pool {host} closed')
+                queues.pop(host, None)
+
+    def close_pool_sync(self, host: str, timeout: float = 120) -> None:
+        """Close one OLT pool and drain its queue before returning."""
+        if hasattr(self, "_telnet_reads"):
+            self._telnet_reads.invalidate(host)
+        self._submit(self._close_pool_async(host), timeout=timeout)
 
     def close_olt_pool(self, host: str) -> None:
-        self._submit_bg(self._close_pool_async(host))
+        if hasattr(self, "_telnet_reads"):
+            self._telnet_reads.invalidate(host)
+        self._submit_bg(lambda: self._close_pool_async(host))
 
     def close_removed_olt_pools(self, current_hosts: list[str]) -> None:
         for host in list(self._olt_pools.keys()):
             if host not in current_hosts:
-                self._submit_bg(self._close_pool_async(host))
+                self.close_olt_pool(host)
                 log.info(f'OLT pool {host} removed (not in settings)')
 
     def warm_olt_pool(self, olt_cfgs: list) -> None:
@@ -1424,7 +1895,7 @@ class ConnectionManager:
                         cfg['prompt'], term)
                 except Exception as e:
                     log.warning(f'warm_olt_pool {cfg["host"]}: {e}')
-        self._submit_bg(_warm())
+        self._submit_bg(lambda: _warm())
 
     # ── Rogue ONU ─────────────────────────────────────────────────────────────
 
@@ -1456,10 +1927,10 @@ class ConnectionManager:
             checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
             sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
             total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
-            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total}, to='operators')
 
     def check_rogue(self, olts: list, creds: dict) -> None:
-        self._submit_bg(self._rogue_all_async(olts, creds))
+        self._submit_bg(lambda: self._rogue_all_async(olts, creds))
 
     async def _rogue_tasks_async(self, olt_tasks: list) -> None:
         async def one(t: dict):
@@ -1490,10 +1961,10 @@ class ConnectionManager:
             checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
             sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
             total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
-            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total}, to='operators')
 
     def check_rogue_tasks(self, olt_tasks: list) -> None:
-        self._submit_bg(self._rogue_tasks_async(olt_tasks))
+        self._submit_bg(lambda: self._rogue_tasks_async(olt_tasks))
 
     async def _uncfg_tasks_async(self, olt_tasks: list) -> None:
         async def one(t: dict):
@@ -1564,7 +2035,7 @@ class ConnectionManager:
                         'checked_at': utcnow().isoformat(),
                         'source': source, 'host': t.get('host', ''),
                     }
-                _uncfg_cache_save(t['name'], [])
+                # A failed scan is not evidence that previously seen ONUs disappeared.
                 return
 
             with self._rogue_lock:
@@ -1575,6 +2046,10 @@ class ConnectionManager:
                              if k != t['name'] and v.get('host') == host]
                     for k in stale:
                         del self._rogue[k]
+                from uncfg_events import UncfgEvents
+                if not hasattr(self, '_uncfg_events'):
+                    self._uncfg_events = UncfgEvents()
+                self._uncfg_events.update(host or t['name'], onus)
                 self._rogue[t['name']] = {
                     'rogues':     onus,
                     'checked_at': utcnow().isoformat(),
@@ -1587,6 +2062,8 @@ class ConnectionManager:
         # forget OLTs that are no longer configured (renamed / removed / alias of the same host)
         names = {t['name'] for t in olt_tasks}
         with self._rogue_lock:
+            if hasattr(self, '_uncfg_events'):
+                self._uncfg_events.retain({t.get('host') or t['name'] for t in olt_tasks})
             for k_ in [k_ for k_ in self._rogue if k_ not in names]:
                 del self._rogue[k_]
         if self._sio:
@@ -1594,7 +2071,7 @@ class ConnectionManager:
             checked = {k: v for k, v in raw.items() if 'checked_at' in v or 'error' in v}
             sorted_r = dict(sorted(checked.items(), key=lambda x: (-len(x[1].get('rogues',[])), x[0])))
             total = sum(len(v.get('rogues',[])) for v in sorted_r.values())
-            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total})
+            self._sio.emit('rogue_update', {'results': sorted_r, 'total': total}, to='operators')
 
     async def _uncfg_verify_cli(self, t: dict, onus: list) -> list:
         """Drop SNMP entries that the OLT CLI no longer lists. If the CLI answer
@@ -1629,7 +2106,7 @@ class ConnectionManager:
             return onus
 
     def check_uncfg_tasks(self, olt_tasks: list) -> None:
-        self._submit_bg(self._uncfg_tasks_async(olt_tasks))
+        self._submit_bg(lambda: self._uncfg_tasks_async(olt_tasks))
 
     def get_rogue(self) -> dict:
         with self._rogue_lock:
@@ -1681,6 +2158,9 @@ class ConnectionManager:
             log.debug(f'uncfg cache load error: {e}')
 
     def start_rogue_timer(self, interval: int) -> None:
+        with self._lifecycle_condition:
+            if self._lifecycle_state != "RUNNING":
+                return
         self.load_uncfg_cache()
         self.stop_rogue_timer()
         from db import load_settings
@@ -1713,16 +2193,27 @@ class ConnectionManager:
             return tasks
 
         def tick():
+            with self._lifecycle_condition:
+                if self._lifecycle_state != "RUNNING" or not self._bg_accepting:
+                    self._rogue_timer = None
+                    return
             tasks = _build_tasks()
             if tasks:
                 self.check_uncfg_tasks(tasks)
-            self._rogue_timer = threading.Timer(interval, tick)
+            with self._lifecycle_condition:
+                if self._lifecycle_state != "RUNNING" or not self._bg_accepting:
+                    self._rogue_timer = None
+                    return
+                self._rogue_timer = threading.Timer(interval, tick)
+                self._rogue_timer.daemon = True
+                self._rogue_timer.start()
+
+        with self._lifecycle_condition:
+            if self._lifecycle_state != "RUNNING" or not self._bg_accepting:
+                return
+            self._rogue_timer = threading.Timer(5, tick)
             self._rogue_timer.daemon = True
             self._rogue_timer.start()
-
-        self._rogue_timer = threading.Timer(5, tick)
-        self._rogue_timer.daemon = True
-        self._rogue_timer.start()
 
     def stop_rogue_timer(self) -> None:
         if self._rogue_timer:
@@ -1732,24 +2223,36 @@ class ConnectionManager:
     # ── Oxidized auto-sync timer ──────────────────────────────────────────────
 
     def start_oxidized_timer(self, interval: int) -> None:
+        with self._lifecycle_condition:
+            if self._lifecycle_state != "RUNNING":
+                return
         self.stop_oxidized_timer()
 
         def tick():
+            with self._lifecycle_condition:
+                if self._lifecycle_state != "RUNNING" or not self._bg_accepting:
+                    return
             try:
                 from routes.oxidized import _do_sync
                 _do_sync(force=False)
                 log.info('Oxidized auto-sync completed')
             except Exception as e:
                 log.warning(f'Oxidized auto-sync error: {e}')
+            with self._lifecycle_condition:
+                if self._lifecycle_state != "RUNNING" or not self._bg_accepting:
+                    return
+                with self._oxidized_timer_lock:
+                    self._oxidized_timer = threading.Timer(interval, tick)
+                    self._oxidized_timer.daemon = True
+                    self._oxidized_timer.start()
+
+        with self._lifecycle_condition:
+            if self._lifecycle_state != "RUNNING" or not self._bg_accepting:
+                return
             with self._oxidized_timer_lock:
                 self._oxidized_timer = threading.Timer(interval, tick)
                 self._oxidized_timer.daemon = True
                 self._oxidized_timer.start()
-
-        with self._oxidized_timer_lock:
-            self._oxidized_timer = threading.Timer(interval, tick)
-            self._oxidized_timer.daemon = True
-            self._oxidized_timer.start()
 
     def stop_oxidized_timer(self) -> None:
         with self._oxidized_timer_lock:

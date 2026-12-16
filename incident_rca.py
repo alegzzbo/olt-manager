@@ -35,7 +35,19 @@ def _alive(ip: str) -> bool | None:
     v = _alive_cache.get(ip)
     if v and time.monotonic() - v[0] < 60:
         return v[1]
-    r = I.host_alive(ip)
+    from olt_service_ownership import flask_owns_olt_connections
+    if flask_owns_olt_connections():
+        r = I.host_alive(ip)
+    else:
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter().incidents_host_alive(ip)
+            r = bool(result.get("alive"))
+        except Exception as exc:
+            # Unknown is not down: an RPC outage must not manufacture a
+            # topology-wide outage or trigger a false RCA master incident.
+            log.warning("RCA reachability RPC unavailable for %s: %s", ip, exc)
+            r = None
     _alive_cache[ip] = (time.monotonic(), r)
     return r
 

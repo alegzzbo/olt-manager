@@ -111,7 +111,7 @@ class CopyVlanTests(unittest.TestCase):
             patch('routes.copy_onu.get_olt_config', return_value=config),
             patch('routes.copy_onu.olt_run', side_effect=make_olt_run(self)),
             patch('routes.copy_onu.olt_run_write') as write,
-            patch('connection_manager.cm._submit_bg', side_effect=asyncio.run),
+            patch('connection_manager.cm._submit_bg', side_effect=lambda fn: asyncio.run(fn())),
             patch('routes.copy_onu.db_conn', return_value=nullcontext(None)),
             patch('routes.copy_onu.execute') as insert,
             patch('routes.copy_onu.audit'),
@@ -171,12 +171,12 @@ class CopyWriteTests(unittest.TestCase):
             self.assertEqual(self.state_reads, 1)
             self.assertEqual(self.post(target_port='gpon-olt_1/1/2').status_code, 200)
             for job in jobs:
-                asyncio.run(job)
+                asyncio.run(job())
             jobs.clear()
             self.state = ['gpon-onu_1/1/1:1 enable enable working 1(GPON)']
             second = self.post()
             self.assertEqual(second.json['assigned'][0]['new_port'], 'gpon-onu_1/1/1:2')
-            asyncio.run(jobs.pop())
+            asyncio.run(jobs.pop()())
         self.assertEqual(self.insert.call_count, 3)
 
     def test_unreadable_state_aborts_before_writing_and_releases_port(self):
@@ -203,7 +203,7 @@ class CopyWriteTests(unittest.TestCase):
                     self.assertTrue(checked)
                     return asyncio.run(pool.run_commands(commands, '#', timeout, checked=checked))
 
-                with (patch('connection_manager.cm._submit_bg', side_effect=asyncio.run),
+                with (patch('connection_manager.cm._submit_bg', side_effect=lambda fn: asyncio.run(fn())),
                       patch('routes.copy_onu.olt_run_write', side_effect=send_batch)):
                     self.assertEqual(self.post().status_code, 200)  # task accepted
                 self.assertEqual(session.send.await_args.args[0], failed_command)

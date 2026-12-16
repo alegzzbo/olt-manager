@@ -165,6 +165,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     sock.on('disconnect', (reason) => {
       document.getElementById('srv-dot').style.background = 'var(--warn)';
       document.getElementById('srv-txt').textContent = 'Reconnecting...';
+      if (reason === 'io server disconnect') window.location.reload();
     });
 
     sock.on('connect_error', () => {
@@ -3345,7 +3346,10 @@ async function copyWrite(){
     setBtnLoad('btn-cp-write',true,'📤 Записать');
     termClear('cp-term');
     termPrint('cp-term',`⏳ Запуск переноса ${sel.length} ONU...`);
-    const d=await POST('/copy/write',{olt,target_port:port,onus:sel,operator:op,notes,vlan_rules});
+    const operation_id = window.crypto?.randomUUID
+      ? window.crypto.randomUUID()
+      : `copy-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const d=await POST('/copy/write',{olt,target_port:port,onus:sel,operator:op,notes,vlan_rules,operation_id});
     if(d.error){ termPrint('cp-term','❌ '+d.error,'te'); toast('Ошибка: '+d.error,'err'); return; }
     const task_id = d.task_id;
     // Listen for progress via Socket.IO
@@ -3402,7 +3406,7 @@ async function rogueLoad(){
     const d=await GET('/rogue/status');
     _notifyNewUncfg(d.results);
     renderRogue(d.results, d.total);
-  }catch(e){}
+  }catch(e){ console.warn('Uncfg poll failed', e); }
 }
 
 // Poll uncfg status periodically as fallback if SocketIO not firing
@@ -5827,43 +5831,46 @@ async function oxdSyncIPs() {
 // UNCFG ONU NOTIFICATION
 // ════════════════════════════════════
 
-// Track previously seen uncfg SNs to detect new ones
-const _seenUncfg = new Map();
-try {
-  for (const [host, sns] of JSON.parse(localStorage.getItem('uncfg_seen_v2') || '[]'))
-    _seenUncfg.set(host, new Set(sns));
-} catch(e) {}
-
-function _notifyNewUncfg(results) {
+// Server occurrence IDs are shared by polling and Socket.IO.
+// Web Locks serializes delivery across tabs of the same origin.
+async function _notifyNewUncfg(results) {
   if (!results || typeof results !== 'object') return;
-  const notifyEnabled = _uncfgNotifyOn();
-  const newOnus = [];
-  for (const [olt, data] of Object.entries(results)) {
-    if (!data || data.error || !Array.isArray(data.rogues)) continue;
-    const host = data.host || olt;
-    const prev = _seenUncfg.get(host);
-    const current = new Set();
-    for (const r of data.rogues) {
-      const sn = String(r.sn || '').trim().toUpperCase();
-      if (!sn || current.has(sn)) continue;
-      current.add(sn);
-      if (notifyEnabled && prev && !prev.has(sn)) newOnus.push({olt, ...r});
-    }
-    _seenUncfg.set(host, current);
-  }
-  try { localStorage.setItem('uncfg_seen_v2', JSON.stringify([..._seenUncfg].map(([h,v]) => [h,[...v]]))); } catch(e) {}
-  if (!notifyEnabled || !newOnus.length) return;
-
-  const msg = newOnus.length === 1
-    ? `📡 Незарег. ONU: ${newOnus[0].sn} на ${newOnus[0].olt}`
-    : `📡 Новых незарег. ONU: ${newOnus.length}`;
-
-  toast(msg, 'warn');
-
-  _bn('OLT Manager — Unconfigured ONU',
-      newOnus.map(o => `${o.olt}: ${o.sn} (${o.port||'—'})`).join('\n'),
-      {tag: 'uncfg', onclick: () => nav('rogue', document.querySelector("[onclick*=\"nav('rogue'\"]"))});
+  const key = 'uncfg_events_v3:' + (S.user || '');
+  const deliver = () => {
+    try {
+      const now = Date.now();
+      const seen = new Map(JSON.parse(localStorage.getItem(key) || '[]')
+        .filter(([, ts]) => now - ts < 7 * 86400000));
+      const fresh = new Map();
+      for (const [olt, data] of Object.entries(results)) {
+        if (!data || data.error || !Array.isArray(data.rogues)) continue;
+        for (const r of data.rogues) {
+          if (r.event_id && seen.has(r.event_id)) seen.set(r.event_id, now);
+          else if (r.event_id) fresh.set(r.event_id, {olt, ...r});
+        }
+      }
+      if (!fresh.size) { localStorage.setItem(key, JSON.stringify([...seen].slice(-10000))); return; }
+      const rows = [...fresh.values()];
+      if (_uncfgNotifyOn()) {
+        const delivered = _bn('OLT Manager — Unconfigured ONU',
+          rows.map(o => `${o.olt}: ${o.sn} (${o.port || '—'})`).join('\n'),
+          {tag: 'uncfg-' + rows[0].event_id, onclick: () => nav('rogue', document.querySelector("[onclick*=\"nav('rogue'\"]"))});
+        if (!delivered) return;
+        toast(`📡 Новых незарег. ONU: ${rows.length}`, 'warn');
+      }
+      for (const id of fresh.keys()) seen.set(id, now);
+      localStorage.setItem(key, JSON.stringify([...seen].slice(-10000)));
+    } catch (e) { console.warn('Uncfg notification failed', e); }
+  };
+  if (navigator.locks) {
+    try { await navigator.locks.request(key, deliver); }
+    catch (e) { console.warn('Uncfg notification lock failed', e); }
+  } else deliver(); // best effort on browsers without Web Locks
 }
+
+window.addEventListener('storage', e => {
+  if (e.key === 'notify_uncfg') _syncNotifyChecks();
+});
 
 // ════════════════════════════════════
 // BAD SIGNAL NOTIFICATION
@@ -6905,6 +6912,8 @@ let _monData = null, _monTimer = null;
 const _monDur = s => s == null ? '—' : s < 60 ? s + 'с' : s < 3600 ? Math.floor(s / 60) + 'м' : Math.floor(s / 3600) + 'ч ' + Math.floor(s % 3600 / 60) + 'м';
 
 function _monState(o) {
+  if(o.reset === 'closing') return ['warn', 'Закрытие сессий'];
+  if(o.reset === 'connecting') return ['warn', 'Подключение'];
   if(o.health?.dead) return ['err', 'DEAD ' + _monDur(o.health.dead_s)];
   if(o.tcp_error)    return ['err', 'TCP недоступен'];
   if(o.down_reason)  return ['err', 'Недоступен'];
@@ -7019,7 +7028,7 @@ function monRender() {
     rows += `<tr style="cursor:pointer" title="Открыть диагностику" onclick="monOpenDiag('${EA(o.name || o.host)}')">
       <td><span class="badge ${cls}">${E(t)}</span></td>
       <td>${E(o.name||'')}</td><td class="mono" style="font-size:11px">${E(o.host)}</td><td>${E(o.vendor||'')}</td>
-      <td>${pool.map(x => x.connected ? (x.busy ? '🟡' : '🟢') : '🔴').join(' ') || '—'}</td>
+      <td>${pool.filter(x => x.connected).length}/${o.configured_sessions ?? pool.length} ${pool.map(x => x.connected ? (x.busy ? '🟡' : '🟢') : '🔴').join(' ')}<br><small>Очередь: ${o.waiting ?? 0}</small></td>
       <td class="mono" style="font-size:11px">${E(idleStr)}</td>
       <td class="mono" style="font-size:11px">${E(lastStr)}</td>
       <td style="font-size:11px;color:var(--txt3);white-space:normal">${E(errs.join('; '))}</td>
@@ -7066,7 +7075,7 @@ function monOpenDiag(name) {
 
 async function monReset(host) {
   if(!confirm('Сбросить пул ' + host + '?')) return;
-  try { await POST('/monitor/reset-olt', {host}); toast('Пул сброшен', 'ok'); setTimeout(monLoad, 1500); }
+  try { await POST('/monitor/reset-olt', {host}); toast('Сброс запущен; состояние в таблице', 'ok'); setTimeout(monLoad, 1500); }
   catch(e) { toast(e.message, 'err'); }
 }
 

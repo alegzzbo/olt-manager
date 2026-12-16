@@ -1,0 +1,32 @@
+[Unit]
+Description=OLT Manager Redis Streams to Socket.IO bridge
+After=network-online.target redis-server.service
+Wants=network-online.target
+Requires=redis-server.service
+
+[Service]
+Type=simple
+User=olt-man
+Group=olt-man
+WorkingDirectory=/opt/olt-man
+EnvironmentFile=/opt/olt-man/.env
+ExecStart=/opt/olt-man/venv/bin/python -m olt_event_bridge
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=olt-event-bridge
+
+[Install]
+WantedBy=multi-user.target

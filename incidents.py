@@ -559,6 +559,8 @@ def _emit_update(iid: int, **kw) -> None:
 # ─── ДОСТУПНОСТЬ УЗЛА ────────────────────────────────────────────────────────
 
 def host_alive(host: str, ports=(23, 22, 80, 443), timeout: float = 2.0) -> bool:
+    from olt_service_ownership import assert_flask_direct_olt_access_allowed
+    assert_flask_direct_olt_access_allowed()
     """TCP (accept или refused = жив) → ping. Блокирует не дольше ~4с."""
     import asyncio
 
@@ -611,8 +613,24 @@ def summarize_causes(offline: dict, since: str = '', conf: dict | None = None) -
 
 
 def port_offline_summary(olt_cfg: dict, olt_port: str, window_min: int | None = None,
-                         timeout: float = 5.0) -> dict | None:
+                         timeout: float = 5.0, olt_name: str | None = None) -> dict | None:
     """Свод причин отключения ONU на PON-порту. None — SNMP недоступен."""
+    try:
+        from olt_service_ownership import flask_owns_olt_connections
+        service_owned = not flask_owns_olt_connections()
+    except Exception:
+        service_owned = False
+    if service_owned:
+        if not olt_name:
+            return None
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter().incidents_port_offline_summary(
+                olt_name, olt_port, window_min=window_min, timeout=timeout)
+            return result.get('summary')
+        except Exception as e:
+            log.warning(f'incident port summary RPC {olt_name}/{olt_port}: {e}')
+            return None
     comm = olt_cfg.get('community')
     if not comm or olt_cfg.get('vendor', 'zte') not in ('zte', 'zte_c620'):
         return None
@@ -670,22 +688,46 @@ def enrich(iid: int, force: bool = False) -> None:
         ocfg = get_olt_config(olt)
     except ValueError:
         ocfg = None
-    reach = 'unknown_olt' if not ocfg else ('up' if host_alive(ocfg['host']) else 'down')
-
     snmp = None
-    if reach == 'up' and ocfg.get('community'):
-        try:
-            snmp = _snmp_summary(inc, ocfg, c)
-        except Exception as e:
-            log.warning(f'snmp summary #{iid}: {e}')
-
     err, term, dg_syslog = '', None, 0
+    service_owned = False
+    try:
+        from olt_service_ownership import flask_owns_olt_connections
+        service_owned = not flask_owns_olt_connections()
+    except Exception:
+        service_owned = False
+
+    if service_owned:
+        # In service-owner mode Flask must not probe the OLT or issue SNMP.
+        # A failed RPC is fail-closed: do not fall back to local SNMP.
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter().incidents_olt_enrichment(
+                olt, json.loads(inc['affected_ports'] or '[]'),
+                window_min=c['window_min'], started_at=inc['started_at'], timeout=2.0)
+            reach = result.get('reach', 'unknown_service')
+            snmp = result.get('snmp')
+            if result.get('snmp_error'):
+                log.warning(f'service SNMP summary #{iid}: {result["snmp_error"]}')
+        except Exception as e:
+            reach = 'unknown_service'
+            err = f'Connection Service: {e}'[:250]
+            log.warning(f'incident OLT enrichment RPC #{iid}: {e}')
+    else:
+        reach = 'unknown_olt' if not ocfg else ('up' if host_alive(ocfg['host']) else 'down')
+        if reach == 'up' and ocfg.get('community'):
+            try:
+                snmp = _snmp_summary(inc, ocfg, c)
+            except Exception as e:
+                log.warning(f'snmp summary #{iid}: {e}')
+
     if enabled(c):
         try:
             term = _enrich_vlogs(inc, ocfg, c)
             dg_syslog = term.pop('_dg', 0)
         except Exception as e:
-            err = f'VictoriaLogs: {e}'[:250]
+            vlogs_error = f'VictoriaLogs: {e}'[:250]
+            err = '; '.join(x for x in (err, vlogs_error) if x)[:250]
             log.warning(f'vlogs enrich #{iid}: {e}')
 
     tag, note = '', ''
@@ -705,6 +747,8 @@ def enrich(iid: int, force: bool = False) -> None:
         note = f'Syslog: {dg_syslog} сообщений DyingGasp с OLT — вероятно, пропало питание'
     elif reach == 'unknown_olt':
         note = f'OLT «{olt}» не найдена в настройках OLTman — проверка доступности невозможна'
+    elif reach == 'unknown_service':
+        note = 'Connection Service недоступен — проверка OLT и SNMP не выполнена'
 
     with db_conn() as cn:
         execute(cn, 'UPDATE incidents SET cause_tag=?, cause_note=?, cause_json=?, term_json=?, '
@@ -836,8 +880,10 @@ def check_recovery(iid: int) -> None:
     if not vl.enabled(c) and not is_sw:
         return
     if not inc['sessions_total'] and vl.enabled(c):
-        enrich(iid, force=True)
+        enrich(iid, force=False)
         inc = _get(iid)
+        if not inc or inc['status'] not in DEDUP:
+            return
     if not inc['sessions_total']:
         if is_sw and _all_resolved(iid):          # нет Radius-данных: закрываем по resolved
             _apply_recovery_status(iid, 100)
@@ -856,11 +902,14 @@ def check_recovery(iid: int) -> None:
     with _lock, db_conn() as cn:
         rows = fetchall(cn, 'SELECT id, skey, stopped_at, recovered FROM incident_sessions '
                             'WHERE incident_id=?', (iid,))
+        updates = []
         for r in rows:
             s = starts.get(r['skey'])
             if s and not r['recovered'] and (not r['stopped_at'] or s['ts'] >= r['stopped_at']):
-                execute(cn, 'UPDATE incident_sessions SET recovered=1, started_at=? WHERE id=?',
-                        (s['ts'], r['id']))
+                updates.append((s['ts'], r['id']))
+        if updates:
+            from db import executemany
+            executemany(cn, 'UPDATE incident_sessions SET recovered=1, started_at=? WHERE id=?', updates)
         tot = fetchone(cn, 'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM incident_sessions '
                            'WHERE incident_id=?', (iid,))
         n, rec = tot['n'] or 0, int(tot['r'] or 0)
@@ -974,29 +1023,58 @@ def _close_expired_incidents() -> None:
 
 # фоновая сверка (Start-алерт может прийти один раз, сессии поднимаются долго)
 _bg_started = False
+_bg_thread: threading.Thread | None = None
+_bg_stop = threading.Event()
+_bg_lock = threading.Lock()
 
 
-def start_background() -> None:
-    global _bg_started
-    if _bg_started:
-        return
-    _bg_started = True
+def start_background() -> bool:
+    """Start periodic incident reconciliation only in the configured owner process."""
+    global _bg_started, _bg_thread
+    from olt_service_ownership import incident_background_owner_allowed
+    if not incident_background_owner_allowed():
+        log.info("incident recheck worker not started in non-owner process")
+        return False
 
-    def loop():
-        while True:
-            time.sleep(max(30, cfg()['recheck_sec']))
-            try:
-                _close_expired_incidents()
-                with db_conn() as cn:
-                    ids = [r['id'] for r in fetchall(
-                        cn, "SELECT id FROM incidents WHERE status IN (?,?,?) AND scope!='rca' "
-                            "AND sessions_total>0", DEDUP)]
-                for i in ids:
-                    _safe(check_recovery)(i)
-            except Exception:
-                log.exception('incident recheck loop')
+    with _bg_lock:
+        if _bg_thread is not None and _bg_thread.is_alive():
+            return True
+        _bg_stop.clear()
 
-    threading.Thread(target=loop, daemon=True, name='inc-recheck').start()
+        def loop():
+            while not _bg_stop.wait(max(30, cfg()['recheck_sec'])):
+                try:
+                    _close_expired_incidents()
+                    with db_conn() as cn:
+                        ids = [r['id'] for r in fetchall(
+                            cn, "SELECT id FROM incidents WHERE status IN (?,?,?) AND scope!='rca' "
+                                "", DEDUP)]
+                    list(_pool.map(_safe(check_recovery), ids))
+                except Exception:
+                    log.exception('incident recheck loop')
+            log.info("incident recheck worker stopped")
+
+        _bg_thread = threading.Thread(target=loop, daemon=True, name='inc-recheck')
+        _bg_thread.start()
+        _bg_started = True
+        return True
+
+
+def stop_background(timeout: float = 10.0) -> bool:
+    """Stop and join the periodic incident worker during owner-process shutdown."""
+    global _bg_started, _bg_thread
+    _bg_stop.set()
+    with _bg_lock:
+        thread = _bg_thread
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(max(0.0, float(timeout)))
+        if thread.is_alive():
+            raise TimeoutError("incident recheck worker did not stop")
+    with _bg_lock:
+        if _bg_thread is thread:
+            _bg_thread = None
+            _bg_started = False
+    return True
 
 
 # ─── УВЕДОМЛЕНИЯ ─────────────────────────────────────────────────────────────
@@ -1005,7 +1083,7 @@ def _emit(event: str, data: dict) -> None:
     try:
         from connection_manager import cm
         if cm._sio:
-            cm._sio.emit(event, data)
+            cm._sio.emit(event, data, to='operators')
     except Exception as e:
         log.debug(f'emit {event}: {e}')
 

@@ -6,6 +6,7 @@ Oxidized integration — /api/oxidized/
 - Cache stored in oxidized_cache table, updated only when OLT config changes
   (uses mtime or md5 hash, same logic as the original oxidized scripts)
 """
+from olt_service_ownership import olt_rpc_route_enabled, flask_owns_olt_connections
 import re
 import hashlib
 import logging
@@ -474,11 +475,14 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
                         if old_ip in ip_map: del ip_map[old_ip]
                         ip_map[ip] = matched_idx
                         log.info(f'Oxidized auto-sync: {olt["name"]} IP {old_ip} → {ip}')
-                        try:
-                            from connection_manager import cm
-                            cm.reset_olt_pool(old_ip)
-                        except Exception as e:
-                            log.warning(f'Oxidized sync: reset pool {old_ip}: {e}')
+                        # Pool lifecycle belongs to the configured owner. Do not
+                        # mutate Flask's local ConnectionManager in service mode.
+                        if flask_owns_olt_connections():
+                            try:
+                                from connection_manager import cm
+                                cm.reset_olt_pool(old_ip)
+                            except Exception as e:
+                                log.warning(f'Oxidized sync: reset pool {old_ip}: {e}')
                         changed = True
             else:
                 if not auto_add_olts or not ip:
@@ -505,6 +509,14 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
             settings['olts'] = olts
             save_settings(settings)
             invalidate_settings_cache()
+            if not flask_owns_olt_connections():
+                # Reconcile the service-owned pools after the shared settings
+                # have been persisted. RPC failure is logged; never use Flask CM.
+                try:
+                    from olt_rpc_adapter import OltReadOnlyRpcAdapter
+                    OltReadOnlyRpcAdapter(timeout=30.0).monitor_reconcile_pools()
+                except Exception as exc:
+                    log.exception("Oxidized auto-sync: service pool reconciliation failed")
             log.info('Oxidized auto-sync: settings saved')
     except Exception as e:
         log.warning(f'Oxidized _sync_olts_from_nodes error: {e}')
@@ -608,6 +620,21 @@ def duplicates():
 @login_required
 def duplicates_check():
     """Poll OLT via SNMP (fallback: telnet) for duplicate ONU states."""
+    import os
+    locations = (request.json or {}).get('locations', [])
+    if olt_rpc_route_enabled("OLT_RPC_OXIDIZED_DUPLICATES_CHECK"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=180.0).oxidized_duplicates_check(locations)
+            if not isinstance(result, dict) or not isinstance(result.get("results"), list):
+                return jsonify({"error": "invalid OLT service response"}), 502
+            return jsonify(result)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception as exc:
+            log.exception("Oxidized duplicate check RPC failed")
+            return jsonify({"error": "OLT service unavailable"}), 503
+
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from collections import defaultdict
     from olt_driver import get_olt_config
@@ -690,6 +717,41 @@ def duplicates_delete():
     Batch delete ONUs grouped by OLT — one write per OLT.
     Body: {items: [{olt_name, onu_iface}, ...]}
     """
+    import os
+    body = request.json or {}
+    rpc_items = body.get('items', [])
+    if not rpc_items and body.get('olt_name'):
+        rpc_items = [{'olt_name': body['olt_name'],
+                      'onu_iface': body.get('onu_iface', '')}]
+    if olt_rpc_route_enabled("OLT_RPC_OXIDIZED_DUPLICATES_DELETE"):
+        try:
+            from olt_rpc_adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=240.0).oxidized_duplicates_delete(rpc_items)
+            if not isinstance(result, dict) or not isinstance(result.get("results"), list):
+                return jsonify({"error": "invalid OLT service response"}), 502
+            # Keep the Oxidized DB cache in Flask; only the service process
+            # performs equipment writes. Delete cache rows only after confirmed
+            # successful OLT deletion results.
+            removed = [(x.get("olt_name"), x.get("onu_iface"))
+                       for x in result["results"]
+                       if x.get("ok") and x.get("olt_name") and x.get("onu_iface")]
+            if removed:
+                try:
+                    with db_conn() as conn:
+                        for olt_name, iface in removed:
+                            execute(conn,
+                                'DELETE FROM oxidized_cache WHERE olt_name=? AND onu_iface=?',
+                                (olt_name, iface))
+                except Exception as cache_exc:
+                    log.warning("Oxidized cache cleanup after RPC delete failed: %s",
+                                type(cache_exc).__name__)
+            return jsonify(result)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception as exc:
+            log.exception("Oxidized duplicate delete RPC failed")
+            return jsonify({"error": "OLT service unavailable"}), 503
+
     from collections import defaultdict
     from concurrent.futures import ThreadPoolExecutor, as_completed
     from olt_driver import olt_run_write, get_olt_config, cmd as vcmd
@@ -1135,9 +1197,21 @@ def sync_ips_from_oxidized():
     if updated:
         save_settings(settings)
         invalidate_settings_cache()
-        from connection_manager import cm
-        for u in updated:
-            cm.reset_olt_pool(u['old_ip'])
+        if not flask_owns_olt_connections():
+            try:
+                from olt_rpc_adapter import OltReadOnlyRpcAdapter
+                OltReadOnlyRpcAdapter(timeout=30.0).monitor_reconcile_pools()
+            except Exception:
+                log.exception("Oxidized IP update: service pool reconciliation failed")
+                return jsonify({
+                    'error': 'OLT service unavailable; settings were saved',
+                    'settings_saved': True,
+                    'updated': updated,
+                }), 503
+        else:
+            from connection_manager import cm
+            for u in updated:
+                cm.reset_olt_pool(u['old_ip'])
 
     return jsonify({'updated': updated, 'skipped': len(skipped),
                     'total_oxd': len(node_info), 'total_olts': len(olts)})
