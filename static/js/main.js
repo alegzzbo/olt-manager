@@ -6893,7 +6893,7 @@ function incRender(){
     return;
   }
   const hdr = _incArchive
-    ? '<tr><th>#</th><th>Объект</th><th>Начало</th><th>Закрыта</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Причина закрытия</th><th>Статус</th><th></th></tr>'
+    ? '<tr><th>#</th><th>Объект</th><th>Начало</th><th>Закрыта / восст.</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Причина закрытия</th><th>Статус</th><th></th></tr>'
     : '<tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th><th></th></tr>';
   const closeCell = i => {
     const reason = (i.close_reason || '').trim();
@@ -6977,8 +6977,9 @@ async function incOpen(id){
   const snmp = i.cause ? Object.entries(i.cause.causes).map(([k,v])=>k+': '+v).join(', ') : '';
   const term = i.terminate ? Object.entries(i.terminate).map(([k,v])=>k+': '+v).join(', ') : '';
   const ev = i.rca?.evidence;
+  const closedLabel = i.status === 'recovered' ? 'Восстановлена' : 'Закрыта';
   const closedInfo = i.closed_at
-    ? `Закрыта: <b>${E(i.closed_at)}</b>` +
+    ? `${closedLabel}: <b>${E(i.closed_at)}</b>` +
       (i.closed_by ? ` (${E(i.closed_by)})` : '') +
       (i.close_reason ? ` · <b>Причина закрытия:</b> ${E(i.close_reason)}` : '')
     : '';
@@ -6996,7 +6997,7 @@ async function incOpen(id){
     </div>
     <div style="margin-top:8px;display:flex;gap:8px">
       <button class="btn bg bsm" onclick="incDiag(${i.id})">🔍 Диагностика</button>
-      ${['active','partial','merged'].includes(i.status) ? `<button class="btn bg bsm" onclick="incRefresh(${i.id})">🔄 Обновить данные</button>` : ''}
+      ${['active','partial','merged','recovered'].includes(i.status) ? `<button class="btn bg bsm" onclick="incRefresh(${i.id})">🔄 Обновить данные</button>` : ''}
       ${['active','partial'].includes(i.status) ? `<button class="btn be bsm" onclick="incClose(${i.id})">Закрыть аварию</button>` : ''}
     </div>
     ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}

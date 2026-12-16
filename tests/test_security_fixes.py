@@ -579,6 +579,15 @@ class AuditFixesTests(unittest.TestCase):
             r_miss = client.get('/api/esb/search?q=missing_user&force=1')
         self.assertEqual(r_miss.status_code, 200)
         self.assertFalse(r_miss.json['found'])
+        self.assertIn('нет записи', r_miss.json['hint'])
+        self.assertNotIn('доступность ESB', r_miss.json['hint'])
+        with patch('routes.esb._get_esb_token', return_value='tok'), \
+             patch('routes.esb.safe_urlopen', side_effect=AssertionError('should hit neg cache')):
+            r_neg_cached = client.get('/api/esb/search?q=missing_user')
+        self.assertEqual(r_neg_cached.status_code, 200)
+        self.assertFalse(r_neg_cached.json['found'])
+        self.assertTrue(r_neg_cached.json['cached'])
+        self.assertIn('Повторить без кэша', r_neg_cached.json['hint'])
 
         with patch('routes.esb._get_esb_token', return_value='tok'), \
              patch('routes.esb._get_esb_base', return_value='https://esb.example.com/hook'), \

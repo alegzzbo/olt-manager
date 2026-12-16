@@ -434,7 +434,7 @@ def esb_search():
     if not force:
         if _mem_get('neg', cache_key):
             return jsonify({'found': False, 'query': q, 'mode': mode, 'cached': True,
-                            'hint': 'Не найдено (кэш 5 мин, force=1 для повтора)'})
+                            'hint': 'Не найдено (кэш 5 мин, нажмите «Повторить без кэша»)'})
         cached_list = _cache_list_get(cache_key)
         if cached_list:
             result = _best(cached_list)
@@ -470,7 +470,7 @@ def esb_search():
     if not result:
         _mem_set('neg', cache_key, True, NEG_TTL)
         return jsonify({'found': False, 'query': q, 'mode': mode,
-                        'hint': 'Проверьте доступность ESB сервера с хоста приложения'})
+                        'hint': 'В ESB нет записи по этому запросу (кэш 5 мин, «Повторить без кэша» — повторить)'})
 
     # Enrich all records
     for r in results_all:

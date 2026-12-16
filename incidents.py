@@ -468,6 +468,7 @@ def _process_webhook_alert(al: dict, payload: dict, c: dict, skip_re, res: dict,
         for iid in ids:
             _record_alert(iid, al, labels, ann, am_status)
             _mark_recovered(iid, 'Alertmanager recovery')
+            recov.add(iid)
         return
 
     if skip_re and skip_re.search(alertname):
@@ -604,7 +605,7 @@ def _post(created: list, touched: list, recov: list) -> None:
             if inc and inc['status'] in ACTIVE and not inc['parent_id']:
                 _notify_new(iid)
         for iid in recov:
-            _safe(check_recovery)(iid)
+            _safe(check_recovery)(iid, allow_recovered=True)
     except Exception:
         log.exception('incident post-processing')
 
@@ -742,11 +743,12 @@ def _olt_names(olt: str, ocfg: dict | None) -> list[str]:
     return list(dict.fromkeys(n for n in names if n))
 
 
-def enrich(iid: int, force: bool = False) -> None:
+def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None:
     """Доступность OLT, причины отключения (SNMP), Radius Stop-сессии и Syslog."""
     c = cfg()
     inc = _get(iid)
-    if not inc or inc['status'] not in DEDUP or inc['scope'] == 'rca':
+    allowed = (*DEDUP, 'recovered') if allow_recovered else DEDUP
+    if not inc or inc['status'] not in allowed or inc['scope'] == 'rca':
         return
     if not force and inc['analyzed_at'] and inc['analyzed_at'] > _ago(c['enrich_throttle_sec']):
         return
@@ -761,6 +763,20 @@ def enrich(iid: int, force: bool = False) -> None:
         ocfg = None
     snmp = None
     err, term, dg_syslog = '', None, 0
+    if inc['status'] == 'recovered':
+        if enabled(c):
+            try:
+                term = _enrich_vlogs(inc, ocfg, c)
+                term.pop('_dg', 0)
+            except Exception as e:
+                err = f'VictoriaLogs: {e}'[:250]
+                log.warning(f'vlogs enrich #{iid}: {e}')
+        _run_tx(lambda cn: execute(
+            cn,
+            'UPDATE incidents SET term_json=?, enrich_error=?, analyzed_at=? WHERE id=?',
+            (json.dumps(term, ensure_ascii=False) if term else inc.get('term_json', ''), err, _now(), iid),
+        ))
+        return
     service_owned = False
     try:
         from olt_service_ownership import flask_owns_olt_connections
@@ -861,7 +877,7 @@ def _enrich_switch(inc: dict, c: dict) -> None:
     import incident_vlogs as vl
     name, iid = inc['olt'], inc['id']
     ip = _device_ip(name, iid)
-    reach = 'up' if host_alive(ip) else 'down'
+    reach = inc['olt_reach'] if inc['status'] == 'recovered' else ('up' if host_alive(ip) else 'down')
     sw = ((cfg().get('topology') or {}).get('switches') or {}).get(name) or {}
     err = ''
     if vl.enabled(c):
@@ -869,7 +885,7 @@ def _enrich_switch(inc: dict, c: dict) -> None:
             hosts = list(dict.fromkeys([name, ip, *(sw.get('syslog') or [])]))
             t0 = datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
             start = (t0 - datetime.timedelta(minutes=c['syslog_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
-            end = (datetime.datetime.now() + datetime.timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
+            end = _vlogs_window_end(inc, post_recovery_min=5)
             _store_sessions(iid, vl.fetch_sessions(
                 c, _sw_names(name), inc['port'], 'stop', start, end, iface=True))
             logs = vl.fetch_syslog(c, hosts, start, end, 300)
@@ -888,6 +904,13 @@ def _enrich_switch(inc: dict, c: dict) -> None:
             _run_tx(_sw_tx)
         except Exception as e:
             err = f'VictoriaLogs: {e}'[:250]
+    if inc['status'] == 'recovered':
+        _run_tx(lambda cn: execute(
+            cn,
+            'UPDATE incidents SET enrich_error=?, analyzed_at=? WHERE id=?',
+            (err, _now(), iid),
+        ))
+        return
     tag, note = ('switch_down', f'Коммутатор {name} ({ip}) не отвечает (TCP/ping)') if reach == 'down' else ('', '')
     _run_tx(lambda cn: execute(
         cn,
@@ -916,7 +939,7 @@ def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict) -> dict:
     import incident_vlogs as vl
     names = _olt_names(inc['olt'], ocfg)
     t0 = datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
-    end = (datetime.datetime.now() + datetime.timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
+    end = _vlogs_window_end(inc, post_recovery_min=5)
     start = (t0 - datetime.timedelta(minutes=c['enrich_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
     sessions = vl.fetch_sessions(c, names, inc['port'], 'stop', start, end)
     _store_sessions(inc['id'], sessions)
@@ -963,12 +986,25 @@ def _store_sessions(iid: int, sessions: list[dict]) -> None:
 
 # ─── ЭТАП 3: ВОССТАНОВЛЕНИЕ ─────────────────────────────────────────────────
 
-def check_recovery(iid: int) -> None:
+def _vlogs_window_end(inc: dict, post_recovery_min: int = 30) -> str:
+    """Верхняя граница окна VictoriaLogs (для recovered ограничена closed_at + окно)."""
+    now_limit = datetime.datetime.now() + datetime.timedelta(minutes=1)
+    if inc.get('status') == 'recovered' and inc.get('closed_at'):
+        try:
+            closed_dt = datetime.datetime.strptime(inc['closed_at'], '%Y-%m-%d %H:%M:%S')
+            return min(now_limit, closed_dt + datetime.timedelta(minutes=post_recovery_min)).strftime('%Y-%m-%d %H:%M:%S')
+        except ValueError:
+            pass
+    return now_limit.strftime('%Y-%m-%d %H:%M:%S')
+
+
+def check_recovery(iid: int, allow_recovered: bool = False) -> None:
     """Сверка упавших сессий со Start-пакетами; статусы recovered / partial."""
     c = cfg()
     import incident_vlogs as vl
     inc = _get(iid)
-    if not inc or inc['status'] not in DEDUP:
+    allowed = (*DEDUP, 'recovered') if allow_recovered else DEDUP
+    if not inc or inc['status'] not in allowed:
         return
     if inc['scope'] == 'rca':
         _rollup(iid)
@@ -983,9 +1019,9 @@ def check_recovery(iid: int) -> None:
         and inc['sessions_total'] < inc.get('peak_stops', 0)
     )
     if (not inc['sessions_total'] or need_stop_catchup) and vl.enabled(c):
-        enrich(iid, force=False)
+        enrich(iid, force=False, allow_recovered=allow_recovered)
         inc = _get(iid)
-        if not inc or inc['status'] not in DEDUP:
+        if not inc or inc['status'] not in allowed:
             return
     if not inc['sessions_total']:
         if is_sw and _all_resolved(iid):          # нет Radius-данных: закрываем по resolved
@@ -998,7 +1034,7 @@ def check_recovery(iid: int) -> None:
         ocfg = None
     t0 = datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
     start = (t0 - datetime.timedelta(minutes=c['enrich_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
-    end = (datetime.datetime.now() + datetime.timedelta(minutes=1)).strftime('%Y-%m-%d %H:%M:%S')
+    end = _vlogs_window_end(inc, post_recovery_min=30)
     starts = {s['skey']: s for s in vl.fetch_sessions(
         c, _sw_names(inc['olt']) if is_sw else _olt_names(inc['olt'], ocfg),
         inc['port'], 'start', start, end, iface=is_sw)}
@@ -1019,9 +1055,12 @@ def check_recovery(iid: int) -> None:
         pct_ = int(rec * 100 / n) if n else -1
         execute(cn, 'UPDATE incidents SET sessions_total=?, sessions_recovered=?, recovery_pct=? '
                     'WHERE id=?', (n, rec, pct_, iid))
-        return pct_
-    pct = _run_tx(_rec_tx)
+        return pct_, bool(updates)
+    pct, changed = _run_tx(_rec_tx)
     _apply_recovery_status(iid, pct)
+    if inc['status'] == 'recovered' and changed:
+        inc_now = _get(iid) or inc
+        _emit_update(iid, **_inc_event_meta(inc_now))
     if inc['parent_id']:
         _rollup(inc['parent_id'])
 
@@ -1139,6 +1178,11 @@ _bg_stop = threading.Event()
 _bg_lock = threading.Lock()
 
 
+def _check_recovery_recovered(iid: int) -> None:
+    """Дозаполнение Start-дат для недавно восстановленных инцидентов."""
+    check_recovery(iid, allow_recovered=True)
+
+
 def start_background() -> bool:
     """Start periodic incident reconciliation only in the configured owner process."""
     global _bg_started, _bg_thread
@@ -1163,7 +1207,13 @@ def start_background() -> bool:
                         ids = [r['id'] for r in fetchall(
                             cn, "SELECT id FROM incidents WHERE status IN (?,?,?) AND scope!='rca' "
                                 "", DEDUP)]
+                        recov_ids = [r['id'] for r in fetchall(
+                            cn, "SELECT id FROM incidents WHERE status='recovered' AND scope!='rca' "
+                                "AND closed_at >= ? AND (sessions_total=0 OR sessions_recovered < sessions_total)",
+                            (_ago(1800),))]
                     list(_pool.map(_safe(check_recovery), ids))
+                    if recov_ids:
+                        list(_pool.map(_safe(_check_recovery_recovered), recov_ids))
                 except Exception:
                     log.exception('incident recheck loop')
             log.info("incident recheck worker stopped")
@@ -1353,12 +1403,19 @@ def close_incident(inc_id: int, user: str, reason: str = '') -> bool:
 def refresh_incident(inc_id: int) -> bool:
     """Ручное «обновить»: обогащение + сверка Start (оператор из карточки)."""
     inc = _get(inc_id)
-    if not inc or inc['status'] not in DEDUP:
+    if not inc or inc['status'] not in (*DEDUP, 'recovered'):
         return False
-    kids = [inc_id]
     with db_conn() as c:
         kids = _descendants(c, inc_id)
-    for i in kids:
-        _safe(enrich)(i, True)
-        _safe(check_recovery)(i)
+    for i in reversed(kids):
+        child = _get(i)
+        if not child:
+            continue
+        if child['status'] in DEDUP:
+            _safe(enrich)(i, True)
+            _safe(check_recovery)(i)
+        elif child['status'] == 'recovered':
+            if not child['sessions_total']:
+                _safe(enrich)(i, True, allow_recovered=True)
+            _safe(check_recovery)(i, allow_recovered=True)
     return True

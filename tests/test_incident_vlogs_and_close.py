@@ -282,3 +282,81 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertIn('function _incTargetText(', js)
         self.assertIn('function _incOpenFromToast(', js)
         self.assertIn('toast-wide', js)
+        self.assertIn("'Восстановлена' : 'Закрыта'", js)
+        self.assertIn("['active','partial','merged','recovered'].includes(i.status)", js)
+
+    def test_recovered_incident_reconciles_vlogs_start_dates_and_preserves_closed_at(self):
+        cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.svc.ccs.ru', vlogs_user='oltman',
+                   vlogs_password='pw', notify_delay_sec=0)
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('incidents.threading.Thread'):
+            res = incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {
+                        'alertname': 'RadiusMassDisconnects',
+                        'severity': 'warning',
+                        'instance': 'OLT_Pokrov-1/2/7',
+                        'service': 'radius',
+                    },
+                    'annotations': {},
+                    'fingerprint': 'fp-recov-start',
+                }]
+            })
+        iid = res['created'][0]
+
+        stop_rows = [
+            {'_time': '2026-12-16T12:00:01Z', 'circuit_node': 'OLT_Pokrov', 'circuit_port': '1/2/7',
+             'circuit_llid': '5', 'radius_user': 'sub_alpha', 'client_mac': '00:11:22:33:44:55'},
+        ]
+        ocfg = {'name': 'OLT_Pokrov', 'host': '10.21.108.2', 'vendor': 'zte'}
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('olt_driver.get_olt_config', return_value=ocfg), \
+             patch('incidents.host_alive', return_value=False), \
+             patch('incident_vlogs.run_query', side_effect=lambda _c, q, *_a, **_kw: stop_rows if '"status":="Stop"' in q else []):
+            incidents.enrich(iid, force=True)
+
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('incidents._emit'), patch('incidents._send'), patch('incidents.threading.Thread'):
+            rec_res = incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {
+                        'alertname': 'RadiusRecovered',
+                        'severity': 'normal',
+                        'instance': 'OLT_Pokrov-1/2/7',
+                        'service': 'radius',
+                    },
+                    'annotations': {},
+                    'fingerprint': 'fp-recov-normal',
+                }]
+            })
+        self.assertEqual(rec_res['recovery_checks'], [iid])
+
+        mid = incidents.get_incident(iid)
+        self.assertEqual(mid['status'], 'recovered')
+        self.assertEqual(mid['olt_reach'], 'down')
+        self.assertEqual(mid['close_reason'], 'Alertmanager recovery')
+        orig_closed_at = mid['closed_at']
+        self.assertTrue(orig_closed_at)
+        self.assertEqual(mid['sessions'][0]['started_at'], '')
+
+        start_rows = [stop_rows[0] | {'_time': '2026-12-16T12:05:30Z', 'status': 'Start'}]
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('olt_driver.get_olt_config', return_value=ocfg), \
+             patch('incidents.host_alive', return_value=True), \
+             patch('incidents._emit') as mock_emit, \
+             patch('incident_vlogs.run_query', side_effect=lambda _c, q, *_a, **_kw: start_rows if '"status":="Start"' in q else []):
+            self.assertTrue(incidents.refresh_incident(iid))
+
+        after = incidents.get_incident(iid)
+        self.assertEqual(after['status'], 'recovered')
+        self.assertEqual(after['closed_at'], orig_closed_at)
+        self.assertEqual(after['closed_by'], 'auto')
+        self.assertEqual(after['close_reason'], 'Alertmanager recovery')
+        self.assertEqual(after['sessions_recovered'], 1)
+        self.assertEqual(after['recovery_pct'], 100)
+        self.assertEqual(after['olt_reach'], 'down')
+        self.assertEqual(after['sessions'][0]['recovered'], 1)
+        self.assertTrue(after['sessions'][0]['started_at'])
+        self.assertTrue(mock_emit.called)
