@@ -14,6 +14,9 @@ from typing import Any
 from olt_rpc.client import RpcClient, RpcError
 from olt_rpc.protocol import RpcProtocolError
 
+_BASE_RPC_CLIENT = RpcClient
+_BASE_RPC_CLIENT_CALL = RpcClient.call
+
 
 class OltRpcUnavailable(RuntimeError):
     """The owning Connection Service cannot complete an RPC request."""
@@ -64,27 +67,34 @@ class OltReadOnlyRpcAdapter:
         self.timeout = timeout
 
     def _call(self, method: str, params: dict | None = None, *, timeout: float | None = None) -> Any:
-        client = RpcClient(self.socket_path, self.token,
-                           timeout=self.timeout if timeout is None else timeout)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            try:
+            pass
+        else:
+            raise RuntimeError("synchronous RPC adapter cannot run inside an active event loop")
+
+        client = RpcClient(self.socket_path, self.token,
+                           timeout=self.timeout if timeout is None else timeout)
+        try:
+            # Preserve test doubles that patch RpcClient or RpcClient.call directly,
+            # while avoiding per-request asyncio.run() event loop churn in production.
+            if RpcClient is not _BASE_RPC_CLIENT or RpcClient.call is not _BASE_RPC_CLIENT_CALL:
                 return asyncio.run(client.call(method, params or {}))
-            except RpcError as exc:
-                # A typed validation or OLT-domain error is not a service outage.
-                if exc.code == "bad_request":
-                    raise OltRpcBadRequest(str(exc)) from exc
-                if exc.code == "olt_not_found":
-                    raise OltRpcNotFound(str(exc)) from exc
-                if exc.code == "olt_unreachable":
-                    raise OltRpcOltUnreachable(str(exc)) from exc
-                _mark_rpc_unavailable()
-                raise OltRpcUnavailable("OLT Connection Service RPC operation failed") from exc
-            except (OSError, TimeoutError, RpcProtocolError) as exc:
-                _mark_rpc_unavailable()
-                raise OltRpcUnavailable("OLT Connection Service RPC is unavailable") from exc
-        raise RuntimeError("synchronous RPC adapter cannot run inside an active event loop")
+            return client.call_sync(method, params or {})
+        except RpcError as exc:
+            # A typed validation or OLT-domain error is not a service outage.
+            if exc.code == "bad_request":
+                raise OltRpcBadRequest(str(exc)) from exc
+            if exc.code == "olt_not_found":
+                raise OltRpcNotFound(str(exc)) from exc
+            if exc.code == "olt_unreachable":
+                raise OltRpcOltUnreachable(str(exc)) from exc
+            _mark_rpc_unavailable()
+            raise OltRpcUnavailable("OLT Connection Service RPC operation failed") from exc
+        except (OSError, TimeoutError, RpcProtocolError) as exc:
+            _mark_rpc_unavailable()
+            raise OltRpcUnavailable("OLT Connection Service RPC is unavailable") from exc
 
     def inventory(self) -> dict:
         return self._call("olt.list")

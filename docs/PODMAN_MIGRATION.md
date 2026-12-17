@@ -49,7 +49,7 @@ build_dir=$(mktemp -d)
 unzip -q "$archive" -d "$build_dir" && cd "$build_dir"
 ```
 
-Убедитесь, что в новом каталоге есть `app.py`, `config.py.example` и `requirements-deploy.txt`. Используйте чистую распаковку релиза: рабочие секреты и БД передаются отдельно. Создайте `Containerfile` в этом каталоге (для контейнера используется Python 3.14):
+Убедитесь, что в новом каталоге есть `app.py`, `config.py.example`, `requirements-deploy.txt`, а также каталоги `routes/`, `olt_service/`, `olt_rpc/`, `templates/` и `static/`. Используйте чистую распаковку релиза: рабочие секреты и БД передаются отдельно. Создайте `Containerfile` в этом каталоге (для контейнера используется Python 3.14):
 
 ```bash
 cat > Containerfile <<'EOF'
@@ -66,6 +66,8 @@ RUN python -m pip install --no-cache-dir -r requirements-deploy.txt
 COPY *.py ./
 COPY config.py.example ./config.py
 COPY routes/ ./routes/
+COPY olt_service/ ./olt_service/
+COPY olt_rpc/ ./olt_rpc/
 COPY templates/ ./templates/
 COPY static/ ./static/
 
@@ -79,12 +81,13 @@ sudo podman build -t localhost/olt-man:59e2a1d .
 
 ## 3. Проверить образ до переноса данных
 
-Пробный экземпляр создаёт временную SQLite внутри контейнера, без списка рабочих OLT. Порт 15000 доступен с самого сервера. Для чистой установки приложение создаёт пользователя `admin` с начальным паролем `admin`; этот пробный экземпляр оставьте на loopback.
+Пробный экземпляр создаёт временную SQLite внутри контейнера, без списка рабочих OLT. Порт 15000 доступен с самого сервера. Для чистой установки задайте начальный пароль администратора через `OLT_INITIAL_ADMIN_PASSWORD` (12–1024 символа, не `admin`), а сам пробный экземпляр оставьте на loopback.
 
 ```bash
 sudo podman run -d --name olt-man-smoke \
   -p 127.0.0.1:15000:5000 \
   -e OLT_DB_TYPE=sqlite -e OLT_DB_PATH=/tmp/olt-smoke/olt_manager.db \
+  -e OLT_INITIAL_ADMIN_PASSWORD='change-this-smoke-password' \
   -e OLT_WARMUP=0 -e OLT_HEALTH=0 \
   localhost/olt-man:59e2a1d
 
