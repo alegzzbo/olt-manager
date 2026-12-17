@@ -138,7 +138,7 @@ class BrasClient:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
         idle_loops = 0
-        while expected not in buf:
+        while not buf.rstrip(' \t\r\n\x00').endswith(expected):
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError(f'waiting for {expected!r}')
@@ -249,15 +249,25 @@ class BrasClient:
                 await asyncio.sleep(30)
                 if not self.connected or not self.writer:
                     continue
-                if self._lock and self._lock.locked():
+                if self._lock is None:
+                    self._lock = asyncio.Lock()
+                if self._lock.locked():
                     continue
                 if _monotime.monotonic() - self._last_used < 60:
                     continue
-                try:
-                    self.writer.write('\r')
-                    await asyncio.wait_for(self.reader.read(256), 1.0)
-                    self._last_used = _monotime.monotonic()
-                except Exception:
+                need_reconnect = False
+                async with self._lock:
+                    if not self.connected or not self.writer:
+                        continue
+                    if _monotime.monotonic() - self._last_used < 60:
+                        continue
+                    try:
+                        self.writer.write('\r')
+                        await asyncio.wait_for(self.reader.read(256), 1.0)
+                        self._last_used = _monotime.monotonic()
+                    except Exception:
+                        need_reconnect = True
+                if need_reconnect:
                     await self.reconnect()
         except asyncio.CancelledError:
             pass

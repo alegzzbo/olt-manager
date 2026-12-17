@@ -96,11 +96,15 @@ def _parse_vport_lines(raw: str, vport: str) -> list[str]:
 
 def _clean_line(raw: str) -> str | None:
     """Strip OLT prompt/noise from a config line. Returns None to skip."""
+    stripped_raw = raw.strip()
+    if not stripped_raw:
+        return None
+    # Skip hostname prompts (e.g. "OLT_Name#" or "OLT(config)#") BEFORE stripping '#'
+    # so valid single-word CLI commands ('shutdown', 'disable', 'enable', 'end') are kept.
+    if re.match(r'^[A-Za-z0-9_\-]+(?:\([^)]*\))?#\s*$', stripped_raw):
+        return None
     line = raw.rstrip().rstrip('#').strip()
     if not line:
-        return None
-    # Skip hostname prompts (e.g. "OLT_Name#")
-    if re.match(r'^[A-Za-z0-9_\-]+#?\s*$', line):
         return None
     if 'Building configuration' in line:
         return None
@@ -407,6 +411,7 @@ def read():
     # Delta 4D4B: Flask only dispatches a typed RPC request. The service owns
     # SNMP/Telnet access and publishes copy_read_progress through Redis.
     import os
+    port_raw: str | None = None
     if olt_rpc_route_enabled("OLT_RPC_COPY_READ_PORT"):
         user = get_current_user()
         from flask import current_app
@@ -506,8 +511,10 @@ def read():
 
             # Build allowed_ids from SNMP state or fallback to telnet
             allowed_ids: set = set()
+            has_state_data = False
 
             if snmp_state_map:
+                has_state_data = True
                 for lead, s in snmp_state_map.items():
                     oper = s.get('oper', 'down')       # snmp returns 'up' / 'down'
                     phase = 'working' if str(oper).lower() in ('up', '1') else 'OffLine'
@@ -520,12 +527,13 @@ def read():
                 for line in state_raw.splitlines():
                     m = re.match(r'\s*\d+/\d+/\d+:(\d+)\s+\S+\s+\S+\s+(\S+)', line)
                     if not m: continue
+                    has_state_data = True
                     onu_id = m.group(1)
                     phase  = m.group(2).lower()
                     if phase_filter == 'all' or (phase_filter == 'not_working' and phase != 'working'):
                         allowed_ids.add(onu_id)
 
-            if not allowed_ids:
+            if not allowed_ids and (phase_filter == 'all' or not has_state_data):
                 allowed_ids = set(sn_map.keys())
 
             total  = len([k for k in sn_map if k in allowed_ids])
@@ -1170,6 +1178,7 @@ def read_port_oxidized():
         return jsonify({'error': 'Oxidized URL не настроен'}), 400
 
     import os
+    port_raw: str | None = None
     if olt_rpc_route_enabled("OLT_RPC_COPY_READ_PORT"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
@@ -1222,7 +1231,7 @@ def read_port_oxidized():
             for onu_id, phase in pairs:
                 if phase_filter == 'all' or phase != 'working':
                     allowed_ids.add(onu_id)
-            if not allowed_ids:
+            if not allowed_ids and (phase_filter == 'all' or not pairs):
                 allowed_ids = set(sn_map.keys())
 
         except Exception as e:
@@ -1239,6 +1248,7 @@ def read_port_oxidized():
         return jsonify({'error': f'Oxidized недоступен: {e}'}), 500
 
     port_num = olt_port.replace('gpon-olt_', '')
+    port_text = port_raw if port_raw is not None else _port_blocks(oxd_cfg, olt_port)
     onus     = []
     errors   = []
 
@@ -1249,11 +1259,11 @@ def read_port_oxidized():
         profile  = prof_map.get(onu_id, 'line simple')
 
         # Parse from Oxidized config text
-        onu_type_lines = _parse_onu_type_lines(port_raw, onu_id)
+        onu_type_lines = _parse_onu_type_lines(port_text, onu_id)
         iface_lines    = _parse_interface_lines(oxd_cfg, onu_full)
         pon_lines      = _parse_pon_mng_block(oxd_cfg, onu_full)
         vport_lines    = _parse_vport_lines(oxd_cfg, onu_to_vport(onu_full))
-        bind           = _parse_bind_profiles(port_raw, onu_id)
+        bind           = _parse_bind_profiles(port_text, onu_id)
 
         if not onu_type_lines and not iface_lines and not pon_lines and not vport_lines:
             errors.append(f'onu {onu_id} sn {info["sn"]}: нет данных в Oxidized')

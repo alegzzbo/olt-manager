@@ -335,5 +335,55 @@ class DiagAndApiActionTests(unittest.TestCase):
                 self.assertTrue(r_ok.json['ok'])
 
 
+class Package2ReliabilityTests(unittest.TestCase):
+    def test_copy_clean_line_preserves_single_word_cli_commands(self):
+        from routes.copy_onu import _clean_line, _parse_interface_lines
+        for kw in ('shutdown', 'disable', 'enable', 'end'):
+            self.assertEqual(_clean_line(f'  {kw}  '), kw)
+        self.assertIsNone(_clean_line('OLT_Name#'))
+        self.assertIsNone(_clean_line('OLT(config)#'))
+        raw = 'interface gpon-onu_1/1/1:1\n  shutdown\n  description test\nend\n  extra_ignored\n'
+        self.assertEqual(_parse_interface_lines(raw, 'gpon-onu_1/1/1:1'), ['shutdown', 'description test'])
+
+    def test_bras_read_until_requires_prompt_at_end(self):
+        import asyncio
+        from connection_manager import BrasClient
+
+        class _Reader:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+            async def read(self, _n):
+                return self._chunks.pop(0) if self._chunks else ''
+
+        client = BrasClient('192.0.2.1', 'u', 'p', 'BRAS1')
+        client.reader = _Reader(['user #1 description\n', 'next line\nBRAS1#'])
+        out = asyncio.run(client._read_until('#', timeout=5))
+        self.assertIn('next line', out)
+        self.assertTrue(out.endswith('BRAS1#'))
+
+    def test_event_bridge_recreates_group_on_nogroup(self):
+        from olt_event_bridge import EventBridge
+
+        class _Redis:
+            def __init__(self):
+                self.created = 0
+                self.calls = 0
+            def xgroup_create(self, *a, **kw):
+                self.created += 1
+            def xautoclaim(self, *a, **kw):
+                self.calls += 1
+                if self.calls == 1:
+                    raise RuntimeError("NOGROUP No such key 'olt:events:v1'")
+                bridge.stop()
+                return ('0-0', [])
+            def xreadgroup(self, *a, **kw):
+                return []
+
+        r = _Redis()
+        bridge = EventBridge(r, object())
+        bridge.run_forever()
+        self.assertEqual(r.created, 2)
+
+
 if __name__ == '__main__':
     unittest.main()

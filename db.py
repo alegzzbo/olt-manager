@@ -28,7 +28,9 @@ log = logging.getLogger(__name__)
 # ─── CONNECTION ───────────────────────────────────────────────────────────────
 
 def _connect_sqlite():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    parent = os.path.dirname(DB_PATH)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA journal_mode=WAL')
@@ -50,6 +52,9 @@ def _connect_mariadb():
         charset='utf8mb4',
         cursorclass=pymysql.cursors.DictCursor,
         autocommit=False,
+        connect_timeout=5,
+        read_timeout=30,
+        write_timeout=30,
     )
 
 
@@ -156,7 +161,10 @@ def db_conn():
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         conn.close()
@@ -341,6 +349,15 @@ _SCHEMA_SQLITE = '''
         marker    TEXT,
         synced_at TEXT
     );
+    CREATE TABLE IF NOT EXISTS uncfg_cache (
+        olt_name  TEXT NOT NULL,
+        sn        TEXT NOT NULL,
+        port      TEXT NOT NULL DEFAULT '',
+        seen_at   TEXT NOT NULL,
+        model     TEXT DEFAULT '',
+        version   TEXT DEFAULT '',
+        PRIMARY KEY (olt_name, sn)
+    );
     CREATE TABLE IF NOT EXISTS olt_operation_journal (
         operation_id TEXT PRIMARY KEY,
         fingerprint TEXT NOT NULL,
@@ -444,6 +461,14 @@ _SCHEMA_MARIADB = '''
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
     CREATE INDEX IF NOT EXISTS idx_addr_login ON address_book(login);
+
+    CREATE TABLE IF NOT EXISTS esb_cache (
+        login       VARCHAR(128) PRIMARY KEY,
+        sn          VARCHAR(64),
+        result_json MEDIUMTEXT NOT NULL,
+        cached_at   DATETIME NOT NULL,
+        INDEX idx_esb_cache_sn (sn)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
     CREATE TABLE IF NOT EXISTS esb_cache_list (
         q          VARCHAR(256) PRIMARY KEY,
@@ -549,9 +574,11 @@ def init_db() -> None:
                 conn.close()
         else:
             conn = _connect_sqlite()
-            conn.executescript(_SCHEMA_SQLITE)
-            conn.commit()
-            conn.close()
+            try:
+                conn.executescript(_SCHEMA_SQLITE)
+                conn.commit()
+            finally:
+                conn.close()
         log.info(f'DB init OK ({t})')
     except Exception as e:
         log.error(f'DB init failed ({t}): {e}')
@@ -566,6 +593,7 @@ def migrate_db() -> None:
     3. Import users.json   → app_users   if table is empty    (SQLite only)
     """
     if db_type() == 'mariadb':
+        conn = None
         try:
             conn = _connect_mariadb()
             with conn.cursor() as cur:
@@ -676,11 +704,17 @@ def migrate_db() -> None:
                     except Exception:
                         pass  # index already exists
             conn.commit()
-            conn.close()
         except Exception as e:
             log.warning(f'MariaDB migration warning: {e}')
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         return
 
+    conn = None
     try:
         conn = _connect_sqlite()
 
@@ -892,14 +926,20 @@ def migrate_db() -> None:
                 conn.commit()
                 log.info(f'migrate_db: imported {len(users)} users from {USERS_FILE}')
 
-        conn.close()
         log.info('DB migrations OK')
     except Exception as e:
         log.warning(f'DB migration warning: {e}')
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def test_db_connection() -> tuple[bool, str]:
     t = db_type()
+    conn = None
     try:
         conn = get_db()
         if t == 'mariadb':
@@ -907,10 +947,15 @@ def test_db_connection() -> tuple[bool, str]:
                 cur.execute('SELECT 1')
         else:
             conn.execute('SELECT 1')
-        conn.close()
         return True, f'{t} connection OK'
     except Exception:
         return False, 'Connection failed'
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # ─── SETTINGS (key/value in app_settings table) ───────────────────────────────
@@ -964,9 +1009,9 @@ def _load_settings_from_db(status: dict | None = None) -> dict:
             rows = fetchall(conn, "SELECT `key`, `value` FROM app_settings")
         db_ok = True
         if rows:
-            # Check if still in legacy format (single 'main' key)
-            keys = {r['key'] for r in rows}
-            if keys == {'main'} or (len(keys) == 1 and 'main' in keys):
+            # Check if still in legacy format (single 'main' key, ignoring internal keys)
+            keys = {r['key'] for r in rows} - {'_enc_key', '_enc_key_sha256', '_secret_key'}
+            if keys == {'main'}:
                 # Migrate from blob to key/value
                 blob_row = next(r for r in rows if r['key'] == 'main')
                 blob = json.loads(blob_row['value'])

@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
 import socket
 import stat
 from pathlib import Path
 from typing import Awaitable, Callable
+
+log = logging.getLogger(__name__)
 
 from olt_rpc.protocol import (MAX_FRAME_BYTES, RpcProtocolError, decode_message,
                               encode_message, make_response, validate_request)
@@ -176,6 +179,7 @@ class RpcServer:
                         if rpc_code in ("olt_not_found", "olt_unreachable"):
                             response = make_response(request_id, error=(rpc_code, str(exc)))
                         else:
+                            log.exception("RPC handler %s failed", request["method"])
                             # Do not expose credentials, command output or tracebacks over RPC.
                             response = make_response(request_id, error=("internal", "operation failed"))
                 try:

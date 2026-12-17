@@ -889,9 +889,8 @@ def apply_cfg():
         if do_write:
             write_cmd = _od.cmd(cfg, 'write')
             cmds.append((write_cmd, p))
-            outs = _od.olt_run_write(olt_name, cmds, 90)
-        else:
-            outs = _od.olt_run(olt_name, cmds, 30)
+        outs = _od.olt_run_write(olt_name, cmds, 90 if do_write else 30, checked=True)
+        _raise_if_error(outs)
 
         from logger import audit, get_current_user
         audit(get_current_user(), 'apply_cfg', olt_name,

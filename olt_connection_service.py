@@ -20,16 +20,42 @@ from olt_service.config import load_olt_inventory
 
 def reconcile_service_pools(manager: Any, settings: dict) -> dict:
     """Reconcile service-owned OLT pools synchronously against *settings*."""
-    current_hosts = {
-        str(item.get("host")).strip()
-        for item in (settings.get("olts", []) if isinstance(settings, dict) else [])
-        if isinstance(item, dict) and item.get("host")
-    }
+    global_creds = settings.get("olt_credentials", {}) if isinstance(settings, dict) else {}
+    if not isinstance(global_creds, dict):
+        global_creds = {}
+    try:
+        default_pool_size = max(1, int(settings.get("olt_pool_size", 1))) if isinstance(settings, dict) else 1
+    except (TypeError, ValueError):
+        default_pool_size = 1
+
+    desired: dict[str, tuple[str, str, int]] = {}
+    for item in (settings.get("olts", []) if isinstance(settings, dict) else []):
+        if not isinstance(item, dict) or not item.get("host"):
+            continue
+        host = str(item["host"]).strip()
+        if not host:
+            continue
+        user = str(item.get("username") or global_creds.get("username") or "")
+        pw = str(item.get("password") or global_creds.get("password") or "")
+        try:
+            psize = max(1, int(item.get("pool_size") or default_pool_size))
+        except (TypeError, ValueError):
+            psize = default_pool_size
+        desired[host] = (user, pw, psize)
+
     pools = getattr(manager, "_olt_pools", {})
     existing_hosts = list(pools.keys()) if isinstance(pools, dict) else []
     reset_hosts, closed_hosts = [], []
     for host in existing_hosts:
-        if host in current_hosts:
+        if host in desired:
+            pool = pools.get(host)
+            sessions = getattr(pool, "sessions", None)
+            if isinstance(sessions, list) and sessions:
+                s0 = sessions[0]
+                cur_user = getattr(s0, "user", None)
+                cur_pw = getattr(s0, "pw", None)
+                if (cur_user, cur_pw, len(sessions)) == desired[host]:
+                    continue
             manager.reset_olt_pool(host, restore=True)
             reset_hosts.append(host)
         else:

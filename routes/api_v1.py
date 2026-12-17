@@ -591,9 +591,22 @@ def v1_onu_action(olt_name, onu_addr):
         return ok(result=result.get('result', ''),
                   operation_id=operation_id)
     from olt_driver import get_olt_config, olt_run_write
-    from routes.diag import _build_action_cmds, _raise_if_error
+    from routes.diag import _build_action_cmds, _flap_ports, _raise_if_error, _validate_flap_ports
     try:
         cfg  = get_olt_config(olt_name)
+        if action == 'flap':
+            try:
+                clean_ports = _validate_flap_ports(ports)
+            except ValueError as e:
+                return err(str(e), 400)
+            result = _flap_ports(olt_name, cfg, onu_addr, clean_ports)
+            try:
+                from logger import audit
+                audit(getattr(g, 'api_user', 'api'), 'v1_onu_action', olt_name,
+                      f'{onu_addr} flap ports={clean_ports}')
+            except Exception:
+                pass
+            return ok(result=result)
         cmds = _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports)
         if cmds is None:
             return err(f'Unknown action: {action}')

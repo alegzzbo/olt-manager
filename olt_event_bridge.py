@@ -145,7 +145,16 @@ class EventBridge:
                     count=self.batch_size, block=self.block_ms,
                 )
                 self._process_batch(batches)
-            except Exception:
+            except Exception as exc:
+                if "NOGROUP" in str(exc):
+                    log.warning("event bridge stream/group missing after Redis restart; recreating group")
+                    self._started = False
+                    try:
+                        self.start()
+                    except Exception:
+                        log.exception("event bridge group recreation failed")
+                        time.sleep(1.0)
+                    continue
                 log.exception("event bridge iteration failed; pending events retained")
                 time.sleep(1.0)
 

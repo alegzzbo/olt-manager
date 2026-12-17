@@ -76,17 +76,31 @@ def autofix_sn():
     Check/fix SNs by querying BRAS for given logins.
     Body: {logins: ['15512345', ...], dry_run: true/false}
     """
-    d       = request.json or {}
-    logins  = [l.strip() for l in d.get('logins', []) if str(l).strip()]
-    dry_run = d.get('dry_run', True)
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        return jsonify({'error': 'Некорректный запрос'}), 400
+    raw_logins = d.get('logins', [])
+    if not isinstance(raw_logins, list):
+        return jsonify({'error': 'logins должен быть списком'}), 400
+    logins  = [str(l).strip() for l in raw_logins if str(l).strip()]
+    dry_run = bool(d.get('dry_run', True))
 
     if not logins:
         return jsonify({'error': 'Список логинов пуст'}), 400
+    if len(logins) > 500:
+        return jsonify({'error': 'Слишком много логинов (максимум 500)'}), 400
 
     from db import db_conn, fetchall_in, executemany
-    from connection_manager import cm
+    from olt_service.ownership import olt_rpc_route_enabled
     from routes.bras import enrich_session
     from db import load_settings
+
+    use_rpc = olt_rpc_route_enabled('OLT_RPC_ROUTING')
+    if use_rpc:
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
+        rpc = OltReadOnlyRpcAdapter()
+    else:
+        from connection_manager import cm
 
     try:
         olts_cfg = load_settings().get('olts', [])
@@ -104,7 +118,11 @@ def autofix_sn():
 
         for login in logins:
             try:
-                sessions, _ = cm.bras_search(login)
+                if use_rpc:
+                    res = rpc.bras_search(login)
+                    sessions = res.get('sessions', [])
+                else:
+                    sessions, _ = cm.bras_search(login)
                 for s in sessions:
                     enrich_session(s, olts_cfg)
                 match = next((s for s in sessions
