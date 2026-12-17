@@ -1451,6 +1451,32 @@ class Delta4D5DD3CServiceTests(unittest.TestCase):
         self.assertIsNone(result["summary"])
         self.assertEqual(result["reach"], "unknown_olt")
 
+    def test_olt_enrichment_allows_non_gpon_ports_without_bad_request(self):
+        self.assertEqual(_ports(["epon0/2", "epon0/2"]), ["epon0/2"])
+        fake_driver = types.ModuleType("olt_driver")
+        fake_driver.get_olt_config = lambda name: (_ for _ in ()).throw(ValueError("missing"))
+        with patch.dict(sys.modules, {"olt_driver": fake_driver}):
+            result = asyncio.run(olt_enrichment({
+                "olt": "OLT_SNT_Tonus_BDCM", "ports": ["epon0/2"], "window_min": 15,
+            }))
+        self.assertEqual(result["reach"], "unknown_olt")
+        self.assertIsNone(result["snmp"])
+
+        fake_driver.get_olt_config = lambda name: {
+            "host": "192.0.2.15", "community": "private", "vendor": "bdcom",
+        }
+        fake_snmp = types.ModuleType("snmp")
+        fake_snmp.get_olt_offline_info_snmp_sync = Mock(
+            side_effect=AssertionError("non-GPON port must not run GPON OLT-wide SNMP"))
+        fake_snmp.get_port_offline_info_snmp_sync = Mock(
+            side_effect=AssertionError("non-GPON port must not run GPON port SNMP"))
+        with patch.dict(sys.modules, {"olt_driver": fake_driver, "snmp": fake_snmp}), \
+             patch("olt_rpc.incidents._host_alive", return_value=True):
+            result2 = asyncio.run(olt_enrichment({
+                "olt": "OLT_SNT_Tonus_BDCM", "ports": ["epon0/2"], "window_min": 15,
+            }))
+        self.assertEqual(result2["reach"], "up")
+        self.assertIsNone(result2["snmp"])
 
 
 if __name__ == '__main__':

@@ -604,7 +604,7 @@ def _post(created: list, touched: list, recov: list) -> None:
     """Фон после вебхука: обогащение → RCA/группировка → уведомления → сверка Start."""
     try:
         time.sleep(cfg()['notify_delay_sec'])           # дать шторму собраться
-        list(_pool.map(_safe(enrich), touched))
+        list(_pool.map(_safe(lambda iid: enrich(iid, allow_recovered=True)), touched))
         from incident_rca import run_rca
         masters = run_rca()
         for mid in masters:
@@ -727,17 +727,32 @@ def port_offline_summary(olt_cfg: dict, olt_port: str, window_min: int | None = 
 def _snmp_summary(inc: dict, ocfg: dict, c: dict) -> dict | None:
     from snmp import get_port_offline_info_snmp_sync, get_olt_offline_info_snmp_sync
     ports = json.loads(inc['affected_ports'] or '[]')
+    gpon_ports = [p for p in ports if re.fullmatch(r'gpon-olt_\d+/\d+/\d+', p)]
+    if ports and not gpon_ports:
+        return None
     since = (datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
              - datetime.timedelta(minutes=c['window_min'])).strftime('%Y-%m-%d %H:%M:%S')
     data: dict = {}
-    if ports and len(ports) <= 8:
-        for p in ports:
+    if gpon_ports and len(gpon_ports) <= 8:
+        for p in gpon_ports:
             for lead, v in get_port_offline_info_snmp_sync(
                     ocfg['host'], ocfg['community'], p, 5.0).items():
                 data[(p, lead)] = v
     else:
         data = get_olt_offline_info_snmp_sync(ocfg['host'], ocfg['community'], 10.0)
     return summarize_causes(data, since, c)
+
+
+def _has_firing_alert_prefix(iid: int, prefix: str) -> bool:
+    """Return True if the incident has a firing non-recovery alert with the given prefix."""
+    with db_conn() as cn:
+        rows = fetchall(cn, 'SELECT alertname FROM incident_alerts '
+                            'WHERE incident_id=? AND am_status=?', (iid, 'firing'))
+    return any(
+        str(r.get('alertname') or '').startswith(prefix)
+        and not str(r.get('alertname') or '').endswith('Recovered')
+        for r in rows
+    )
 
 
 # ─── ЭТАП 2: ОБОГАЩЕНИЕ ─────────────────────────────────────────────────────
@@ -772,7 +787,9 @@ def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None
         ocfg = None
     snmp = None
     err, term, dg_syslog = '', None, 0
-    if inc['status'] == 'recovered':
+    already_enriched = bool((inc.get('analyzed_at') or inc.get('olt_reach'))
+                            and inc.get('olt_reach') != 'unknown_service')
+    if inc['status'] == 'recovered' and already_enriched:
         if enabled(c):
             try:
                 term = _enrich_vlogs(inc, ocfg, c)
@@ -797,7 +814,7 @@ def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None
         # In service-owner mode Flask must not probe the OLT or issue SNMP.
         # A failed RPC is fail-closed: do not fall back to local SNMP.
         try:
-            from olt_rpc.adapter import OltReadOnlyRpcAdapter
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter, OltRpcBadRequest
             result = OltReadOnlyRpcAdapter().incidents_olt_enrichment(
                 olt, json.loads(inc['affected_ports'] or '[]'),
                 window_min=c['window_min'], started_at=inc['started_at'], timeout=2.0)
@@ -805,6 +822,10 @@ def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None
             snmp = result.get('snmp')
             if result.get('snmp_error'):
                 log.warning(f'service SNMP summary #{iid}: {result["snmp_error"]}')
+        except OltRpcBadRequest as e:
+            reach = ''
+            err = f'Connection Service (параметры): {e}'[:250]
+            log.warning(f'incident OLT enrichment RPC params #{iid}: {e}')
         except Exception as e:
             reach = 'unknown_service'
             err = f'Connection Service: {e}'[:250]
@@ -826,25 +847,44 @@ def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None
             err = '; '.join(x for x in (err, vlogs_error) if x)[:250]
             log.warning(f'vlogs enrich #{iid}: {e}')
 
+    snmp_info = snmp if isinstance(snmp, dict) else None
+    causes_map = snmp_info.get('causes', {}) if snmp_info else {}
+    snmp_total = snmp_info.get('total', 0) if snmp_info else 0
+    snmp_mass = snmp_info.get('mass', '') if snmp_info else ''
+    los_cnt = causes_map.get('LOS', 0) + causes_map.get('LOSi', 0)
     tag, note = '', ''
     if reach == 'down':
         tag, note = 'olt_unreachable', ('OLT не отвечает (TCP 23/22/80/443 и ping) — вероятно, '
                                         'пропало питание или связь с узлом')
-    elif snmp and snmp['mass'] == 'DyingGasp':
+    elif snmp_info and snmp_mass == 'DyingGasp':
         tag = 'mass_dying_gasp'
-        note = (f"Массовый DyingGasp: {snmp['causes']['DyingGasp']} из {snmp['total']} ONU "
-                f"({int(snmp['ratio'] * 100)}%) — вероятно, пропало питание")
-    elif snmp and snmp['mass'] in ('LOS', 'LOSi'):
+        note = (f"Массовый DyingGasp: {causes_map['DyingGasp']} из {snmp_total} ONU "
+                f"({int(snmp_info['ratio'] * 100)}%) — вероятно, пропало питание")
+    elif snmp_info and snmp_mass in ('LOS', 'LOSi'):
         tag = 'mass_los'
-        note = (f"Массовый {snmp['mass']}: {snmp['causes'][snmp['mass']]} из {snmp['total']} ONU "
-                f"({int(snmp['ratio'] * 100)}%) — вероятно, обрыв/авария ВОЛС")
+        note = (f"Массовый {snmp_mass}: {causes_map[snmp_mass]} из {snmp_total} ONU "
+                f"({int(snmp_info['ratio'] * 100)}%) — вероятно, обрыв/авария ВОЛС")
+    elif snmp_total and los_cnt >= c['mass_min'] and (los_cnt / snmp_total) >= c['mass_ratio']:
+        ratio_pct = int(round(los_cnt * 100 / snmp_total))
+        tag = 'mass_los'
+        note = (f"Массовый LOS/LOSi: {los_cnt} из {snmp_total} ONU "
+                f"({ratio_pct}%) — вероятно, обрыв/авария ВОЛС")
     elif dg_syslog >= c['mass_min']:
         tag = 'mass_dying_gasp'
         note = f'Syslog: {dg_syslog} сообщений DyingGasp с OLT — вероятно, пропало питание'
+    elif reach != 'down' and not snmp_total and _has_firing_alert_prefix(iid, 'GponMassLosi'):
+        tag = 'mass_los'
+        note = 'Alertmanager (GponMassLosi): массовая потеря оптического сигнала ONU'
     elif reach == 'unknown_olt':
         note = f'OLT «{olt}» не найдена в настройках OLTman — проверка доступности невозможна'
     elif reach == 'unknown_service':
         note = 'Connection Service недоступен — проверка OLT и SNMP не выполнена'
+    elif snmp_total:
+        parts = ', '.join(f'{k}: {v}' for k, v in sorted(causes_map.items(), key=lambda kv: -kv[1]))
+        if snmp_mass == 'Unknown':
+            note = f'SNMP: причина отключения ONU не определена ({parts})'
+        else:
+            note = f'Смешанные/единичные причины SNMP ({parts}) — ниже массового порога'
 
     _run_tx(lambda cn: execute(
         cn,
@@ -1424,7 +1464,7 @@ def refresh_incident(inc_id: int) -> bool:
             _safe(enrich)(i, True)
             _safe(check_recovery)(i)
         elif child['status'] == 'recovered':
-            if not child['sessions_total']:
+            if not child['sessions_total'] or not child['analyzed_at'] or child['olt_reach'] in ('', 'unknown_service'):
                 _safe(enrich)(i, True, allow_recovered=True)
             _safe(check_recovery)(i, allow_recovered=True)
     return True

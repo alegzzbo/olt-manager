@@ -10,6 +10,7 @@ from typing import Any
 
 _OLT_RE = re.compile(r"^[^;|\x00-\x1f\x7f-\x9f]{1,128}$")
 _PORT_RE = re.compile(r"^gpon-olt_\d+/\d+/\d+$")
+_IFACE_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,64}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
 
 
@@ -31,16 +32,18 @@ def _ports(value: Any) -> list[str]:
     if value is None:
         return []
     if not isinstance(value, list) or len(value) > 64:
-        raise ValueError("ports must contain at most 64 GPON ports")
+        raise ValueError("ports must contain at most 64 ports")
     out = []
     for port in value:
-        if not isinstance(port, str) or not _PORT_RE.fullmatch(port):
-            raise ValueError("invalid GPON OLT port")
+        if not isinstance(port, str) or ".." in port or not _IFACE_RE.fullmatch(port):
+            raise ValueError("invalid OLT port")
         if port not in out:
             out.append(port)
     # The existing incident contract uses OLT-wide SNMP when more than
-    # eight ports are affected; preserve that behavior rather than rejecting it.
-    return out if len(out) <= 8 else []
+    # eight GPON ports are affected; preserve that behavior rather than rejecting it.
+    if len(out) > 8:
+        return [] if any(_PORT_RE.fullmatch(p) for p in out) else out[:8]
+    return out
 
 
 def _host_alive(host: str, timeout: float = 2.0) -> bool:
@@ -131,18 +134,22 @@ def _enrich_sync(olt: str, ports: list[str], window_min: int,
     summary = None
     snmp_error = ""
     community = cfg.get("community")
-    if reach == "up" and community and cfg.get("vendor", "zte") in ("zte", "zte_c620"):
+    gpon_ports = [p for p in ports if _PORT_RE.fullmatch(p)]
+    non_gpon_only = bool(ports) and not gpon_ports
+    if reach == "up" and community and not non_gpon_only and cfg.get("vendor", "zte") in ("zte", "zte_c620"):
         try:
             from snmp import get_port_offline_info_snmp_sync, get_olt_offline_info_snmp_sync
             since = _since(window_min, started_at)
             data = {}
-            if ports:
-                for port in ports:
-                    rows = get_port_offline_info_snmp_sync(host, community, port, timeout)
+            if gpon_ports:
+                snmp_timeout = max(timeout, 5.0)
+                for port in gpon_ports:
+                    rows = get_port_offline_info_snmp_sync(host, community, port, snmp_timeout)
                     for lead, value in (rows or {}).items():
                         data[(port, lead)] = value
             else:
-                data = get_olt_offline_info_snmp_sync(host, community, timeout)
+                snmp_timeout = max(timeout, 10.0)
+                data = get_olt_offline_info_snmp_sync(host, community, snmp_timeout)
             settings = _incident_settings()
             summary = _summarize(data, since, settings["mass_min"], settings["mass_ratio"])
         except Exception as exc:
