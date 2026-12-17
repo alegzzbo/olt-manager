@@ -157,9 +157,10 @@ def scan_tree(root: Path) -> dict:
     syntax_errors: list[dict] = []
     python_files_scanned = 0
     for path in sorted(root.rglob("*.py")):
-        if any(part in EXCLUDED_PARTS for part in path.parts):
+        rel_parts = path.relative_to(root).parts
+        if any(part in EXCLUDED_PARTS for part in rel_parts):
             continue
-        if "tests" in path.relative_to(root).parts:
+        if "tests" in rel_parts:
             continue
         python_files_scanned += 1
         try:

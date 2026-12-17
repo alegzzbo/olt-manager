@@ -305,6 +305,7 @@ class MultiWorkerRedisStateTests(unittest.TestCase):
 
 
 class OxidizedTimerServiceOwnershipTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
     def test_oxidized_configure_rpc_roundtrips_and_skips_flask_timer(self):
         cfg = {
             "olts": [], "bras": [], "olt_credentials": {},

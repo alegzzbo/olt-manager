@@ -54,6 +54,7 @@ class RecoveryStateClassificationTests(unittest.TestCase):
             )
 
 
+@unittest.skipIf(os.name == "nt", "atomic_write uses POSIX fchmod/dir fsync")
 class AtomicWriteTests(unittest.TestCase):
     def test_directory_fsync_error_is_reported_after_replace(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -108,6 +109,7 @@ class StartupGuardTests(unittest.TestCase):
 
 
 class EnvironmentSafetyTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "symlink creation requires elevated privileges on Windows")
     def test_read_env_rejects_symlink(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

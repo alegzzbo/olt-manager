@@ -116,6 +116,7 @@ class FlaskAppBrasOwnershipTests(unittest.TestCase):
 
 
 class BrasRoutesRpcAndSocketTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
     def test_bras_routes_roundtrip_via_real_rpc_socket_without_legacy_flag(self):
         cfg = _base_settings()
         service_cm = Mock()
@@ -358,6 +359,7 @@ class MonitorAsyncProbeTargetKindTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ApiV1BrasRpcTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
     def test_api_v1_health_and_bras_routes_use_rpc_when_service_owns(self):
         cfg = _base_settings()
         cfg["api_keys"] = [{"key": "k_v1_bras", "role": "admin", "enabled": True}]

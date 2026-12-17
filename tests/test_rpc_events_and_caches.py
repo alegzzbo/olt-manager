@@ -405,6 +405,7 @@ async def _return(value):
 # ══ From test_stage5b_alpha.py ═════════════════════════════════════════════
 
 class Stage5BAlphaTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX fcntl flock")
     def test_owner_lock_excludes_second_process_handle(self):
         with tempfile.TemporaryDirectory() as td:
             path = str(Path(td) / "owner.lock")
@@ -419,6 +420,7 @@ class Stage5BAlphaTests(unittest.TestCase):
             second.acquire()
             second.release()
 
+    @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
     def test_rpc_health_ping_roundtrip(self):
         async def run():
             with tempfile.TemporaryDirectory() as td:

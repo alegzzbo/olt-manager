@@ -71,6 +71,7 @@ import textwrap
 
 # ══ From test_stage5a_rpc.py ═════════════════════════════════════════════
 
+@unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
 class RpcStage5ATests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -174,6 +175,7 @@ class Delta4D5DD3OwnershipTests(unittest.TestCase):
 
 # ══ From test_stage5b_delta4d5d_d3d1.py ═════════════════════════════════════════════
 
+@unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
 class RpcServerLifecycleTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -559,6 +561,7 @@ class _DbShim:
 
 
 class CrashRestartAcceptanceTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX fcntl flock process lock")
     def test_owner_lock_is_released_after_abrupt_process_exit(self):
         from olt_service.lock import OwnershipLock
 
@@ -695,8 +698,8 @@ class CrashRestartAcceptanceTests(unittest.TestCase):
         self.assertEqual([row[0] for row in redis.acked], ["xack", "xdel"])
 
     def test_connection_service_systemd_policy_supports_restart_and_drain(self):
-        unit = (ROOT / "deploy" / "olt-connection.service.example").read_text()
-        self.assertIn("ExecStart=/home/alegzz/olt-man/venv/bin/python -m olt_connection_service", unit)
+        unit = (ROOT / "deploy" / "olt-connection.service.example").read_text(encoding="utf-8")
+        self.assertIn("ExecStart=/opt/olt-man/venv/bin/python -m olt_connection_service", unit)
         self.assertIn("Restart=on-failure", unit)
         self.assertIn("RuntimeDirectory=olt-connection", unit)
         self.assertIn("RuntimeDirectoryMode=0750", unit)
@@ -705,7 +708,7 @@ class CrashRestartAcceptanceTests(unittest.TestCase):
         self.assertIn("KillMode=control-group", unit)
 
     def test_service_acquires_exclusive_lock_before_marking_journal_and_listening(self):
-        source = (ROOT / "olt_connection_service.py").read_text()
+        source = (ROOT / "olt_connection_service.py").read_text(encoding="utf-8")
         acquire = source.index("ownership.acquire()")
         mark = source.index("journal.mark_interrupted")
         listen = source.index("await server.start()")

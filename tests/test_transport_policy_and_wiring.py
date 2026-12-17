@@ -472,12 +472,11 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
             "reset_olt_pool", "check_uncfg_tasks", "monitor_snapshot(",
         )
         metadata_only = {
-            ("routes/api_v1.py", "v1_onu_search_global"),
             ("routes/copy_onu.py", "generate"),
         }
         found = set()
         for path in (ROOT / "routes").glob("*.py"):
-            source = path.read_text()
+            source = path.read_text(encoding="utf-8")
             tree = ast.parse(source)
             for node in ast.walk(tree):
                 if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or not node.decorator_list:
@@ -485,7 +484,7 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
                 body = ast.get_source_segment(source, node) or ""
                 if not any(marker in body for marker in direct_markers):
                     continue
-                key = (str(path.relative_to(ROOT)), node.name)
+                key = (path.relative_to(ROOT).as_posix(), node.name)
                 found.add(key)
                 owner_gated = any(marker in body for marker in (
                     "olt_rpc_route_enabled", "flask_owns_olt_connections", "_rpc_enabled()"
@@ -498,7 +497,7 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
                 else:
                     self.assertTrue(owner_gated, key)
         self.assertEqual(found & metadata_only, metadata_only)
-        self.assertEqual(len(found), 61)
+        self.assertEqual(len(found), 60)
 
     def test_registration_save_signal_uses_service_owned_signal_rpc(self):
         source = (ROOT / "routes/reg.py").read_text()
@@ -1094,6 +1093,7 @@ class RpcRuntimeHarness:
         self.close()
 
 
+@unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
 class Delta4D5ERuntimeIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

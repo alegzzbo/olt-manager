@@ -1,23 +1,57 @@
 #!/usr/bin/env python3
 """
-Миграция: шифрование паролей OLT/BRAS/Zabbix в существующей БД.
+Миграция: шифрование всех секретов настроек в существующей БД.
 
 Запуск:
-    cd /home/alegzz/olt-man
+    cd /opt/olt-man
     python3 tools/migrate_encrypt.py
 
 Что делает:
-    1. Загружает настройки из БД (пароли в plaintext)
-    2. Шифрует все чувствительные поля через crypto.py
-    3. Сохраняет обратно в БД
+    1. Читает сырые строки app_settings из БД (без предварительной расшифровки)
+    2. Проверяет все секретные поля из crypto._secret_fields()
+    3. Если есть незашифрованные значения — шифрует и сохраняет обратно в БД
 
 Безопасно запускать повторно — уже зашифрованные поля (enc:...) не трогает.
 """
-import sys, os
+import json
+import os
+import sys
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+
+def _load_raw_settings() -> dict:
+    from db import db_conn, fetchall
+    raw = {}
+    with db_conn() as conn:
+        rows = fetchall(conn, "SELECT `key`, `value` FROM app_settings")
+    keys = {r['key'] for r in rows} - {'_enc_key', '_enc_key_sha256', '_secret_key'}
+    if keys == {'main'}:
+        blob_row = next(r for r in rows if r['key'] == 'main')
+        return json.loads(blob_row['value'] or '{}')
+    for r in rows:
+        if r['key'] in ('main', '_enc_key', '_enc_key_sha256'):
+            continue
+        try:
+            raw[r['key']] = json.loads(r['value'] or '{}')
+        except Exception:
+            raw[r['key']] = r['value'] or ''
+    return raw
+
+
+def _plaintext_secret_fields(raw_settings: dict) -> list[str]:
+    from crypto import _PREFIX, _secret_fields
+    plain = []
+    for container, field in _secret_fields(raw_settings):
+        val = container.get(field)
+        if isinstance(val, str) and val and not val.startswith(_PREFIX):
+            label = container.get('name') if isinstance(container, dict) else ''
+            plain.append(f'{label}.{field}' if label else field)
+    return plain
+
+
 def main():
-    print('=== Миграция: шифрование паролей в БД ===\n')
+    print('=== Миграция: шифрование секретов в БД ===\n')
 
     # 1. Init DB
     try:
@@ -29,7 +63,7 @@ def main():
 
     # 2. Check crypto module
     try:
-        from crypto import encrypt_value, decrypt_value, encrypt_settings, decrypt_settings
+        from crypto import encrypt_value
         print('✓ crypto.py загружен')
     except ImportError as e:
         print(f'❌ Не найден crypto.py: {e}')
@@ -42,32 +76,12 @@ def main():
         sys.exit(1)
     print(f'✓ Шифрование работает (ключ {"из env" if os.environ.get("OLT_ENCRYPT_KEY") else "из БД"})')
 
-    # 4. Load current settings (decrypt_settings called inside load_settings → plaintext)
-    s = load_settings()
-
-    # 5. Collect what will be encrypted
-    to_encrypt = []
-
-    pw = s.get('olt_credentials', {}).get('password', '')
-    if pw and not pw.startswith('enc:'):
-        to_encrypt.append('olt_credentials.password')
-
-    for olt in s.get('olts', []):
-        if olt.get('password') and not olt['password'].startswith('enc:'):
-            to_encrypt.append(f'olts[{olt.get("name","?")}].password')
-
-    for bras in s.get('bras', []):
-        if bras.get('password') and not bras['password'].startswith('enc:'):
-            to_encrypt.append(f'bras[{bras.get("name","?")}].password')
-
-    if s.get('zabbix', {}).get('token') and not s['zabbix']['token'].startswith('enc:'):
-        to_encrypt.append('zabbix.token')
-
-    if s.get('oxidized', {}).get('token') and not s['oxidized']['token'].startswith('enc:'):
-        to_encrypt.append('oxidized.token')
+    # 4. Inspect RAW DB values so already-encrypted DB is truly a no-op
+    raw_before = _load_raw_settings()
+    to_encrypt = _plaintext_secret_fields(raw_before)
 
     if not to_encrypt:
-        print('\n✅ Все пароли уже зашифрованы — ничего не нужно делать')
+        print('\n✅ Все секреты уже зашифрованы — ничего не нужно делать')
         return
 
     print(f'\nБудут зашифрованы ({len(to_encrypt)} полей):')
@@ -75,63 +89,22 @@ def main():
         print(f'  • {f}')
 
     print('\nСохраняем...')
-    # save_settings calls encrypt_settings internally
+    # load_settings() decrypts existing encrypted values; save_settings() re-encrypts all via strict=True
+    s = load_settings()
     save_settings(s)
     print('✓ Сохранено')
 
-    # 6. Verify — reload and check enc: prefix in raw DB
-    from db import db_conn, fetchall
-    with db_conn() as conn:
-        rows = fetchall(conn, "SELECT `key`, `value` FROM app_settings WHERE `key` IN ('olts','bras','olt_credentials','zabbix','oxidized')")
-
-    import json
-    all_encrypted = True
-    for row in rows:
-        try:
-            val = json.loads(row['value'])
-        except Exception:
-            continue
-        key = row['key']
-
-        if key == 'olt_credentials':
-            pw = val.get('password', '')
-            if pw and not pw.startswith('enc:'):
-                print(f'  ⚠️  {key}.password NOT encrypted: {pw[:10]}...')
-                all_encrypted = False
-            elif pw:
-                print(f'  ✓ {key}.password encrypted')
-
-        elif key == 'olts':
-            for olt in val:
-                pw = olt.get('password', '')
-                if pw and not pw.startswith('enc:'):
-                    print(f'  ⚠️  olts[{olt.get("name")}].password NOT encrypted')
-                    all_encrypted = False
-                elif pw:
-                    print(f'  ✓ olts[{olt.get("name")}].password encrypted')
-
-        elif key == 'bras':
-            for b in val:
-                pw = b.get('password', '')
-                if pw and not pw.startswith('enc:'):
-                    print(f'  ⚠️  bras[{b.get("name")}].password NOT encrypted')
-                    all_encrypted = False
-                elif pw:
-                    print(f'  ✓ bras[{b.get("name")}].password encrypted')
-
-        elif key in ('zabbix', 'oxidized'):
-            tok = val.get('token', '')
-            if tok and not tok.startswith('enc:'):
-                print(f'  ⚠️  {key}.token NOT encrypted')
-                all_encrypted = False
-            elif tok:
-                print(f'  ✓ {key}.token encrypted')
-
+    # 5. Verify raw DB rows without ever printing plaintext secret prefixes
+    remaining = _plaintext_secret_fields(_load_raw_settings())
     print()
-    if all_encrypted:
-        print('✅ Все пароли успешно зашифрованы в БД!')
+    if not remaining:
+        print('✅ Все секреты успешно зашифрованы в БД!')
     else:
-        print('❌ Некоторые пароли не зашифрованы — проверьте ошибки выше')
+        for f in remaining:
+            print(f'  ⚠️  {f} NOT encrypted')
+        print('❌ Некоторые секреты не зашифрованы — проверьте ошибки выше')
+        sys.exit(1)
+
 
 if __name__ == '__main__':
     main()

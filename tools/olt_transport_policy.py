@@ -111,12 +111,16 @@ def _find_reflective_access(root: Path) -> list[dict]:
                                  "kind": "getattr", "name": attr.value})
             if isinstance(node.func, ast.Name) and node.func.id == "__import__" and node.args:
                 mod = node.args[0]
-                if isinstance(mod, ast.Constant) and mod.value in TRANSPORT_MODULES:
+                if isinstance(mod, ast.Constant) and isinstance(mod.value, str) and any(
+                    mod.value == m or mod.value.startswith(m + ".") for m in TRANSPORT_MODULES
+                ):
                     hits.append({"path": path.relative_to(root).as_posix(), "line": node.lineno,
                                  "kind": "__import__", "name": mod.value})
             if isinstance(node.func, ast.Attribute) and node.func.attr == "import_module" and node.args:
                 mod = node.args[0]
-                if isinstance(mod, ast.Constant) and mod.value in TRANSPORT_MODULES:
+                if isinstance(mod, ast.Constant) and isinstance(mod.value, str) and any(
+                    mod.value == m or mod.value.startswith(m + ".") for m in TRANSPORT_MODULES
+                ):
                     hits.append({"path": path.relative_to(root).as_posix(), "line": node.lineno,
                                  "kind": "import_module", "name": mod.value})
     return hits

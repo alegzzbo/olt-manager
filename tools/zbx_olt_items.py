@@ -3,23 +3,26 @@
 Inspect Zabbix items for OLT hosts — helps decide if dashboard data can come from Zabbix.
 
 Usage:
-    python3 tools/zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN
-    python3 tools/zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --host OLT-Name
-    python3 tools/zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --search onu
-    python3 tools/zbx_olt_items.py --url http://10.21.250.28:3000 --token YOUR_TOKEN --search online --limit 100
+    ZABBIX_TOKEN=YOUR_TOKEN python3 tools/zbx_olt_items.py --url http://192.0.2.28:3000
+    ZABBIX_TOKEN=YOUR_TOKEN python3 tools/zbx_olt_items.py --url http://192.0.2.28:3000 --host OLT-Name
+    ZABBIX_TOKEN=YOUR_TOKEN python3 tools/zbx_olt_items.py --url http://192.0.2.28:3000 --search onu
+    ZABBIX_TOKEN=YOUR_TOKEN python3 tools/zbx_olt_items.py --url http://192.0.2.28:3000 --search online --limit 100
 """
-import argparse, sys, re
+import argparse, os, sys, re
 from datetime import datetime
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--url',    required=True)
-    p.add_argument('--token',  required=True)
+    p.add_argument('--token',  default=os.environ.get('ZABBIX_TOKEN', ''),
+                   help='Zabbix API token (prefer ZABBIX_TOKEN env var)')
     p.add_argument('--host',   default=None,  help='Filter by host name (partial)')
     p.add_argument('--search', default=None,  help='Filter items by key_ or name')
     p.add_argument('--limit',  type=int, default=50, help='Max items per group')
     args = p.parse_args()
+    if not args.token:
+        p.error('--token or ZABBIX_TOKEN env var is required')
 
     try:
         from zabbix_utils import ZabbixAPI

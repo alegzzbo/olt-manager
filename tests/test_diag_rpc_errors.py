@@ -51,6 +51,7 @@ class DiagRpcDomainErrorTests(unittest.TestCase):
             with self.assertRaises(OltRpcUnavailable):
                 adapter._call('diagnostics.onu_aggregate', {})
 
+    @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
     def test_missing_onu_over_real_rpc_socket_returns_404_across_diag_and_v1(self):
         token = secrets.token_hex(24)
         with tempfile.TemporaryDirectory(prefix='olt_diag_err_') as tmpdir:
