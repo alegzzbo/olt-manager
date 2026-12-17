@@ -16,7 +16,7 @@ def _get_olt_state_lock(olt_name: str) -> threading.Lock:
         return _olt_state_locks[olt_name]
 
 from flask import Blueprint, jsonify, request
-from auth import login_required
+from auth import login_required, admin_required
 import snmp_first as _sf
 from validators import safe_onu_iface as _safe_onu_iface, safe_olt_port as _safe_olt_port, canon_iface as _canon_iface
 try:
@@ -61,8 +61,29 @@ def _fast_fail_dead_olt():
     if reason:
         return jsonify({'error': f'OLT {olt_name} недоступна: {reason}'}), 503
     return None
-_RE_ONU     = re.compile(r'gpon-onu_(\d+/\d+/\d+):(\d+)')
+_RE_ONU     = re.compile(r'^gpon-onu_(\d+/\d+/\d+):(\d+)$')
 _RE_OLT_PORT = re.compile(r'^gpon-olt_\d+/\d+/\d+$')
+_RE_IDX     = re.compile(r'^\d+/\d+/\d+:\d+$')
+
+
+def _clean_idx_list(raw, max_items: int = 256) -> list[str]:
+    if not isinstance(raw, list) or len(raw) > max_items:
+        raise ValueError(f'idx_list: список до {max_items} элементов')
+    out = []
+    for item in raw:
+        s = str(item).strip()
+        if not _RE_IDX.fullmatch(s):
+            raise ValueError(f'Некорректный индекс ONU: {s!r}')
+        out.append(s)
+    return out
+
+
+def _validate_flap_ports(ports) -> list[str]:
+    if (not isinstance(ports, list) or not 1 <= len(ports) <= 4 or
+            any(str(p) not in {'1', '2', '3', '4'} for p in ports) or
+            len({str(p) for p in ports}) != len(ports)):
+        raise ValueError('ports must be a unique selection from 1, 2, 3, 4')
+    return [str(p) for p in ports]
 
 
 def _raise_if_error(outs):
@@ -437,10 +458,12 @@ def port_action():
     _, onu_id, olt_port = _onu_parts(onu_addr)
 
     if action == 'flap' and olt_rpc_route_enabled("OLT_RPC_ROUTING"):
-        if (not isinstance(ports, list) or not 1 <= len(ports) <= 4 or
-                any(str(p) not in {'1', '2', '3', '4'} for p in ports) or
-                len({str(p) for p in ports}) != len(ports)):
-            return jsonify({'error': 'ports must be a unique selection from 1, 2, 3, 4'}), 400
+        if not isinstance(olt_name, str) or not olt_name.strip() or not onu_addr:
+            return jsonify({'error': 'olt and onu_addr are required'}), 400
+        try:
+            ports = _validate_flap_ports(ports)
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
         operation_id = (d.get('operation_id') or uuid.uuid4().hex)
         if not isinstance(operation_id, str) or not re.fullmatch(
                 r'[A-Za-z0-9][A-Za-z0-9_.:-]{7,95}', operation_id):
@@ -496,6 +519,10 @@ def port_action():
         if action == 'flap':
             if not onu_addr or not ports:
                 return jsonify({'error': 'onu_addr and ports required'}), 400
+            try:
+                ports = _validate_flap_ports(ports)
+            except ValueError as exc:
+                return jsonify({'error': str(exc)}), 400
             result = _flap_ports(olt_name, cfg, onu_addr, ports)
             audit(user, 'port_action:flap', olt_name,
                   f'onu={onu_addr} ports={ports} pause=1s')
@@ -538,19 +565,19 @@ def _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports):
         C = G = p       # C620 sub-mode prompt names unverified → generic '#'
     conf = vcmd(cfg, 'conf_t')
 
-    if action == 'disable_onu':
+    if action == 'disable_onu' and onu_addr:
         # disable on gpon-onu interface (not shutdown)
         return [(conf, C), (f'interface {onu_addr}', p),
                 ('disable', p), ('!', p), ('exit', p)]
-    if action == 'enable_onu':
+    if action == 'enable_onu' and onu_addr:
         # enable on gpon-onu interface
         return [(conf, C), (f'interface {onu_addr}', p),
                 ('enable', p), ('!', p), ('exit', p)]
-    if action == 'shutdown_onu':
+    if action == 'shutdown_onu' and onu_addr:
         # shutdown on gpon-onu interface
         return [(conf, C), (f'interface {onu_addr}', p),
                 ('shutdown', p), ('!', p), ('exit', p)]
-    if action == 'no_shutdown_onu':
+    if action == 'no_shutdown_onu' and onu_addr:
         # no shutdown on gpon-onu interface
         return [(conf, C), (f'interface {onu_addr}', p),
                 ('no shutdown', p), ('!', p), ('exit', p)]
@@ -563,7 +590,7 @@ def _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports):
     if action == 'reset' and olt_port:
         return [(conf, C), (f'interface {olt_port}', p),
                 ('reset', p), ('!', p), ('exit', p)]
-    if action == 'reboot':
+    if action == 'reboot' and onu_addr:
         return [(conf, C), (f'pon-onu-mng {onu_addr}', G),
                 ('reboot', 'yes/no'), ('yes', G), ('!', p), ('exit', p)]
     if action == 'delete' and olt_port and onu_id:
@@ -1075,7 +1102,10 @@ def port_state_time():
     if onu_addr:
         try: onu_addr = _safe_onu_iface(onu_addr)
         except ValueError as _e: return jsonify({'error': str(_e)}), 400
-    idx_list = d.get('idx_list', [])
+    try:
+        idx_list = _clean_idx_list(d.get('idx_list', []))
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     _, _, olt_port = _onu_parts(onu_addr)
     if not olt_port:
         return jsonify({'error': 'bad onu_addr'}), 400
@@ -1191,20 +1221,26 @@ def _states_summary(states: list) -> dict:
 @login_required
 def olt_state_all():
     """All ONU on OLT: SNMP first, Telnet 'sh gpon onu state' fallback."""
-    d = request.json or {}
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        return jsonify({'error': 'bad json'}), 400
     olt_name = d.get('olt')
-    lock = _get_olt_state_lock(olt_name or '')
+    if not isinstance(olt_name, str) or not olt_name.strip():
+        return jsonify({'error': 'olt required'}), 400
+    olt_name = olt_name.strip()
+    try:
+        cfg = get_olt_config(olt_name)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 404
+    lock = _get_olt_state_lock(cfg['host'])
     if not lock.acquire(blocking=False):
         return jsonify({'error': 'Запрос уже выполняется для этого OLT'}), 429
     try:
-        if not olt_name:
-            return jsonify({'error': 'olt required'}), 400
         if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=90.0).state_all(olt_name)
             states = result.get('states', [])
         else:
-            cfg = get_olt_config(olt_name)
             states = _olt_states_any(olt_name, cfg)
         return jsonify({'states': states, 'summary': _states_summary(states)})
     except Exception as e:
@@ -1221,9 +1257,14 @@ def olt_state_time():
     Body: {olt, idx_list: ['1/1/2:5', ...]}  — only offline ONU passed.
     SNMP (one bulk read for the whole OLT) first; Telnet detail-info only for the rest.
     """
-    d = request.json or {}
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify({'error': 'bad json'}), 400
     olt_name = d.get('olt')
-    idx_list = d.get('idx_list', [])
+    try:
+        idx_list = _clean_idx_list(d.get('idx_list', []))
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     if not idx_list:
         return jsonify({'times': {}})
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
@@ -1544,14 +1585,17 @@ def snmp_interfaces():
 
 @diag_bp.post('/snmp/walk_debug')
 @login_required
+@admin_required
 def snmp_walk_debug():
     """
     Debug: walk any OID and return raw results.
     Body: {olt, oid}
     """
-    d = request.json or {}
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        return jsonify({'error': 'bad json'}), 400
     olt_name = d.get('olt', '')
-    oid      = d.get('oid', '').strip()
+    oid      = str(d.get('oid', '')).strip()
     if not oid:
         return jsonify({'error': 'oid required'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
@@ -1562,7 +1606,7 @@ def snmp_walk_debug():
             return jsonify({"error": safe_error(e)}), 503
     # Basic OID format check
     import re as _re
-    if not _re.match(r'^[\d.]+$', oid):
+    if len(oid) > 512 or not _re.match(r'^[\d.]+$', oid):
         return jsonify({'error': 'invalid OID format'}), 400
     try:
         # This debug endpoint constructs SnmpSession directly instead of using
@@ -1582,7 +1626,7 @@ def snmp_walk_debug():
             async with SnmpSession(addr=cfg['host'], community=community, timeout=15.0) as s:
                 async for full_oid, val in s.getnext(oid):
                     # Stop if walked out of subtree
-                    if not full_oid.startswith(oid):
+                    if full_oid != oid and not full_oid.startswith(oid + '.'):
                         break
                     suffix = full_oid[len(oid)+1:] if full_oid.startswith(oid+'.') else full_oid
                     # Decode value for display
@@ -1598,6 +1642,8 @@ def snmp_walk_debug():
                     else:
                         display = str(val)
                     results.append({'oid': full_oid, 'suffix': suffix, 'value': display, 'raw_type': type(val).__name__})
+                    if len(results) >= 1000:
+                        break
             return results
 
         rows = asyncio.run(_walk())

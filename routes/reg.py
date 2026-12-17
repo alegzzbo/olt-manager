@@ -284,11 +284,16 @@ def get_profiles():
 @login_required
 def vlan_from_profile():
     """Get default VLAN from a service profile config. Uses Oxidized cache first."""
-    d = request.json or {}
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify({'error': 'bad json'}), 400
     olt_name = d.get('olt')
-    profile  = d.get('profile', '').strip()
+    profile  = str(d.get('profile', '')).strip()
     if not profile:
         return jsonify({'vlan': ''})
+    from cli_safe import RE_ONU_TYPE
+    if not RE_ONU_TYPE.fullmatch(profile):
+        return jsonify({'error': 'Некорректное имя профиля'}), 400
     if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
@@ -1114,7 +1119,9 @@ def save_signal():
     Updates the registrations row with signal levels.
     Body: {olt, onu_iface, sn}
     """
-    d = request.json or {}
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify({'error': 'bad json'}), 400
     olt_name  = d.get('olt', '')
     onu_iface = d.get('onu_iface', '')
     # 'sn' field accepted in request body for API compatibility but not used internally
@@ -1122,6 +1129,11 @@ def save_signal():
 
     if not olt_name or not onu_iface:
         return jsonify({'error': 'olt and onu_iface required'}), 400
+    try:
+        from validators import safe_onu_iface
+        onu_iface = safe_onu_iface(onu_iface)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
 
     try:
         if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
@@ -1132,8 +1144,8 @@ def save_signal():
             cfg = get_olt_config(olt_name)
             sigs = _poll_onu_signals(olt_name, cfg, onu_iface)
 
-        rx = sigs.get('onu_rx') or sigs.get('olt_rx')
-        tx = sigs.get('onu_tx') or sigs.get('olt_tx')
+        rx = sigs['onu_rx'] if sigs.get('onu_rx') is not None else sigs.get('olt_rx')
+        tx = sigs['onu_tx'] if sigs.get('onu_tx') is not None else sigs.get('olt_tx')
 
         if rx is not None or tx is not None:
             from db import db_conn, execute as db_exec

@@ -748,3 +748,75 @@ class BootstrapAdminTests(unittest.TestCase):
             args = execute.call_args.args[2]
             self.assertEqual(args[0], 'admin')
             self.assertTrue(check_password_hash(args[1], 'long-test-password'))
+
+
+class SecurityHardeningRegressionTests(unittest.TestCase):
+    def test_save_setting_key_encrypts_olt_passwords_and_blocks_internal_keys(self):
+        written = {}
+
+        def fake_exec(_conn, _sql, params):
+            written[params[0]] = params[1]
+
+        with patch('crypto._get_fernet', return_value=Fernet(Fernet.generate_key())), \
+             patch('db.db_conn'), patch('db.execute', side_effect=fake_exec), \
+             patch('cluster_state.bump_epoch', return_value=None):
+            db.save_setting_key('olts', [{'name': 'OLT1', 'host': '10.0.0.1', 'password': 'secret-pw'}])
+        import json as _json
+        stored = _json.loads(written['olts'])
+        self.assertTrue(stored[0]['password'].startswith('enc:'))
+        for bad_key in ('db', 'main', '_enc_key', '_enc_key_sha256'):
+            with self.assertRaises(ValueError):
+                db.save_setting_key(bad_key, 'x')
+
+    def test_cli_safe_blocks_abbreviations_and_do(self):
+        for bad in ('ex', 'exi', 'en', 'ena', 'wr', 'rel', 'do reload', 'int gpon-olt_1/1/1', 'inte gpon-onu_1/1/1:1'):
+            with self.assertRaises(UnsafeCommand, msg=bad):
+                check_cli_line(bad)
+        self.assertEqual(check_cli_line('interface eth eth_0/1 speed auto'), 'interface eth eth_0/1 speed auto')
+
+    def test_login_rate_limit_enforces_full_block_duration(self):
+        auth._login_attempts.clear()
+        auth._login_blocked_until.clear()
+        base = 10000.0
+        with patch('cluster_state.check_sliding_rate_limit', return_value=None):
+            with patch('auth.time.time', return_value=base):
+                for _ in range(auth.LOGIN_MAX_ATTEMPTS):
+                    ok, _ = auth._check_rate_limit('192.0.2.50')
+                    self.assertTrue(ok)
+                ok, retry = auth._check_rate_limit('192.0.2.50')
+                self.assertFalse(ok)
+                self.assertGreater(retry, 300)
+            # Past LOGIN_WINDOW_SEC (300s) but still inside LOGIN_BLOCK_SEC (600s)
+            with patch('auth.time.time', return_value=base + auth.LOGIN_WINDOW_SEC + 50):
+                ok, retry = auth._check_rate_limit('192.0.2.50')
+                self.assertFalse(ok)
+                self.assertGreater(retry, 0)
+        auth._login_attempts.clear()
+        auth._login_blocked_until.clear()
+
+    def test_vlogs_run_query_blocks_loopback_ssrf(self):
+        import incident_vlogs
+        with self.assertRaises(ValueError):
+            incident_vlogs.run_query({'vlogs_url': 'http://127.0.0.1:9428'}, '*', '2026-01-01 00:00:00', '2026-01-01 00:05:00')
+
+    def test_rotation_update_rows_stores_fingerprint_never_plaintext_key(self):
+        from tools import rotate_olt_secrets as rot
+        executed = []
+
+        class _Cur:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def execute(self, sql, params=()):
+                executed.append((sql, params))
+
+        class _Conn:
+            def cursor(self): return _Cur()
+
+        new_key = Fernet.generate_key().decode('ascii')
+        old_values = rot.update_rows(_Conn(), {'olts': []}, {'olts': '[]', '_enc_key': 'legacy-key'}, False, new_key)
+        self.assertEqual(old_values['_enc_key'], 'legacy-key')
+        for sql, params in executed:
+            self.assertNotIn(new_key, str(params))
+        self.assertTrue(any(rot.DB_KEY_MARKER_KEY in str(params) and rot.key_fingerprint(new_key) in str(params) for _, params in executed))
+        self.assertTrue(any("DELETE FROM app_settings WHERE `key`='_enc_key'" in sql for sql, _ in executed))
+        self.assertEqual(rot.classify_recovery_state(new_key, rot.key_fingerprint(new_key), 'old', 'legacy-key'), 'new')

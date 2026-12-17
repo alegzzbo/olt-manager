@@ -978,8 +978,8 @@ def _load_settings_from_db(status: dict | None = None) -> dict:
                 for r in rows:
                     if r['key'] == 'main':
                         continue  # skip legacy blob if mixed
-                    if r['key'] == '_enc_key':
-                        continue  # skip encryption key (handled by crypto module)
+                    if r['key'] in ('_enc_key', '_enc_key_sha256'):
+                        continue  # skip encryption key / rotation marker
                     try:
                         raw[r['key']] = json.loads(r['value'] or '{}')
                     except Exception:
@@ -1023,7 +1023,7 @@ def _save_settings_kv(s: dict) -> None:
         execute(conn, "DELETE FROM app_settings WHERE `key`='main'")
         sql = upsert_sql('app_settings', ['key', 'value'], 'key')
         for key, val in s.items():
-            if key == 'db':
+            if key in ('db', 'main', '_enc_key', '_enc_key_sha256'):
                 continue
             encoded = json.dumps(val, ensure_ascii=False)
             execute(conn, sql, (key, encoded))
@@ -1079,9 +1079,11 @@ def save_settings(s: dict) -> None:
 def save_setting_key(key: str, value) -> None:
     """Атомарно обновить один ключ настроек, не затрагивая остальные ключи."""
     global _settings_version, _settings_epoch_seen
-    if key in ('db', 'main', '_enc_key'):
+    if key in ('db', 'main', '_enc_key', '_enc_key_sha256'):
         raise ValueError(f'Forbidden setting key: {key!r}')
-    encoded = json.dumps(value, ensure_ascii=False)
+    from crypto import encrypt_settings
+    stored_val = encrypt_settings({key: value}, strict=True)[key]
+    encoded = json.dumps(stored_val, ensure_ascii=False)
     with _settings_lock:
         with db_conn() as conn:
             execute(conn, upsert_sql('app_settings', ['key', 'value'], 'key'),

@@ -1291,15 +1291,22 @@ def _inc_event_meta(inc: dict) -> dict:
 
 def _send(text: str) -> None:
     c = cfg()
-    try:
-        import requests
-        if c.get('telegram_token') and c.get('telegram_chat_id'):
+    import requests
+    from urlguard import validate_url
+    if c.get('telegram_token') and c.get('telegram_chat_id'):
+        try:
             requests.post(f"https://api.telegram.org/bot{c['telegram_token']}/sendMessage",
-                          json={'chat_id': c['telegram_chat_id'], 'text': text}, timeout=5)
-        if c.get('notify_url'):
-            requests.post(c['notify_url'], json={'text': text}, timeout=5)
-    except Exception as e:
-        log.warning(f'notify: {e}')
+                          json={'chat_id': c['telegram_chat_id'], 'text': text},
+                          timeout=5, allow_redirects=False)
+        except Exception as e:
+            log.warning(f'notify telegram: {e}')
+    if c.get('notify_url'):
+        try:
+            notify_url = str(c['notify_url']).strip()
+            validate_url(notify_url)
+            requests.post(notify_url, json={'text': text}, timeout=5, allow_redirects=False)
+        except Exception as e:
+            log.warning(f'notify webhook: {e}')
 
 
 def _notify_new(inc_id: int) -> None:

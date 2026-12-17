@@ -116,8 +116,8 @@ def _get_olt_cfg_cache() -> dict:
             community= olt.get('community') or global_creds.get('community', 'public')
             login_cfg= VENDOR_LOGIN.get(vendor, VENDOR_LOGIN['zte'])
             cfg = {
-                'name':            olt['name'],
-                'host':            olt['host'],
+                'name':            olt.get('name', ''),
+                'host':            olt.get('host', ''),
                 'vendor':          vendor,
                 'username':        username,
                 'password':        password,

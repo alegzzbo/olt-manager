@@ -28,15 +28,15 @@ RE_ONU_TYPE = re.compile(r'^[\w.+\-/]{1,64}$')
 # конфигурации ONU, перегружать/стирать устройство или выгружать конфиг наружу.
 _DENY = re.compile(
     r'^(?:no\s+)?(?:(?:'
-    r'reload|reboot|restart|erase|format|delete|del|copy|upload|download|backup|restore|'
-    r'factory|boot|write\s+(?:erase|file|memory\s+\S)|'
-    r'username|enable|password|secret|aaa|radius(?:-server)?|tacacs(?:-server)?|'
+    r'reload|reloa|relo|rel|reboot|restart|erase|format|delete|del|copy|upload|download|backup|restore|'
+    r'factory|boot|do|write|writ|wri|wr|'
+    r'username|enable|enab|ena|en|password|secret|aaa|radius(?:-server)?|tacacs(?:-server)?|'
     r'snmp(?:-server|-agent)?|community|ssh|telnet|ftp|tftp|sftp|scp|ntp|syslog|logging|'
     r'banner|hostname|'
-    r'configure|conf|config|end|exit|quit|logout|return|!'
+    r'configure|config|conf|end|exit|exi|ex|quit|qui|qu|logout|return|!'
     r')(?![\w-])|'
-    # смена контекста: интерфейсы порта/ONU/vlan и т.п. (interface eth ... внутри pon-onu-mng допустим)
-    r'interface\s+(?:gpon|xgpon|xpon|epon|vport|vlan|loopback|smartgroup|mgmt|gei|xgei|tgei))',
+    # смена контекста: любые interface / int кроме `interface eth ...` внутри pon-onu-mng
+    r'int(?:erface|erfac|erfa|erf|er|e)?\s+(?!eth(?:\s|$)))',
     re.I)
 
 

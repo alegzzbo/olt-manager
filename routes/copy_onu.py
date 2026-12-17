@@ -1308,13 +1308,20 @@ def preview_conflict():
         return jsonify({'error': f'Oxidized недоступен: {e}'}), 500
 
     # Cache OLT configs — one fetch per OLT
+    from urllib.parse import quote as _url_quote
     olt_configs: dict[str, str] = {}
     for m in matches:
-        olt_name = m.get('olt_name', '')
+        if not isinstance(m, dict):
+            continue
+        olt_name = str(m.get('olt_name', '')).strip()
         if not olt_name or olt_name in olt_configs:
             continue
-        group = nodes.get(olt_name, '')
-        path  = f'/node/fetch/{group}/{olt_name}' if group else f'/node/fetch/{olt_name}'
+        if olt_name not in nodes:
+            return jsonify({'error': f'Неизвестный узел Oxidized: {olt_name}'}), 400
+        group = nodes[olt_name]
+        enc_name = _url_quote(olt_name, safe='')
+        path = (f'/node/fetch/{_url_quote(group, safe="")}/{enc_name}'
+                if group else f'/node/fetch/{enc_name}')
         try:
             olt_configs[olt_name] = _canon(_oxidized_get(oxd_url, path, 30).text)
         except Exception as e:

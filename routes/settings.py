@@ -87,17 +87,21 @@ def settings_get():
 @login_required
 @admin_required
 def settings_post():
-    d = request.json or {}
-    if not d:
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict) or not d:
         return jsonify({'error': 'Empty request'}), 400
-    d.pop('_secret_key', None)  # never allow client to overwrite secret key
+    for reserved in ('_secret_key', '_enc_key', '_enc_key_sha256', 'main', 'db'):
+        d.pop(reserved, None)  # never allow client to overwrite internal keys
     with settings_write_lock():
         old = load_settings()
 
         # Preserve original api_keys — client only gets masked versions (key[:8]+'…')
         # so we must not overwrite with masked values
         incoming_keys = d.get('api_keys', [])
-        if any('…' in str(k.get('key', '')) for k in incoming_keys):
+        if not isinstance(incoming_keys, list) or any(
+            not isinstance(k, dict) or '…' in str(k.get('key', ''))
+            for k in incoming_keys
+        ):
             d['api_keys'] = old.get('api_keys', [])  # keep originals from DB
         save_settings(d)
         invalidate_settings_cache()
@@ -143,8 +147,12 @@ def settings_post():
     if flask_owns_olt_connections():
         cm.stop_oxidized_timer()
         oxd = d.get('oxidized', {})
-        if oxd.get('auto_sync') and oxd.get('url'):
-            cm.start_oxidized_timer(int(oxd.get('auto_sync_interval', 3600)))
+        if isinstance(oxd, dict) and oxd.get('auto_sync') and oxd.get('url'):
+            try:
+                interval = max(60, min(86400, int(oxd.get('auto_sync_interval', 3600))))
+            except (TypeError, ValueError):
+                interval = 3600
+            cm.start_oxidized_timer(interval)
     return jsonify({'ok': True})
 
 
@@ -153,8 +161,8 @@ def _apply_local_olt_runtime_settings(old: dict, d: dict) -> None:
     # Reset pools for OLTs whose credentials changed
     old_creds_global = old.get('olt_credentials', {})
     new_creds_global = d.get('olt_credentials', {})
-    global_changed = (old_creds_global.get('username') != new_creds_global.get('username') or
-                      old_creds_global.get('password') != new_creds_global.get('password'))
+    global_user_changed = old_creds_global.get('username') != new_creds_global.get('username')
+    global_pw_changed = old_creds_global.get('password') != new_creds_global.get('password')
 
     old_olts = {o['host']: o for o in old.get('olts', []) if o.get('host')}
     for olt in d.get('olts', []):
@@ -165,7 +173,11 @@ def _apply_local_olt_runtime_settings(old: dict, d: dict) -> None:
         # Check if per-OLT or global credentials changed
         pw_changed = olt.get('password') != old_olt.get('password')
         user_changed = olt.get('username') != old_olt.get('username')
-        if (pw_changed or user_changed or (global_changed and not olt.get('password'))
+        inherited_changed = (
+            (global_pw_changed and not olt.get('password'))
+            or (global_user_changed and not olt.get('username'))
+        )
+        if (pw_changed or user_changed or inherited_changed
                 or (olt.get('pool_size') or d.get('olt_pool_size', 1)) != (old_olt.get('pool_size') or old.get('olt_pool_size', 1))):
             cm.reset_olt_pool(host)
 

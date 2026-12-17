@@ -63,9 +63,23 @@ def connect():
 @bras_bp.post('/search')
 @login_required
 def search():
-    query = (request.json or {}).get('query', '').strip()
+    import re
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({'error': 'Некорректный запрос'}), 400
+    raw_q = body.get('query', '')
+    if not isinstance(raw_q, str):
+        return jsonify({'error': 'Некорректный запрос'}), 400
+    query = raw_q.strip()
     if not query:
         return jsonify({'error': 'Пустой запрос'}), 400
+    if len(query) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in query):
+        return jsonify({'error': 'Некорректный запрос'}), 400
+    is_mac = bool(re.fullmatch(
+        r'(?:[0-9a-fA-F]{4}\.){2}[0-9a-fA-F]{4}|'
+        r'(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|[0-9a-fA-F]{12}', query))
+    if not is_mac and not re.fullmatch(r'[\w.@:+-]{1,128}', query, re.UNICODE):
+        return jsonify({'error': 'Некорректный запрос'}), 400
     try:
         if _rpc_enabled():
             result = _rpc().bras_search(query)
@@ -104,9 +118,12 @@ def clear():
 @bras_bp.post('/clear_all')
 @login_required
 def clear_all():
-    sessions = (request.json or {}).get('sessions', [])
-    if not sessions:
+    body = request.get_json(silent=True)
+    sessions = body.get('sessions', []) if isinstance(body, dict) else []
+    if not isinstance(sessions, list) or not sessions:
         return jsonify({'error': 'Нет сессий'}), 400
+    if len(sessions) > 200:
+        return jsonify({'error': 'Слишком много сессий (максимум 200)'}), 400
     user = get_current_user()
     from validators import safe_bras_interface
     try:

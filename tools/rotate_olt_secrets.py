@@ -32,13 +32,36 @@ from typing import Any
 
 try:
     from cryptography.fernet import Fernet, InvalidToken
-except ImportError as exc:
-    raise SystemExit("Missing dependency: cryptography. Install it in the application virtualenv.") from exc
+except ImportError:
+    Fernet = None  # type: ignore[assignment]
+    InvalidToken = Exception  # type: ignore[assignment,misc]
 
 PREFIX = "enc:"
-DEFAULT_ENV = "/home/alegzz/olt-man/.env"
+DB_KEY_MARKER_KEY = "_enc_key_sha256"
+DEFAULT_ENV = "/opt/olt-man/.env"
 DEFAULT_BACKUP = "/var/backups/olt-man/database/pre-key-rotation.sql.gz"
 DEFAULT_RECOVERY_DIR = "/etc/olt-man/recovery"
+
+
+def _require_fernet():
+    if Fernet is None:
+        raise RotationError(
+            "Missing dependency: cryptography. Run this command with the application virtualenv."
+        )
+    return Fernet
+
+
+def key_fingerprint(key_text: str) -> str:
+    return hashlib.sha256(key_text.encode("utf-8")).hexdigest()
+
+
+def _db_marker_from_rows(rows: dict[str, str]) -> str:
+    return str(rows.get(DB_KEY_MARKER_KEY) or rows.get("_enc_key") or "")
+
+
+def _file_sha256(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 # Deliberately fixed test-only paths and MariaDB identity.  These are not
 # configurable from the command line: the isolated mode must never be pointed
@@ -450,15 +473,23 @@ def verify_innodb(conn) -> int:
 
 
 def check_service_stopped() -> None:
-    units = ("olt-man.service", "olt-connection.service", "olt-event-bridge.service")
+    units = (
+        "olt-man.service",
+        "olt-connection.service",
+        "olt-event-bridge.service",
+        "olt-man-podman.service",
+    )
     try:
         for unit in units:
             result = subprocess.run(
-                ["systemctl", "is-active", "--quiet", unit],
-                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                ["systemctl", "show", "-p", "ActiveState", "--value", unit],
+                check=False, capture_output=True, text=True,
             )
-            if result.returncode == 0:
-                raise RotationError(f"{unit} is still active; stop all settings writers first")
+            state = (result.stdout or "").strip().lower()
+            if state and state not in ("inactive", "failed"):
+                raise RotationError(
+                    f"{unit} is in state {state!r}; stop all settings writers first"
+                )
     except FileNotFoundError as exc:
         raise RotationError("systemctl unavailable; refusing production apply") from exc
     # Also stop cron jobs, ad-hoc scripts, and any external settings writers.
@@ -501,13 +532,20 @@ def update_rows(conn, new_settings: dict[str, Any], old_raw: dict[str, str], leg
                     (key, encoded),
                 )
 
+    # Never store the live production Fernet key in MariaDB app_settings._enc_key.
+    # Record only its non-reversible SHA-256 fingerprint for state classification
+    # and remove any legacy plaintext _enc_key row (preserving both in old_values for rollback).
     old_values["_enc_key"] = old_raw.get("_enc_key")
+    old_values[DB_KEY_MARKER_KEY] = old_raw.get(DB_KEY_MARKER_KEY)
+    marker = key_fingerprint(new_fernet)
     with conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO app_settings (`key`,`value`) VALUES ('_enc_key',%s) "
+            "INSERT INTO app_settings (`key`,`value`) VALUES (%s,%s) "
             "ON DUPLICATE KEY UPDATE `value`=VALUES(`value`)",
-            (new_fernet,),
+            (DB_KEY_MARKER_KEY, marker),
         )
+        if "_enc_key" in old_raw:
+            cur.execute("DELETE FROM app_settings WHERE `key`='_enc_key'")
     return old_values
 
 
@@ -544,11 +582,12 @@ def read_db_enc_key(env: dict[str, str]) -> str:
     conn = connect_db(env)
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT `value` FROM app_settings WHERE `key`='_enc_key'")
-            row = cur.fetchone()
-        if not row or not row.get("value"):
-            raise RotationError("MariaDB _enc_key is missing; state cannot be classified")
-        return str(row["value"])
+            cur.execute(
+                "SELECT `key`, `value` FROM app_settings WHERE `key` IN ('_enc_key', %s)",
+                (DB_KEY_MARKER_KEY,),
+            )
+            rows = {str(r["key"]): str(r["value"]) for r in cur.fetchall() if r.get("value")}
+        return _db_marker_from_rows(rows)
     finally:
         conn.close()
 
@@ -558,8 +597,8 @@ def verify_restored_state(env: dict[str, str], old_rows: dict[str, str | None],
     conn = connect_db(env)
     try:
         settings, rows, _legacy = load_settings_rows(conn)
-        if rows.get("_enc_key") != old_db_key_text:
-            raise RotationError("Restored MariaDB _enc_key does not match its previous DB fallback key")
+        if _db_marker_from_rows(rows) != old_db_key_text:
+            raise RotationError("Restored MariaDB key marker does not match its previous state")
         count = verify_new_secrets(settings, old_key_text.encode("ascii"))
         if count == 0:
             raise RotationError("Restored settings contain no verifiable encrypted secrets")
@@ -580,12 +619,13 @@ def mark_journal(path: Path | None, journal: dict[str, Any] | None,
 
 def classify_recovery_state(current_env_key: str, db_key: str,
                             old_env_key: str, old_db_key: str) -> str:
-    """Classify only the two states allowed by the write ordering."""
+    """Classify only the states allowed by the write ordering."""
     if current_env_key == old_env_key and db_key == old_db_key:
         return "old"
     if current_env_key and current_env_key != old_env_key and db_key == old_db_key:
         return "env_new_db_old"
-    if current_env_key and current_env_key != old_env_key and db_key == current_env_key:
+    if (current_env_key and current_env_key != old_env_key
+            and db_key in (current_env_key, key_fingerprint(current_env_key))):
         return "new"
     raise RotationError(
         "Environment and MariaDB keys form an unexpected pair; refusing automatic recovery"
@@ -638,13 +678,15 @@ def run_recover(args) -> None:
         raise
     except Exception as exc:
         raise RotationError("Recovery journal lacks valid previous environment/DB snapshot metadata") from exc
-    if not isinstance(old_rows, dict) or not old_rows.get("_enc_key"):
-        raise RotationError("Recovery journal is missing the previous DB fallback key")
-    old_db_key_text = str(old_rows["_enc_key"])
-    try:
-        Fernet(old_db_key_text.encode("ascii"))
-    except Exception as exc:
-        raise RotationError("Recovery journal contains an invalid previous DB fallback key") from exc
+    _require_fernet()
+    if not isinstance(old_rows, dict):
+        raise RotationError("Recovery journal is missing the previous DB row snapshot")
+    old_db_key_text = _db_marker_from_rows({k: v for k, v in old_rows.items() if v})
+    if old_rows.get("_enc_key") and not old_rows.get(DB_KEY_MARKER_KEY):
+        try:
+            Fernet(str(old_rows["_enc_key"]).encode("ascii"))
+        except Exception as exc:
+            raise RotationError("Recovery journal contains an invalid previous DB fallback key") from exc
     current_key_text = current_env.get("OLT_ENCRYPT_KEY", "")
     if current_key_text not in (old_key_text, ""):
         try:
@@ -713,7 +755,28 @@ def run_guard(args) -> None:
         validate_guard_status(path, journal)
     print("Recovery guard: no unresolved key rotations; startup allowed.")
 
+def run_purge(args) -> None:
+    """Remove accepted (terminal) recovery journals so old credentials do not linger on disk."""
+    recovery_dir = Path(args.recovery_dir)
+    if recovery_dir.is_symlink() or not recovery_dir.is_dir():
+        raise RotationError("Recovery directory is not a trusted directory")
+    st = recovery_dir.stat()
+    if st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o700:
+        raise RotationError("Recovery directory must be root-owned mode 0700")
+    targets = [Path(args.journal)] if args.journal else sorted(recovery_dir.glob("rotation-*.json"))
+    removed = 0
+    for path in targets:
+        if path.parent.resolve() != recovery_dir.resolve():
+            raise RotationError("Journal path must reside directly inside recovery directory")
+        journal = load_journal(path)
+        validate_guard_status(path, journal)
+        path.unlink()
+        removed += 1
+    print(f"Purged {removed} terminal recovery journal(s).")
+
+
 def run_readonly(args, mode: str) -> None:
+    _require_fernet()
     env_path = Path(args.env_file)
     _, env = read_env(env_path)
     if env.get(TEST_MODE_VARIABLE) == "1":
@@ -731,9 +794,8 @@ def run_readonly(args, mode: str) -> None:
     try:
         settings, rows, legacy = load_settings_rows(conn)
         db_key = rows.get("_enc_key", "")
-        if not db_key:
-            raise RotationError("app_settings._enc_key is missing")
-        Fernet(db_key.encode("ascii"))
+        if db_key:
+            Fernet(db_key.encode("ascii"))
         new_key = Fernet.generate_key()
         transformed, count = transform_secrets(settings, old_key, new_key)
         verified = verify_new_secrets(transformed, new_key)
@@ -745,13 +807,14 @@ def run_readonly(args, mode: str) -> None:
         print(f"Existing secret values decryptable: {count}")
         print(f"New ciphertext round-trip verified: {verified}")
         print(f"MariaDB base tables, all InnoDB: {engines}")
-        print(f"DB fallback key differs from environment key: {db_key != old_key_text}")
+        print(f"Legacy plaintext DB _enc_key present: {bool(db_key)}")
         print("No database or .env changes made.")
     finally:
         conn.close()
 
 
 def run_apply(args) -> None:
+    _require_fernet()
     isolated_test = bool(getattr(args, "isolated_test", False))
     env_path = Path(args.env_file)
     old_env_bytes, env = read_env(env_path)
@@ -810,13 +873,13 @@ def run_apply(args) -> None:
             )
         conn.begin()
         settings, raw_rows, legacy = load_settings_rows(conn, lock=True)
-        old_db_key_text = raw_rows.get("_enc_key", "")
-        if not old_db_key_text:
-            raise RotationError("MariaDB app_settings._enc_key is missing")
-        try:
-            Fernet(old_db_key_text.encode("ascii"))
-        except Exception as exc:
-            raise RotationError("MariaDB _enc_key is not a valid Fernet key") from exc
+        legacy_db_key = raw_rows.get("_enc_key", "")
+        if legacy_db_key:
+            try:
+                Fernet(legacy_db_key.encode("ascii"))
+            except Exception as exc:
+                raise RotationError("MariaDB _enc_key is not a valid Fernet key") from exc
+        old_db_key_text = _db_marker_from_rows(raw_rows)
 
         new_key = Fernet.generate_key()
         new_key_text = new_key.decode("ascii")
@@ -846,6 +909,7 @@ def run_apply(args) -> None:
                     if before != value:
                         old_values[key] = raw_rows[key]
         old_values["_enc_key"] = raw_rows.get("_enc_key")
+        old_values[DB_KEY_MARKER_KEY] = raw_rows.get(DB_KEY_MARKER_KEY)
 
         recovery_dir = Path(args.recovery_dir)
         recovery_dir.mkdir(parents=True, exist_ok=True)
@@ -866,12 +930,12 @@ def run_apply(args) -> None:
             "old_env_uid": old_uid,
             "old_env_gid": old_gid,
             "old_rows": old_values,
-            "old_db_key_fingerprint": hashlib.sha256(old_db_key_text.encode()).hexdigest(),
+            "old_db_key_fingerprint": key_fingerprint(old_db_key_text) if old_db_key_text else "",
             "backup": str(backup),
-            "backup_sha256": hashlib.sha256(backup.read_bytes()).hexdigest(),
+            "backup_sha256": _file_sha256(backup),
             "dump_tables": backup_tables,
             "secret_count": verified,
-            "new_key_fingerprint": hashlib.sha256(new_key).hexdigest(),
+            "new_key_fingerprint": key_fingerprint(new_key_text),
         }
         write_journal(journal_path, journal_payload)
 
@@ -892,8 +956,10 @@ def run_apply(args) -> None:
             persisted_count = verify_new_secrets(persisted, new_key)
             if persisted_count != verified:
                 raise RotationError("Persisted secret count differs after commit")
-            if persisted_rows.get("_enc_key") != new_key_text:
-                raise RotationError("Persisted _enc_key does not match new environment key")
+            if persisted_rows.get(DB_KEY_MARKER_KEY) != key_fingerprint(new_key_text):
+                raise RotationError("Persisted key fingerprint does not match new environment key")
+            if persisted_rows.get("_enc_key"):
+                raise RotationError("Legacy plaintext _enc_key row unexpectedly remained in MariaDB")
         finally:
             verify_conn.close()
 
@@ -1000,6 +1066,10 @@ def build_parser():
     guard = sub.add_parser("guard")
     guard.add_argument("--recovery-dir", default=DEFAULT_RECOVERY_DIR)
     guard.set_defaults(func=run_guard)
+    purge = sub.add_parser("purge")
+    purge.add_argument("--recovery-dir", default=DEFAULT_RECOVERY_DIR)
+    purge.add_argument("--journal", default="", help="Specific terminal journal to delete (default: all terminal journals)")
+    purge.set_defaults(func=run_purge)
     return parser
 
 

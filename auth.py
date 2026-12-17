@@ -72,6 +72,7 @@ def _dummy_check(password: str) -> None:
 # In-memory: {ip: [timestamp, ...]}  — no Redis needed for a single-instance app
 
 _login_attempts: dict[str, list[float]] = {}
+_login_blocked_until: dict[str, float] = {}
 _login_lock = threading.Lock()
 _last_cleanup = 0.0
 
@@ -87,6 +88,9 @@ def _cleanup_rate_limit() -> None:
         stale = [ip for ip, ts in _login_attempts.items() if not ts or ts[-1] < cutoff]
         for ip in stale:
             del _login_attempts[ip]
+        expired = [ip for ip, until in _login_blocked_until.items() if until <= now]
+        for ip in expired:
+            del _login_blocked_until[ip]
     _last_cleanup = now
 
 LOGIN_MAX_ATTEMPTS = 10   # per window
@@ -105,17 +109,22 @@ def _check_rate_limit(ip: str) -> tuple[bool, int]:
     _cleanup_rate_limit()
     now = time.time()
     with _login_lock:
+        blocked_until = _login_blocked_until.get(ip, 0.0)
+        if blocked_until > now:
+            return False, max(1, int(blocked_until - now))
+        elif blocked_until:
+            _login_blocked_until.pop(ip, None)
+
         attempts = _login_attempts.get(ip, [])
         # Keep only attempts within the window
         attempts = [t for t in attempts if now - t < LOGIN_WINDOW_SEC]
 
         if len(attempts) >= LOGIN_MAX_ATTEMPTS:
-            # Still within block window?
             oldest = attempts[0]
-            retry_after = int(LOGIN_BLOCK_SEC - (now - oldest))
-            if retry_after > 0:
-                _login_attempts[ip] = attempts
-                return False, retry_after
+            retry_after = max(1, int(LOGIN_BLOCK_SEC - (now - oldest)))
+            _login_blocked_until[ip] = now + retry_after
+            _login_attempts[ip] = attempts
+            return False, retry_after
 
         attempts.append(now)
         _login_attempts[ip] = attempts
@@ -127,6 +136,7 @@ def _clear_rate_limit(ip: str) -> None:
     clear_rate_limit(f'login:{ip}')
     with _login_lock:
         _login_attempts.pop(ip, None)
+        _login_blocked_until.pop(ip, None)
 
 
 # ─── CSRF CHECK ───────────────────────────────────────────────────────────────
@@ -348,14 +358,18 @@ def prefs_get():
 def prefs_set():
     """Save a user preference. Body: {key, value}"""
     from db import set_user_pref
-    d    = request.json or {}
-    key  = d.get('key', '').strip()
-    val  = d.get('value')
+    d = _json_dict()
+    if d is None or not isinstance(d.get('key'), str):
+        return jsonify({'error': 'Некорректный запрос'}), 400
+    key = d['key'].strip()
+    val = d.get('value')
     if not key:
         return jsonify({'error': 'key required'}), 400
-    # Whitelist of allowed pref keys
+    # Whitelist of allowed pref keys and values
     allowed = {'theme'}
     if key not in allowed:
         return jsonify({'error': f'Unknown pref key: {key}'}), 400
+    if key == 'theme' and (not isinstance(val, str) or val not in ('dark', 'marine', 'light')):
+        return jsonify({'error': 'Invalid theme value'}), 400
     set_user_pref(session['user'], key, val)
     return jsonify({'ok': True})

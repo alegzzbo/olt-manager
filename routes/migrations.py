@@ -1,7 +1,12 @@
 """Migration log routes — /api/migrations/"""
 from flask import Blueprint, jsonify, request
-from auth import login_required
+from auth import login_required, admin_required
 from db import db_conn, fetchall, fetchall_in, execute
+from logger import audit, get_current_user
+try:
+    from app import safe_error
+except ImportError:
+    def safe_error(e): return str(e)
 
 mig_bp = Blueprint('migrations', __name__, url_prefix='/api/migrations')
 
@@ -43,19 +48,24 @@ def list_migrations():
                 params + [per, (page - 1) * per])
         return jsonify({'total': total, 'page': page, 'per_page': per, 'items': rows})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': safe_error(e)}), 500
 
 
 @mig_bp.delete('/<int:mid>')
 @login_required
+@admin_required
 def delete_migration(mid):
     try:
         from db import db_conn
         with db_conn() as conn:
             execute(conn, 'DELETE FROM migrations WHERE id=?', (mid,))
+        try:
+            audit(get_current_user() or '', 'delete_migration', '', f'id={mid}')
+        except Exception:
+            pass
         return jsonify({'ok': True})
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': safe_error(e)}), 500
 
 
 @mig_bp.get('/locate')
@@ -116,7 +126,7 @@ def locate_by_sn():
         })
 
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': safe_error(e)}), 500
 
 
 @mig_bp.get('/reverse')
@@ -239,4 +249,4 @@ def reverse_lookup():
         })
 
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': safe_error(e)}), 500
