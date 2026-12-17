@@ -1013,7 +1013,7 @@ def read_by_sn_oxidized():
     if not sns:
         return jsonify({'error': 'sns required'}), 400
 
-    from db import get_db, fetchall
+    from db import db_conn, fetchall_in
     from routes.oxidized import _oxidized_get
 
     s      = load_settings()
@@ -1021,18 +1021,15 @@ def read_by_sn_oxidized():
     if not oxd_url:
         return jsonify({'error': 'Oxidized URL не настроен (Настройки → Oxidized)'}), 400
 
-    db = get_db()
-    try:
-        # 1. Look up each SN in cache — ALL locations (may be multiple OLTs)
-        sn_locations: dict[str, list[dict]] = {}
-        for sn in sns:
-            rows = fetchall(db,
-                'SELECT olt_name, onu_iface, onu_type FROM oxidized_cache WHERE sn=?',
-                (sn,))
-            if rows:
-                sn_locations[sn] = [dict(r) for r in rows]
-    finally:
-        db.close()
+    # 1. Look up all SNs in cache in batched query — ALL locations (may be multiple OLTs)
+    sn_locations: dict[str, list[dict]] = {}
+    with db_conn() as db:
+        rows = fetchall_in(db,
+            'SELECT sn, olt_name, onu_iface, onu_type FROM oxidized_cache WHERE sn IN ({ph})',
+            list(dict.fromkeys(sns)))
+    for r in rows:
+        key = str(r['sn']).upper()
+        sn_locations.setdefault(key, []).append(dict(r))
 
     # 2. Fetch Oxidized configs — group by OLT to avoid duplicate fetches
     olt_configs: dict[str, str] = {}
@@ -1055,7 +1052,8 @@ def read_by_sn_oxidized():
         path  = f'/node/fetch/{group}/{olt_name}' if group else f'/node/fetch/{olt_name}'
         try:
             r = _oxidized_get(oxd_url, path, 30)
-            olt_configs[olt_name] = r.text
+            # Canonicalize once per OLT instead of once per SN (C620: gpon_onu- -> gpon-onu_)
+            olt_configs[olt_name] = _canon(r.text)
         except Exception:
             olt_configs[olt_name] = ''  # will result in empty config error per ONU
 
@@ -1085,7 +1083,7 @@ def read_by_sn_oxidized():
         onu_full  = loc['onu_iface']
         onu_id    = onu_full.split(':')[-1]
         olt_port  = 'gpon-olt_' + onu_full.replace('gpon-onu_', '').rsplit(':', 1)[0]
-        config_text = _canon(olt_configs.get(olt_name, ''))   # C620: gpon_onu- → gpon-onu_
+        config_text = olt_configs.get(olt_name, '')
 
         if not config_text:
             errors.append(f'{sn}: не удалось получить конфиг {olt_name} из Oxidized')

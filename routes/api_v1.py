@@ -1134,24 +1134,23 @@ def v1_onu_search_global():
             if '%' in pattern:
                 rows = fetchall(db,
                     'SELECT olt_name, onu_iface, sn, olt_ip FROM oxidized_cache '
-                    'WHERE UPPER(sn) LIKE ? ORDER BY olt_name, onu_iface',
+                    'WHERE sn LIKE ? ORDER BY olt_name, onu_iface',
                     (pattern,))
             else:
                 rows = fetchall(db,
                     'SELECT olt_name, onu_iface, sn, olt_ip FROM oxidized_cache '
-                    'WHERE UPPER(sn)=? ORDER BY olt_name, onu_iface',
+                    'WHERE sn=? ORDER BY olt_name, onu_iface',
                     (sn,))
+        from olt_driver import _get_olt_cfg_cache, norm_olt_name
+        cfg_cache = _get_olt_cfg_cache()
         found = []
         for r in rows:
             oxd_name = r['olt_name']
-            # Resolve real OLT name from settings (search by name/alias)
-            real_name = oxd_name
-            try:
-                from olt_driver import get_olt_config
-                cfg = get_olt_config(oxd_name)
-                real_name = cfg['name']
-            except Exception:
-                pass
+            # Resolve real OLT name from settings (O(1) snapshot lookup, no per-row Redis RTT)
+            cfg = (cfg_cache.get(oxd_name)
+                   or cfg_cache.get(oxd_name.lower())
+                   or cfg_cache.get('\0' + norm_olt_name(oxd_name)))
+            real_name = cfg['name'] if cfg else oxd_name
             found.append({'olt': real_name, 'onu_addr': r['onu_iface'],
                           'sn': r['sn'], 'olt_ip': r.get('olt_ip', '')})
         return ok(data={'sn': sn, 'found': found, 'count': len(found)})

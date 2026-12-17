@@ -5,7 +5,7 @@ Roles:
   user  — BRAS search, diagnostics, registration, copy/migrate ONU, migrations log
 """
 from functools import wraps
-from flask import Blueprint, jsonify, request, session, redirect, url_for
+from flask import Blueprint, g, has_request_context, jsonify, request, session, redirect, url_for
 from werkzeug.security import generate_password_hash, check_password_hash
 from db import load_users, save_users
 import time
@@ -28,19 +28,29 @@ def refresh_session():
     name = session.get('user')
     if not name:
         return None
+    if has_request_context():
+        cached = getattr(g, '_refreshed_session_cache', None)
+        if cached is not None and cached[0] == name:
+            return cached[1]
     users = load_users()
     if not users:
         return None
     u = users.get(name)
     if not u:
         session.clear()
+        if has_request_context():
+            g._refreshed_session_cache = (name, None)
         return None
     stamp = session.get('password_stamp')
     if u.get('password') and (not isinstance(stamp, str) or not hmac.compare_digest(stamp, _password_stamp(u))):
         session.clear()
+        if has_request_context():
+            g._refreshed_session_cache = (name, None)
         return None
     if session.get('role') != u.get('role'):
         session['role'] = u.get('role', 'user')
+    if has_request_context():
+        g._refreshed_session_cache = (name, u)
     return u
 
 
@@ -225,6 +235,8 @@ def login():
     session['user'] = username
     session['role'] = user['role']
     session['password_stamp'] = _password_stamp(user)
+    if has_request_context():
+        g._refreshed_session_cache = (username, user)
     redir = '/installer' if user['role'] == 'installer' else '/'
     return jsonify({'ok': True, 'user': username, 'role': user['role'], 'redirect': redir})
 
@@ -245,6 +257,8 @@ def _revoke_sockets(name):
 def logout():
     name = session.get('user')
     session.clear()
+    if has_request_context():
+        g._refreshed_session_cache = None
     if name:
         _revoke_sockets(name)
     return jsonify({'ok': True})

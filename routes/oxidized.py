@@ -41,12 +41,22 @@ def _validate_url(url: str) -> None:
     validate_url(url)
 
 
+_oxd_http = None
+
+
+def _get_oxd_http():
+    global _oxd_http
+    if _oxd_http is None:
+        import requests
+        _oxd_http = requests.Session()
+    return _oxd_http
+
+
 def _oxidized_get(url: str, path: str, timeout: int = 30):
-    """HTTP GET from Oxidized with error handling and SSRF protection."""
-    import requests
+    """HTTP GET from Oxidized with error handling, keep-alive pooling, and SSRF protection."""
     full = url.rstrip('/') + path
     _validate_url(full)
-    r = requests.get(full, timeout=timeout, allow_redirects=False)
+    r = _get_oxd_http().get(full, timeout=timeout, allow_redirects=False)
     if 300 <= r.status_code < 400:      # редирект мог бы уйти на внутренний адрес
         raise ValueError(f'Oxidized: редирект ({r.status_code}) заблокирован')
     r.raise_for_status()
@@ -107,6 +117,13 @@ def _ip_for_olt(olt_name: str, settings: dict) -> str:
     return o.get('host', '') if o else ''
 
 
+def _olt_aliases(o: dict) -> list[str]:
+    aliases = o.get('aliases') or []
+    if isinstance(aliases, str):
+        return [a.strip() for a in aliases.split(',') if a.strip()]
+    return [str(a) for a in aliases if a]
+
+
 def _find_olt(olt_name: str, settings: dict) -> dict | None:
     """
     Find OLT config by name or alias.
@@ -115,21 +132,22 @@ def _find_olt(olt_name: str, settings: dict) -> dict | None:
     """
     name_l = olt_name.lower()
     nn = _nn(olt_name)
-    for o in settings.get('olts', []):
+    olts = settings.get('olts', [])
+    for o in olts:
         if o.get('name') == olt_name:
             return o
-    for o in settings.get('olts', []):
-        if olt_name in (o.get('aliases') or []):
+    for o in olts:
+        if olt_name in _olt_aliases(o):
             return o
-    for o in settings.get('olts', []):
+    for o in olts:
         if o.get('name', '').lower() == name_l:
             return o
-    for o in settings.get('olts', []):
-        if name_l in [a.lower() for a in (o.get('aliases') or [])]:
+    for o in olts:
+        if name_l in [a.lower() for a in _olt_aliases(o)]:
             return o
     # 'OLT_Gubernsky_MKD' == 'olt-gubernsky-mkd'
-    for o in settings.get('olts', []):
-        if _nn(o.get('name', '')) == nn or nn in [_nn(a) for a in (o.get('aliases') or [])]:
+    for o in olts:
+        if _nn(o.get('name', '')) == nn or nn in [_nn(a) for a in _olt_aliases(o)]:
             return o
     return None
 
@@ -143,7 +161,7 @@ def _update_cache_for_olt(db, olt_name: str, olt_ip: str, onus: list[dict]) -> i
             'VALUES (?,?,?,?,?,?)',
             [(o['olt_name'], o['olt_ip'], o['onu_iface'], o['sn'], o['onu_type'], o['updated_at'])
              for o in onus])
-        db.commit()
+    db.commit()
     return len(onus)
 
 

@@ -695,7 +695,7 @@ class OltSession:
         """Write string as bytes (binary telnet mode)."""
         self.writer.write(s.encode())
 
-    async def send(self, cmd, prompt, timeout, _retry=False, *, checked=False):
+    async def send(self, cmd, prompt, timeout, _retry=False, *, checked=False, drain=True):
         assert_safe_cmd(cmd)
         if checked and (not self.connected or not self._is_socket_alive() or self.reader.at_eof()):
             raise ConnectionError('Соединение с OLT потеряно во время записи')
@@ -723,14 +723,15 @@ class OltSession:
                 if not self._is_socket_alive():
                     raise ConnectionError("Socket dead after acquiring lock")
 
-                # Drain
-                try:
-                    while True:
-                        chunk = await asyncio.wait_for(self.reader.read(4096), 0.2)
-                        if not chunk:
-                            break
-                except asyncio.TimeoutError:
-                    pass
+                # Drain stale bytes only when requested (first command of a batch)
+                if drain:
+                    try:
+                        while True:
+                            chunk = await asyncio.wait_for(self.reader.read(4096), 0.02)
+                            if not chunk:
+                                break
+                    except asyncio.TimeoutError:
+                        pass
 
                 self._w(cmd + '\r\n')
                 await self.writer.drain()
@@ -753,7 +754,8 @@ class OltSession:
                 self._last_used = _monotime.monotonic()
                 self._ka_ping_fails = 0
 
-                if any(w in cmd.lower() for w in ('write', 'save', 'commit')):
+                cmd_verb = cmd_norm.split(None, 1)[0] if cmd_norm else ''
+                if cmd_verb in ('write', 'save', 'commit'):
                     try:
                         await asyncio.sleep(0.5)
                         tail = bytearray()
@@ -923,9 +925,10 @@ class OltPool:
         self.waiting = 0
 
     async def start(self) -> None:
-        for s in self.sessions:
+        for i, s in enumerate(self.sessions):
+            if i > 0:
+                await asyncio.sleep(1)
             await s.start()
-            await asyncio.sleep(1)
         log.info(f'OLT pool {self.host} started ({len(self.sessions)} sessions)')
 
     async def stop(self) -> None:
@@ -972,11 +975,11 @@ class OltPool:
                 return [_unreachable_msg(self.host, host_is_down(self.host) or 'не удалось подключиться')] * len(commands)
 
         results = []
-        for item in commands:
+        for idx, item in enumerate(commands):
             cmd, prompt = (item[0], item[1]) if isinstance(item, tuple) \
                           else (item, shell_prompt)
             _t0 = _monotime.monotonic()
-            result = await sess.send(cmd, prompt, timeout, checked=checked)
+            result = await sess.send(cmd, prompt, timeout, checked=checked, drain=(idx == 0))
             _dt = _monotime.monotonic() - _t0
             if _dt > 2.0:       # видно, какая команда тормозит (регистрация, write и т.п.)
                 log.info(f'OLT {self.host} slow cmd {cmd[:80]!r}: {_dt:.1f}s')
@@ -991,8 +994,6 @@ class OltPool:
                 if pad:
                     results.extend([result] * pad)
                 break
-            if len(commands) > 1:
-                await asyncio.sleep(0.05)
         return results
 
 

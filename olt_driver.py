@@ -69,13 +69,12 @@ def onu_to_vport(onu: str, idx: int = 1) -> str:
 
 def host_vendor_community(host: str) -> tuple:
     """(vendor, snmp community) of the OLT with this host, ('', '') if unknown."""
+    if not host:
+        return '', ''
     try:
-        st = load_settings()
-        gc = st.get('olt_credentials', {})
-        for olt in st.get('olts', []):
-            if olt.get('host') == host:
-                return ((olt.get('vendor') or 'zte').lower(),
-                        olt.get('community') or gc.get('community', ''))
+        cfg = _get_olt_cfg_cache().get('\1' + host)
+        if cfg is not None:
+            return cfg['vendor'], cfg.get('community', '')
     except Exception:
         pass
     return '', ''
@@ -83,10 +82,12 @@ def host_vendor_community(host: str) -> tuple:
 
 def host_is_c620(host: str) -> bool:
     """True if OLT with this host is configured as C620 (used by ConnectionManager)."""
+    if not host:
+        return False
     try:
-        for olt in load_settings().get('olts', []):
-            if olt.get('host') == host:
-                return (olt.get('vendor') or '').lower() in C620_VENDORS
+        cfg = _get_olt_cfg_cache().get('\1' + host)
+        if cfg is not None:
+            return cfg['vendor'] in C620_VENDORS
     except Exception:
         pass
     return False
@@ -134,6 +135,8 @@ def _get_olt_cfg_cache() -> dict:
             cache[olt['name']] = cfg
             cache[olt['name'].lower()] = cfg
             cache.setdefault('\0' + norm_olt_name(olt['name']), cfg)
+            if cfg['host']:
+                cache.setdefault('\1' + cfg['host'], cfg)
             aliases = olt.get('aliases') or []
             if isinstance(aliases, str):
                 aliases = [a.strip() for a in aliases.split(',') if a.strip()]

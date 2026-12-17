@@ -86,8 +86,11 @@ async function themeLoad() {
 (function() {
   let _ver = null;
   async function _checkVersion() {
+    if (document.hidden) return;
     try {
-      const v = await fetch('/api/version').then(r => r.json());
+      const r = await fetch('/api/version');
+      if (!r.ok) return;
+      const v = await r.json();
       if(!_ver) { _ver = v; return; }
       // CSS changed — reload silently
       if(v.css !== _ver.css) {
@@ -153,13 +156,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       reconnectionDelayMax: 10000,
     });
 
+    let _sockConnectedOnce = false;
     sock.on('connect', () => {
       document.getElementById('srv-dot').style.background = 'var(--ok)';
       document.getElementById('srv-txt').textContent = 'Online';
-      // After reconnect — reload settings and uncfg state
-      // (server may have restarted with new data)
-      loadSettingsAndRender();
-      rogueLoad();
+      // Skip duplicate initial fetch right after DOMContentLoaded; reload on reconnect
+      if (_sockConnectedOnce) {
+        loadSettingsAndRender();
+        rogueLoad();
+      }
+      _sockConnectedOnce = true;
     });
 
     sock.on('disconnect', (reason) => {
@@ -343,7 +349,10 @@ async function loadSettingsAndRender() {
 
 async function loadSettings() {
   try {
-    S.settings = await GET('/settings');
+    const prevPrefs = S.settings?.user_prefs;
+    const loaded = await GET('/settings');
+    if (prevPrefs && !loaded.user_prefs) loaded.user_prefs = prevPrefs;
+    S.settings = loaded;
     renderCfg();
   } catch(e) { toast('Ошибка загрузки настроек: '+e.message, 'err'); }
 }
@@ -1274,9 +1283,7 @@ async function refreshCard(type) {
               data-vendor="${E(m.vendor)}"
               style="cursor:pointer;user-select:none"
               title="${isNagtech ? 'Dbl — открыть в мониторинге / копировать' : 'Dbl — копировать'}"
-              data-dblclick="mac"
-              onclick="console.log('[diag MAC click]', this.dataset.mac, this.dataset.vendor)"
-              ondblclick="console.log('[diag MAC dbl]', this.dataset);event.stopPropagation();macCellDblClick(this);return false">${mac}</td>
+              data-dblclick="mac">${mac}</td>
             <td>${E(m.vlan)}</td>
             <td style="color:var(--txt3)">${E(m.vendor)}</td>
             <td style="display:flex;gap:3px">
@@ -3640,8 +3647,8 @@ function gv2(id,val){const e=document.getElementById(id);if(e)e.value=val;}
 function show(id,yes=true){const e=document.getElementById(id);if(e)e.classList.toggle('h',!yes);}
 function hide(id){show(id,false);}
 
-// escape html
-function E(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+// escape html (preserve numeric 0, match EA null-handling)
+function E(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 
 // escape for JS string literal inside an HTML attribute: onclick="fn('${EA(v)}')"
 function EA(s){return E(String(s==null?'':s).replace(/[^A-Za-z0-9 .,:\/@_-]/g,c=>'\\u'+('0000'+c.charCodeAt(0).toString(16)).slice(-4)));}

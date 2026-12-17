@@ -270,6 +270,10 @@ _SCHEMA_SQLITE = '''
         operator    TEXT    DEFAULT '',
         notes       TEXT    DEFAULT ''
     );
+    CREATE INDEX IF NOT EXISTS idx_mig_sn      ON migrations(sn);
+    CREATE INDEX IF NOT EXISTS idx_mig_ts      ON migrations(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_mig_src_olt ON migrations(source_olt);
+    CREATE INDEX IF NOT EXISTS idx_mig_tgt_olt ON migrations(target_olt);
     CREATE TABLE IF NOT EXISTS audit_log (
         id        INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp TEXT NOT NULL,
@@ -300,6 +304,7 @@ _SCHEMA_SQLITE = '''
     CREATE INDEX IF NOT EXISTS idx_reg_olt      ON registrations(olt);
     CREATE INDEX IF NOT EXISTS idx_reg_ts       ON registrations(timestamp);
     CREATE INDEX IF NOT EXISTS idx_reg_operator ON registrations(operator);
+    CREATE INDEX IF NOT EXISTS idx_reg_olt_iface_ts ON registrations(olt, onu_iface, timestamp);
     CREATE TABLE IF NOT EXISTS oxidized_cache (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         olt_name   TEXT NOT NULL,
@@ -499,6 +504,11 @@ _SCHEMA_MARIADB = '''
     CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
     CREATE INDEX IF NOT EXISTS idx_reg_ts       ON registrations(timestamp);
     CREATE INDEX IF NOT EXISTS idx_reg_operator ON registrations(operator);
+    CREATE INDEX IF NOT EXISTS idx_reg_olt_iface_ts ON registrations(olt, onu_iface, timestamp);
+    CREATE INDEX IF NOT EXISTS idx_mig_sn       ON migrations(sn);
+    CREATE INDEX IF NOT EXISTS idx_mig_ts       ON migrations(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_mig_src_olt  ON migrations(source_olt);
+    CREATE INDEX IF NOT EXISTS idx_mig_tgt_olt  ON migrations(target_olt);
     CREATE INDEX IF NOT EXISTS idx_oxcache_iface ON oxidized_cache(onu_iface);
 
     CREATE TABLE IF NOT EXISTS olt_operation_journal (
@@ -697,6 +707,11 @@ def migrate_db() -> None:
                     'CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action)',
                     'CREATE INDEX IF NOT EXISTS idx_reg_ts ON registrations(timestamp)',
                     'CREATE INDEX IF NOT EXISTS idx_reg_operator ON registrations(operator)',
+                    'CREATE INDEX IF NOT EXISTS idx_reg_olt_iface_ts ON registrations(olt, onu_iface, timestamp)',
+                    'CREATE INDEX IF NOT EXISTS idx_mig_sn ON migrations(sn)',
+                    'CREATE INDEX IF NOT EXISTS idx_mig_ts ON migrations(timestamp)',
+                    'CREATE INDEX IF NOT EXISTS idx_mig_src_olt ON migrations(source_olt)',
+                    'CREATE INDEX IF NOT EXISTS idx_mig_tgt_olt ON migrations(target_olt)',
                     'CREATE INDEX IF NOT EXISTS idx_oxcache_iface ON oxidized_cache(onu_iface)',
                 ]:
                     try:
@@ -887,6 +902,11 @@ def migrate_db() -> None:
         conn.execute('CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_reg_ts       ON registrations(timestamp)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_reg_operator ON registrations(operator)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_reg_olt_iface_ts ON registrations(olt, onu_iface, timestamp)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_mig_sn       ON migrations(sn)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_mig_ts       ON migrations(timestamp)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_mig_src_olt  ON migrations(source_olt)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_mig_tgt_olt  ON migrations(target_olt)')
         conn.commit()
 
         # ── 3. Import settings.json → app_settings ────────────────────────────
@@ -1084,10 +1104,15 @@ def load_settings_with_version() -> tuple[dict, int]:
             snapshot = _load_settings_from_db(status=st)
             if not st.get('db_ok'):
                 # Не закрепляем DEFAULT_SETTINGS в кэше при сбое БД: следующий вызов перечитает БД.
-                return copy.deepcopy(snapshot), _settings_version
-            _settings_cache = snapshot
-            _settings_version += 1
-        return copy.deepcopy(_settings_cache), _settings_version
+                version = _settings_version
+            else:
+                _settings_cache = snapshot
+                _settings_version += 1
+                version = _settings_version
+        else:
+            snapshot = _settings_cache
+            version = _settings_version
+    return copy.deepcopy(snapshot), version
 
 
 def settings_version() -> int:

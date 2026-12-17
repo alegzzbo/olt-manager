@@ -183,7 +183,10 @@ def create_app() -> Flask:
 
     app.config['SESSION_COOKIE_HTTPONLY'] = True
     app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-    app.config['TEMPLATES_AUTO_RELOAD'] = True    # index.html changes apply without restart
+    app.config['TEMPLATES_AUTO_RELOAD'] = bool(
+        os.environ.get('FLASK_DEBUG') or os.environ.get('OLT_DEBUG')
+        or os.environ.get('OLT_TEMPLATE_RELOAD') == '1'
+    )
     # Set OLT_HTTPS=1 in environment when the app is served behind HTTPS
     app.config['SESSION_COOKIE_SECURE'] = os.environ.get('OLT_HTTPS', '0') == '1'
 
@@ -252,12 +255,14 @@ def create_app() -> Flask:
     def _installer_role_guard():
         from flask import request, session, redirect, url_for, jsonify
         from auth import refresh_session
+        path = request.path
+        if path.startswith('/static/'):
+            return
         refresh_session()           # удалённый пользователь / смена роли действуют сразу
         if session.get('role') != 'installer':
             return
-        path = request.path
         allowed_exact = {'/installer', '/login', '/api/auth/login', '/api/auth/logout', '/api/auth/me', '/api/v1/olt/unconfigured'}
-        if path in allowed_exact or path.startswith('/static/'):
+        if path in allowed_exact:
             return
         if path.startswith('/api/v1/onu/') and (path.endswith('/register-auto') or path.endswith('/signal')):
             return
@@ -266,14 +271,20 @@ def create_app() -> Flask:
         return redirect(url_for('pages.installer'))
 
     def _valid_api_key(key) -> bool:
+        from flask import g
         key = (key or '').strip()
         if not key:
             return False
+        cached = getattr(g, '_api_key_valid_cache', None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
         try:
             from routes.api_v1 import _resolve_api_key
-            return bool(_resolve_api_key(key))
+            res = bool(_resolve_api_key(key))
         except Exception:
-            return False
+            res = False
+        g._api_key_valid_cache = (key, res)
+        return res
 
     # API rate limiting
     @app.before_request
@@ -528,15 +539,8 @@ def _do_background_init(cm, load_settings):
                 except Exception as e:
                     log.warning(f'BRAS init: {e}')
 
-            if flask_owns_olt_connections():
-                olt_cfgs = []
-                for olt in s.get('olts', []):
-                    try:
-                        olt_cfgs.append(get_olt_config(olt['name']))
-                    except Exception:
-                        pass
-                if olt_cfgs:
-                    cm.warm_olt_pool(olt_cfgs)
+            # OLT pool warmup is already handled with bounded concurrency by
+            # the 'olt-warmup' thread in create_app() when flask_olt_warmup_enabled().
 
             if s.get('rogue_enabled') and flask_olt_rogue_timer_enabled():
                 cm.start_rogue_timer(
