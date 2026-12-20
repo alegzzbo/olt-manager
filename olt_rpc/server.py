@@ -32,7 +32,7 @@ ALLOWED_METHODS = frozenset({
     "diagnostics.onu_aggregate", "diagnostics.signal_poll",
     "diagnostics.onu_config", "diagnostics.iface_config",
     "diagnostics.apply_cfg", "diagnostics.olt_clock",
-    "diagnostics.olt_uptime", "diagnostics.olt_signals_all",
+    "diagnostics.olt_uptime", "diagnostics.olt_vlan", "diagnostics.olt_signals_all",
     "diagnostics.snmp_sysinfo", "diagnostics.snmp_interfaces",
     "diagnostics.snmp_walk_debug",
     "incidents.olt_enrichment", "incidents.onus_working",

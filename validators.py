@@ -389,6 +389,11 @@ def validated(parser):
 
 # ── Public helpers for inline validation in routes ──────────────────────────
 
+def safe_vlan_id(value: Any) -> int:
+    """Canonical numeric ID for a single VLAN lookup."""
+    return int(_vlan_id(value, 'vlan'))
+
+
 def safe_sn(value: str) -> str:
     """Validate SN or raise ValueError. Use before inserting into telnet commands."""
     s = str(value or '').strip()

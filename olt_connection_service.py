@@ -128,7 +128,7 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
     from olt_rpc.diag_search import search_by_sn, search_by_mac
     from olt_rpc.diag_extra import (
         onu_aggregate, signal_poll, onu_config, iface_config, apply_cfg,
-        olt_clock, olt_uptime, olt_signals_all, snmp_sysinfo,
+        olt_clock, olt_uptime, olt_vlan, olt_signals_all, snmp_sysinfo,
         snmp_interfaces, snmp_walk_debug,
     )
     from olt_rpc.incidents import (
@@ -441,6 +441,7 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         "diagnostics.apply_cfg": apply_cfg,
         "diagnostics.olt_clock": olt_clock,
         "diagnostics.olt_uptime": olt_uptime,
+        "diagnostics.olt_vlan": olt_vlan,
         "diagnostics.olt_signals_all": olt_signals_all,
         "diagnostics.snmp_sysinfo": snmp_sysinfo,
         "diagnostics.snmp_interfaces": snmp_interfaces,

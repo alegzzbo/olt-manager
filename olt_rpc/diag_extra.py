@@ -186,6 +186,15 @@ async def olt_uptime(params: dict) -> dict:
     return await asyncio.to_thread(_uptime_sync, _olt(params))
 
 
+async def olt_vlan(params: dict) -> dict:
+    import asyncio
+    from olt_driver import read_olt_vlan
+    from validators import safe_vlan_id
+    name = _olt(params)
+    vlan = safe_vlan_id(params.get("vlan"))
+    return await asyncio.to_thread(read_olt_vlan, name, vlan)
+
+
 def _signals_all_sync(name: str) -> dict:
     import re
     from olt_driver import olt_run

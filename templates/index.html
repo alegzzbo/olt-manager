@@ -412,13 +412,14 @@
               <option value="problem_any">⚠️ Все проблемные</option>
               <option value="disable">Disabled</option>
             </select>
-            <button class="btn bw bsm" id="btn-port-time" onclick="diagPortStateTime()" title="Узнать время последнего online для отображённых offline ONU">🕐 Время</button>
+            <button class="btn bw bsm" id="btn-port-time" onclick="diagPortStateTime()" title="Узнать время последнего отключения отображённых offline ONU">🕐 Время</button>
             <button class="btn bg bsm bic" onclick="cpPortStateLoginsOnly()" title="Копировать только логины">👤</button>
             <button class="btn bg bsm bic" onclick="cpPortStateLogins()" title="Копировать с логинами">📋👤</button>
           </div>
           <!-- Time filter controls (shown after fetching offline times) -->
           <div class="h" id="d-time-filter-wrap" style="font-size:11px;color:var(--txt3);margin:4px 0 6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
             <span style="color:var(--txt2)">🕐 Показать</span>
+            <button class="btn bg bsm" onclick="portTimeFilterStep(0)" title="Все отключения за сегодня, стрелки переключают дни">Сегодня</button>
             <button class="btn bg bsm" id="btn-time-filter-prev" onclick="portTimeFilterStep(-1)">◀ раньше</button>
             <span id="d-time-filter-label" style="min-width:120px;text-align:center;color:var(--acc)">все</span>
             <button class="btn bg bsm" id="btn-time-filter-next" onclick="portTimeFilterStep(1)">позже ▶</button>
@@ -434,7 +435,7 @@
           <div class="tw" style="max-height:300px;overflow-y:auto">
             <table><thead><tr>
               <th><input type="checkbox" id="d-port-select-all" onchange="portSelectAll(this)"></th>
-              <th>Index</th><th>Admin</th><th>OMCC</th><th>Phase</th><th>SN</th><th id="d-port-time-hdr" class="h">Last Online</th>
+              <th>Index</th><th>Admin</th><th>OMCC</th><th>Phase</th><th>SN</th><th id="d-port-time-hdr" class="h">Отключение</th>
             </tr></thead>
             <tbody id="d-port-state-tbody"></tbody></table>
           </div>
@@ -471,6 +472,18 @@
             <button class="btn bg bsm h" id="btn-olt-admin" onclick="diagOltAdmin()">📡 Состояние GPON</button>
             <button class="btn bok bsm" onclick="diagAct('save')">💾 Write all</button>
           </div>
+          <form id="d-olt-vlan-form" class="h" style="display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap"
+                onsubmit="event.preventDefault();diagOltVlan()">
+            <label for="d-olt-vlan">VLAN ID</label>
+            <input id="d-olt-vlan" class="fc" inputmode="numeric" pattern="[0-9]{1,4}" title="VLAN ID от 1 до 4094"
+                   placeholder="1–4094" required style="width:92px">
+            <button class="btn bg bsm" id="btn-olt-vlan" type="submit">Найти VLAN</button>
+          </form>
+        </div>
+
+        <div class="card h" id="d-olt-vlan-card">
+          <div class="ct" id="d-olt-vlan-title" aria-live="polite"></div>
+          <div id="d-olt-vlan-details"></div>
         </div>
 
         <div class="card h" id="d-olt-admin-card">

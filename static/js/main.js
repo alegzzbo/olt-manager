@@ -1039,7 +1039,7 @@ function _portKeyNow() {
   const m = (_portAddr() || '').match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
   return m ? `${_portOlt()}|${m[1]}` : '';
 }
-function _supportsGponAdmin(olt) {
+function _isZteOlt(olt) {
   const known = olt && _findKnownOlt(olt);
   return !!known && ['zte','zte_c620'].includes(known.vendor || 'zte');
 }
@@ -1051,7 +1051,7 @@ function _portSync() {                           // keep PORT tab input/label in
   const btn = document.getElementById('d-port-admin');
   const olt = gv('d-olt');
   const port = _parsePort(gv('d-onu'));
-  const key = port && _supportsGponAdmin(olt) ? `${olt}|${port}` : '';
+  const key = port && _isZteOlt(olt) ? `${olt}|${port}` : '';
   if(btn.dataset.key !== key) {
     btn.dataset.key = key;
     btn.disabled = false;
@@ -1124,7 +1124,7 @@ function diagTab(id, el) {
   el.classList.add('act');
   // When switching to PORT tab, copy olt_port label
   if (id === 'port') diagPortAdmin();
-  if (id === 'olt') _syncOltAdmin();
+  if (id === 'olt') _syncOltTools();
 }
 
 async function diagRun() {
@@ -1700,7 +1700,7 @@ function _showMacBrasPicker(macs) {
 
 // ── PORT TAB functions ─────────────────────────────────────────────────────
 
-const PORT = { states: [], filtered: [], summary: {} };
+const PORT = { states: [], filtered: [], summary: {}, timeFilter: null };
 const OLT_STATE = { states: [], filtered: [], summary: {} };
 const OFFLINE_PHASES = new Set(['LOS','DyingGasp','OffLine','SFi','LoFi','LOSi','RogueDyingGasp']);
 // Phases that look "online" but ONU may never fully register
@@ -1741,7 +1741,9 @@ function _parseOnuTime(v) {
   const m = v.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
   if(!m || m[1] === '0000') return null;
   const d = new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +(m[6]||0));
-  return isNaN(d.getTime()) ? null : d;
+  if(d.getFullYear() !== +m[1] || d.getMonth() !== +m[2]-1 || d.getDate() !== +m[3] ||
+     d.getHours() !== +m[4] || d.getMinutes() !== +m[5] || d.getSeconds() !== +(m[6]||0)) return null;
+  return d;
 }
 
 // OLT lookup tolerant to case and '_' vs '-' (OLT_Gubernsky_MKD == olt-gubernsky-mkd), name or alias
@@ -1755,15 +1757,11 @@ function _findKnownOlt(n) {
 function diagPortStateFilter() {
   const f = gv('d-port-filter');
   let filtered = _applyFilter(PORT.states, f);
-  // Apply time filter if active
   if(PORT.timeFilter) {
-    const center = PORT.timeFilter.getTime();
-    const range  = 3600000; // ±1 hour
+    const {from, to} = PORT.timeFilter;
     filtered = filtered.filter(s => {
-      if(!s._time) return true;              // not fetched / not offline — keep
       const td = _parseOnuTime(s._time);
-      if(!td) return false;                  // offline, time unknown ('N/A') — can't match
-      return Math.abs(td.getTime() - center) <= range;
+      return td && td >= from && td < to;
     });
   }
   PORT.filtered = filtered;
@@ -2044,6 +2042,7 @@ async function _portDeleteRun(idxList, clearAll) {
 
 async function diagPortStateTime() {
   if(!PORT.filtered.length){ toast('Нет данных — загрузите состояние порта','warn'); return; }
+  const states = PORT.states;
   const offline = PORT.filtered.filter(s => OFFLINE_PHASES.has(s.phase));
   if(!offline.length){ toast('Нет offline ONU в текущем фильтре','warn'); return; }
   setBtnLoad('btn-port-time', true, '🕐');
@@ -2052,75 +2051,64 @@ async function diagPortStateTime() {
       olt: _portOlt(), onu_addr: _portAddr(),
       idx_list: offline.map(s => s.idx)
     });
-    PORT.filtered.forEach(s => {
+    if(states !== PORT.states) return;
+    offline.forEach(s => {
       const t = d.times?.[s.idx];
-      if(t !== undefined) {
-        s._time  = typeof t === 'object' ? (t.time  || '') : t;
-        s._cause = typeof t === 'object' ? (t.cause || '') : '';
-      }
+      s._time = (typeof t === 'string' ? t : t?.time) || 'N/A';
+      s._cause = t?.cause || '';
     });
-    PORT.states.forEach(s => {
-      const t = d.times?.[s.idx];
-      if(t !== undefined) {
-        s._time  = typeof t === 'object' ? (t.time  || '') : t;
-        s._cause = typeof t === 'object' ? (t.cause || '') : '';
-      }
-    });
-    _renderPortStateTable(PORT.filtered, true);
-    // Show time filter controls
-    document.getElementById('d-time-filter-wrap')?.classList.remove('h');
+    show('d-time-filter-wrap');
     _portTimeFilterRender();
-    toast(`Время получено для ${offline.length} ONU`,'ok');
+    const count = offline.filter(s => _parseOnuTime(s._time)).length;
+    toast(`Время получено для ${count} из ${offline.length} ONU`, count ? 'ok' : 'warn');
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
   finally { setBtnLoad('btn-port-time', false, '🕐 Время'); }
 }
 
-// Time filter state
-PORT.timeFilter = null; // null = off, Date = center time
-
 function _portTimeFilterRender() {
-  const el      = document.getElementById('d-time-filter-label');
-  const btnPrev = document.getElementById('btn-time-filter-prev');
-  const btnNext = document.getElementById('btn-time-filter-next');
-  const btnClr  = document.getElementById('btn-time-filter-clear');
-  if(!el) return;
-  if(!PORT.timeFilter) {
-    el.textContent = 'все';
-    if(btnClr) btnClr.classList.add('h');
-    if(btnNext) btnNext.disabled = false;
-    return;
+  const filter = PORT.timeFilter;
+  const label = document.getElementById('d-time-filter-label');
+  label.textContent = 'все';
+  if(filter) {
+    const {from, to, day} = filter;
+    const date = from.toLocaleDateString('ru-RU');
+    const hour = d => String(d.getHours()).padStart(2, '0') + ':00';
+    label.textContent = day ? date : `${date} · ${hour(from)}–${hour(to)}`;
   }
-  const now = new Date();
-  if(isNaN(PORT.timeFilter.getTime())) PORT.timeFilter = now;
-  if(PORT.timeFilter > now) PORT.timeFilter = now;
-  const t    = PORT.timeFilter;
-  const from = new Date(t.getTime() - 3600000);
-  const fmt  = d => `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
-  const fmtD = d => `${d.getDate()}.${d.getMonth()+1}`;
-  const fromStr = (fmtD(from) !== fmtD(t) ? fmtD(from)+' ' : '') + fmt(from);
-  const toStr   = (fmtD(t) !== fmtD(from) ? fmtD(t)+' '   : '') + fmt(t);
-  el.textContent = `offline в ${fromStr}–${toStr}`;
-  if(btnClr)  btnClr.classList.remove('h');
-  if(btnNext) btnNext.disabled = (PORT.timeFilter >= now);
+  show('btn-time-filter-clear', !!filter);
+  document.getElementById('btn-time-filter-next').disabled = !!filter && filter.to > new Date();
   diagPortStateFilter();
 }
 
-function portTimeFilterStep(hours) {
-  const now = new Date();
-  if(!PORT.timeFilter) {
-    const first = PORT.states.map(s => _parseOnuTime(s._time)).find(Boolean);
-    PORT.timeFilter = first || now;
+function portTimeFilterStep(step) {
+  // «Сегодня» (step = 0) switches the arrows to calendar days.
+  const filter = PORT.timeFilter;
+  const day = step === 0 || !!filter?.day;
+  let from = new Date();
+  if(step === 0) {
+    from.setHours(0, 0, 0, 0);
+  } else if(filter) {
+    from = new Date(filter.from);
+    if(day) from.setDate(from.getDate() + step);
+    else from.setHours(from.getHours() + step);
+    if(from > new Date()) return;
   } else {
-    PORT.timeFilter = new Date(PORT.timeFilter.getTime() + hours * 3600000);
+    // ONU index order is unrelated to the time of the last outage.
+    const times = PORT.filtered.map(s => _parseOnuTime(s._time)).filter(t => t && t <= from);
+    if(!times.length) return toast('Нет времени отключения для выбранных ONU', 'warn');
+    from = new Date(Math.max(...times));
+    from.setMinutes(0, 0, 0);
   }
-  if(PORT.timeFilter > now) PORT.timeFilter = now;
+  const to = new Date(from);
+  if(day) to.setDate(to.getDate() + 1);
+  else to.setHours(to.getHours() + 1);
+  PORT.timeFilter = {from, to, day};
   _portTimeFilterRender();
 }
 
 function portTimeFilterClear() {
   PORT.timeFilter = null;
   _portTimeFilterRender();
-  diagPortStateFilter();
 }
 
 
@@ -2194,12 +2182,22 @@ async function diagPortInterface() {
 
 const _oltAdmin = {olt:'', ports:[], request:0};
 const _oltAdminLabel = '📡 Состояние GPON';
+let _oltVlanRequest = 0;
 
-function _syncOltAdmin(reset = false) {
+function _syncOltTools(reset = false) {
   const olt = gv('d-olt');
-  const supported = _supportsGponAdmin(olt);
+  const supported = _isZteOlt(olt);
+  const changed = _oltAdmin.olt !== olt || !supported;
+  show('d-olt-vlan-form', !olt || supported);
+  if(changed) {
+    _oltVlanRequest++;
+    hide('d-olt-vlan-card');
+    const term = document.getElementById('d-term-olt');
+    if(term.textContent.startsWith(`${_oltAdmin.olt}#show vlan `)) termClear('d-term-olt');
+    setBtnLoad('btn-olt-vlan', false, 'Найти VLAN');
+  }
   show('btn-olt-admin', supported);
-  if(reset || _oltAdmin.olt !== olt || !supported) {
+  if(reset || changed) {
     _oltAdmin.request++;
     _oltAdmin.olt = olt;
     _oltAdmin.ports = [];
@@ -2208,10 +2206,46 @@ function _syncOltAdmin(reset = false) {
   }
 }
 
+async function diagOltVlan() {
+  const olt = gv('d-olt');
+  if(!_isZteOlt(olt)) return toast('Выберите ZTE C320 или C620', 'warn');
+  const value = gv('d-olt-vlan').trim();
+  const vlan = Number(value);
+  if(!/^\d{1,4}$/.test(value) || vlan < 1 || vlan > 4094)
+    return toast('Введите VLAN ID от 1 до 4094', 'warn');
+  const seq = ++_oltVlanRequest;
+  hide('d-olt-vlan-card');
+  termClear('d-term-olt');
+  setBtnLoad('btn-olt-vlan', true, 'Поиск…');
+  try {
+    const data = await POST('/diag/olt_vlan', {olt, vlan});
+    if(seq !== _oltVlanRequest || gv('d-olt') !== olt) return;
+    const term = document.getElementById('d-term-olt');
+    term.textContent = `${olt}#show vlan ${vlan}\n${data.raw}`;
+    term.scrollTop = 0;
+    if(!data.found) return toast(`VLAN ${vlan} не найден на ${olt}`, 'warn');
+    document.getElementById('d-olt-vlan-title').textContent =
+      [`VLAN ${vlan}`, data.fields.name, olt].filter(Boolean).join(' · ');
+    const fields = Object.entries(data.fields)
+      .filter(([key]) => key !== 'vlanid' && key !== 'name')
+      .map(([key, val]) => `<div class="dk">${E(key)}</div><div class="dv">${E(val)}</div>`).join('');
+    const ports = ['untagged', 'tagged'].map(key =>
+      `<div style="margin:8px 0 4px">${key}</div>
+       <div class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow-y:auto;font-size:11px">${E(data[key].join('\n') || '—')}</div>`
+    ).join('');
+    document.getElementById('d-olt-vlan-details').innerHTML = `<div class="dg">${fields}</div>${ports}`;
+    show('d-olt-vlan-card');
+  } catch(e) {
+    if(seq === _oltVlanRequest && gv('d-olt') === olt) toast('Ошибка поиска VLAN: ' + e.message, 'err');
+  } finally {
+    if(seq === _oltVlanRequest) setBtnLoad('btn-olt-vlan', false, 'Найти VLAN');
+  }
+}
+
 async function diagOltAdmin() {
   const olt = gv('d-olt');
-  if(!_supportsGponAdmin(olt)) return;
-  _syncOltAdmin(true);
+  if(!_isZteOlt(olt)) return;
+  _syncOltTools(true);
   const seq = _oltAdmin.request;
   setBtnLoad('btn-olt-admin', true, _oltAdminLabel);
   try {
@@ -2689,7 +2723,7 @@ async function diagAct(action) {
     termPrint(term, `\n✅ ${labels[action]||action}: команды приняты OLT`);
     toast((labels[action]||action)+' OK','ok');
     if(['shutdown','enable','reset'].includes(action) && _olt === _portOlt() && _addr === _portAddr()){
-      _syncOltAdmin(true);
+      _syncOltTools(true);
       document.getElementById('d-port-admin').disabled = false;
       diagPortAdmin();
     }
@@ -4342,7 +4376,7 @@ function diagOltSelect(name, display) {
     S.diagOnu = '';
   }
   _portSync();
-  _syncOltAdmin();
+  _syncOltTools();
   // Also sync reg/copy selects
   ['r-olt','cp-s-olt','cp-d-olt'].forEach(id => {
     const el = document.getElementById(id);
@@ -4354,7 +4388,7 @@ function diagOltSearchClear() {
   gv2('d-olt-search','');
   document.getElementById('d-olt').value = '';
   _portSync();
-  _syncOltAdmin();
+  _syncOltTools();
   document.getElementById('d-olt-dropdown').classList.add('h');
 }
 

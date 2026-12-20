@@ -270,14 +270,14 @@ class DiagnosticRpcValidationTests(unittest.TestCase):
 
 
 class DiagnosticRpcWiringTests(unittest.TestCase):
-    def test_service_registers_all_eleven_diagnostic_methods(self):
+    def test_service_registers_diagnostic_methods(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "olt_connection_service.py").read_text()
         required = (
             "diagnostics.onu_aggregate", "diagnostics.signal_poll",
             "diagnostics.onu_config", "diagnostics.iface_config",
             "diagnostics.apply_cfg", "diagnostics.olt_clock",
-            "diagnostics.olt_uptime", "diagnostics.olt_signals_all",
+            "diagnostics.olt_uptime", "diagnostics.olt_vlan", "diagnostics.olt_signals_all",
             "diagnostics.snmp_sysinfo", "diagnostics.snmp_interfaces",
             "diagnostics.snmp_walk_debug",
         )
@@ -293,32 +293,32 @@ class DiagnosticRpcWiringTests(unittest.TestCase):
             "diagnostics.onu_aggregate", "diagnostics.signal_poll",
             "diagnostics.onu_config", "diagnostics.iface_config",
             "diagnostics.apply_cfg", "diagnostics.olt_clock",
-            "diagnostics.olt_uptime", "diagnostics.olt_signals_all",
+            "diagnostics.olt_uptime", "diagnostics.olt_vlan", "diagnostics.olt_signals_all",
             "diagnostics.snmp_sysinfo", "diagnostics.snmp_interfaces",
             "diagnostics.snmp_walk_debug",
         }
         self.assertTrue(required.issubset(handlers))
         self.assertFalse(set(handlers) - ALLOWED_METHODS)
 
-    def test_rpc_server_allowlists_all_eleven_methods(self):
+    def test_rpc_server_allowlists_diagnostic_methods(self):
         from olt_rpc.server import ALLOWED_METHODS
         required = {
             "diagnostics.onu_aggregate", "diagnostics.signal_poll",
             "diagnostics.onu_config", "diagnostics.iface_config",
             "diagnostics.apply_cfg", "diagnostics.olt_clock",
-            "diagnostics.olt_uptime", "diagnostics.olt_signals_all",
+            "diagnostics.olt_uptime", "diagnostics.olt_vlan", "diagnostics.olt_signals_all",
             "diagnostics.snmp_sysinfo", "diagnostics.snmp_interfaces",
             "diagnostics.snmp_walk_debug",
         }
         self.assertTrue(required.issubset(ALLOWED_METHODS))
 
-    def test_adapter_exposes_all_eleven_methods(self):
+    def test_adapter_exposes_diagnostic_methods(self):
         root = Path(__file__).resolve().parents[1]
         tree = ast.parse((root / "olt_rpc" / "adapter.py").read_text())
         methods = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
         self.assertTrue({
             "onu_aggregate", "signal_poll", "onu_config", "iface_config",
-            "apply_cfg", "olt_clock", "olt_uptime", "olt_signals_all",
+            "apply_cfg", "olt_clock", "olt_uptime", "olt_vlan", "olt_signals_all",
             "snmp_sysinfo", "snmp_interfaces", "snmp_walk_debug",
         }.issubset(methods))
 
@@ -332,13 +332,13 @@ class DiagnosticRpcWiringTests(unittest.TestCase):
         network_probe = body.index("host_is_down")
         self.assertLess(selector, network_probe)
 
-    def test_all_eleven_routes_use_service_owner_rpc_selector(self):
+    def test_diagnostic_routes_use_service_owner_rpc_selector(self):
         root = Path(__file__).resolve().parents[1]
         source = (root / "routes/diag.py").read_text()
         tree = ast.parse(source)
         expected = {
             "onu", "signal_poll", "onu_config", "iface_config", "apply_cfg",
-            "olt_clock", "olt_uptime", "olt_signals_all", "snmp_sysinfo",
+            "olt_clock", "olt_uptime", "olt_vlan", "olt_signals_all", "snmp_sysinfo",
             "snmp_interfaces", "snmp_walk_debug",
         }
         found = set()

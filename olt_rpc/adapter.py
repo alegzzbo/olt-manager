@@ -182,6 +182,9 @@ class OltReadOnlyRpcAdapter:
     def olt_clock(self, olt: str, action: str = "show") -> dict:
         return self._call("diagnostics.olt_clock", {"olt": olt, "action": action}, timeout=30.0)
 
+    def olt_vlan(self, olt: str, vlan: int) -> dict:
+        return self._call("diagnostics.olt_vlan", {"olt": olt, "vlan": vlan}, timeout=30.0)
+
     def olt_uptime(self, olt: str) -> dict:
         return self._call("diagnostics.olt_uptime", {"olt": olt}, timeout=30.0)
 

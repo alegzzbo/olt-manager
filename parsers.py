@@ -343,6 +343,36 @@ def check_write_reply(output: str) -> None:
             raise OltOutputError(line.strip())
 
 
+def parse_vlan_info(raw: str, vlan: int) -> dict:
+    """ZTE show vlan. Keep compressed GPON/vport ranges as whole lines."""
+    fields = {}
+    ports = {'untagged': [], 'tagged': []}
+    section = None
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or _RE_CLI_PROMPT.fullmatch(line):
+            continue
+        header = re.fullmatch(r'port\s*\((untagged|tagged)\)\s*:\s*(.*)', line, re.I)
+        if header:
+            section = header[1].lower()
+            line = header[2]
+        if section:
+            if line:
+                ports[section].append(line)
+            continue
+        key, sep, value = line.partition(':')
+        if sep:
+            fields[key.strip().lower()] = value.strip()
+
+    if 'vlanid' not in fields:
+        if re.search(r'\bvlan\b.*(?:not exist|not found|doesn.t exist)|no such vlan', raw, re.I):
+            return {'found': False, 'vlan': vlan, 'raw': raw}
+        raise OltOutputError('Не удалось получить параметры VLAN')
+    if fields['vlanid'].lstrip('0') != str(vlan):
+        raise OltOutputError('OLT вернула другой VLAN')
+    return {'found': True, 'vlan': vlan, 'fields': fields, **ports, 'raw': raw}
+
+
 def parse_signals(raw: str) -> dict:
     result = {}
     m = _RE_SIG_UP.search(raw)

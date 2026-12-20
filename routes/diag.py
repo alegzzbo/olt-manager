@@ -930,6 +930,35 @@ def olt_clock():
     except Exception as e: return jsonify({'error': safe_error(e)}), 500
 
 
+@diag_bp.post('/olt_vlan')
+@login_required
+def olt_vlan():
+    from validators import safe_vlan_id
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict) or not isinstance(d.get('olt'), str) or not d['olt'].strip():
+        return jsonify({'error': 'Выберите OLT'}), 400
+    name = d['olt'].strip()
+    try:
+        vlan = safe_vlan_id(d.get('vlan'))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
+        try:
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter().olt_vlan(name, vlan))
+        except Exception as exc:
+            return _diag_rpc_error(exc)
+    try:
+        from olt_driver import read_olt_vlan
+        return jsonify(read_olt_vlan(name, vlan))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    except OltOutputError as exc:
+        return jsonify({'error': str(exc)}), 502
+    except Exception as exc:
+        return jsonify({'error': safe_error(exc)}), 503
+
+
 @diag_bp.post('/olt_uptime')
 @login_required
 def olt_uptime():

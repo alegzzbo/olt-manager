@@ -300,6 +300,15 @@ def olt_run(olt_name: str, commands: list, timeout: int = 30, *, cfg=None) -> li
     )
 
 
+def read_olt_vlan(olt_name: str, vlan: int) -> dict:
+    from parsers import parse_vlan_info
+    cfg = get_olt_config(olt_name)
+    if cfg.get('vendor', 'zte') not in ('zte', 'zte_c620'):
+        raise ValueError('Поиск VLAN доступен для ZTE C320 и C620')
+    output = olt_run(olt_name, [(f'show vlan {vlan:d}', cfg['prompt'])], 20, cfg=cfg)
+    return parse_vlan_info(output[0] if output else '', vlan)
+
+
 def olt_run_write(olt_name: str, commands: list, timeout: int = 30, *,
                   checked: bool = False, cfg=None) -> list[str]:
     """
