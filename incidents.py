@@ -130,6 +130,7 @@ CREATE TABLE IF NOT EXISTS incident_sessions (
     recovered   INTEGER NOT NULL DEFAULT 0,
     UNIQUE (incident_id, skey)
 );
+CREATE INDEX IF NOT EXISTS idx_incs_login ON incident_sessions(login COLLATE NOCASE, incident_id);
 CREATE TABLE IF NOT EXISTS incident_logs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     incident_id INTEGER NOT NULL,
@@ -193,6 +194,7 @@ _DDL_MARIADB = [
     recovered   TINYINT NOT NULL DEFAULT 0,
     UNIQUE KEY uq_inc_skey (incident_id, skey)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4''',
+'''CREATE INDEX IF NOT EXISTS idx_incs_login ON incident_sessions(login, incident_id)''',
 '''CREATE TABLE IF NOT EXISTS incident_logs (
     id          INT AUTO_INCREMENT PRIMARY KEY,
     incident_id INT NOT NULL,
@@ -1485,8 +1487,19 @@ def _incident_order(archive: bool, sort: str, order: str) -> str:
     return ', '.join(parts)
 
 
+def _login_filter(c, login):
+    """Exact RADIUS username, including literal underscores and percent signs."""
+    if db_type() == 'mariadb':
+        # Compare folded bytes too: the default collation can ignore accents.
+        return 'login = ? AND BINARY LOWER(login) = BINARY ?', (login, login.lower())
+    if login.isascii():
+        return 'login = ? COLLATE NOCASE', (login,)
+    c.create_function('inc_lower', 1, str.lower)
+    return 'inc_lower(login) = ?', (login.lower(),)
+
+
 def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', date_to='',
-                  sort='', order='desc', by_closure=False, search='') -> dict:
+                  sort='', order='desc', by_closure=False, search='', login='') -> dict:
     ordering = _incident_order(archive, sort, order)
     date_field = 'closed_at' if archive and by_closure else 'started_at'
     where = 'status NOT IN (?,?,?)' if archive else 'status IN (?,?) AND parent_id=0'
@@ -1516,9 +1529,26 @@ def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', 
         if db_type() != 'mariadb' and (search or sort in ('title', 'close_reason')):
             # SQLite's built-in LOWER only handles ASCII.
             c.create_function('inc_lower', 1, str.lower)
-        total = fetchone(c, f'SELECT COUNT(*) AS n FROM incidents WHERE {where}', tuple(args))['n']
+        login = login.strip()
+        prefix, source, columns = '', 'incidents', 'incidents.*'
+        if login:
+            predicate, values = _login_filter(c, login)
+            # Walk from matching sessions to their parents before pagination.
+            # A pending Stop takes priority when OLT and port alerts overlap.
+            prefix = f'''WITH RECURSIVE hits(iid, restored) AS (
+                SELECT incident_id, recovered FROM incident_sessions WHERE {predicate}
+                UNION
+                SELECT i.parent_id, h.restored FROM incidents i JOIN hits h ON i.id=h.iid
+                WHERE i.parent_id<>0
+            ) '''
+            source += ''' JOIN (SELECT iid, MIN(restored) AS login_recovered
+                          FROM hits GROUP BY iid) AS login_hits ON login_hits.iid=incidents.id'''
+            columns += ', login_hits.login_recovered'
+            args = [*values, *args]
+        total = fetchone(c, f'{prefix}SELECT COUNT(*) AS n FROM {source} WHERE {where}', tuple(args))['n']
         page = min(page, max(1, (total + per_page - 1) // per_page))
-        rows = fetchall(c, f'SELECT * FROM incidents WHERE {where} ORDER BY {ordering} LIMIT ? OFFSET ?',
+        rows = fetchall(c, f'{prefix}SELECT {columns} FROM {source} WHERE {where} '
+                        f'ORDER BY {ordering} LIMIT ? OFFSET ?',
                         (*args, per_page, (page - 1) * per_page))
     return {'incidents': [_row(r) for r in rows], 'total': total, 'page': page, 'per_page': per_page}
 
@@ -1539,7 +1569,7 @@ def _descendants(c, iid: int) -> list[int]:
     return out
 
 
-def get_incident(inc_id: int, *, pending_page: int = 0) -> dict | None:
+def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '') -> dict | None:
     with db_conn() as c:
         r = fetchone(c, 'SELECT * FROM incidents WHERE id=?', (inc_id,))
         if not r:
@@ -1550,20 +1580,28 @@ def get_incident(inc_id: int, *, pending_page: int = 0) -> dict | None:
                              f'received_at FROM incident_alerts WHERE incident_id IN ({ph}) '
                              'ORDER BY id DESC LIMIT 100', tuple(ids))
         # Pick an unresolved row first for duplicate keys, before paging.
-        pending_filter = 'AND recovered=0' if pending_page else ''
+        session_filter = 'AND recovered=0' if pending_page else ''
+        session_args = tuple(ids)
+        login = login.strip()
+        if login:
+            predicate, values = _login_filter(c, login)
+            session_filter += ' AND ' + predicate
+            session_args += values
         grouped = (f'SELECT COALESCE(MIN(CASE WHEN recovered=0 THEN id END), MIN(id)) AS sid '
-                   f'FROM incident_sessions WHERE incident_id IN ({ph}) {pending_filter} GROUP BY skey')
+                   f'FROM incident_sessions WHERE incident_id IN ({ph}) {session_filter} GROUP BY skey')
         if pending_page:
-            count = fetchone(c, f'SELECT COUNT(*) AS n FROM ({grouped}) AS pending', tuple(ids))['n']
+            count = fetchone(c, f'SELECT COUNT(*) AS n FROM ({grouped}) AS pending', session_args)['n']
             pending_page = min(pending_page, max(1, (count + 99) // 100))
         limit, offset = (100, (pending_page - 1) * 100) if pending_page else (1000, 0)
         sessions = fetchall(c, 'SELECT incident_id,skey,login,mac,onu,port,cause,stopped_at,started_at,'
                             f'recovered FROM incident_sessions JOIN ({grouped}) AS selected ON id=sid '
-                            'ORDER BY recovered, stopped_at, id LIMIT ? OFFSET ?', (*ids, limit, offset))
+                            'ORDER BY recovered, stopped_at, id LIMIT ? OFFSET ?', (*session_args, limit, offset))
         logs = fetchall(c, f'SELECT incident_id,ts,host,msg FROM incident_logs '
                            f'WHERE incident_id IN ({ph}) ORDER BY ts DESC LIMIT 300', tuple(ids))
         kids = fetchall(c, 'SELECT * FROM incidents WHERE parent_id=? ORDER BY id', (inc_id,))
     d = _row(r)
+    if login:
+        d['session_login'] = login
     if pending_page:
         d.update(pending_page=pending_page, pending_total=count, pending_per_page=limit)
     d.update(alerts=alerts, sessions=sessions, logs=logs, children=[_row(k) for k in kids])

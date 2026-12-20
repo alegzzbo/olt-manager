@@ -70,6 +70,7 @@
         </div>
       </div>
       <button class="btn bp" id="btn-bras-search" onclick="brasSearch()">🔍 Поиск</button>
+      <button class="btn bg bsm" onclick="incFromBras(gv('bq'))" title="Поиск по полному логину без запроса к BRAS">🚨 Проверить по авариям</button>
       <button class="btn bg bsm" id="btn-bras-conn" onclick="brasConnect()" title="Переподключить BRAS">🔌 Переподключить</button>
     </div>
   </div>
@@ -98,6 +99,7 @@
             <th>Date</th>
             <th>Policy In</th>
             <th>Policy Out</th>
+            <th>Действия</th>
           </tr></thead>
           <tbody id="bras-tbody"></tbody>
         </table>
@@ -876,6 +878,7 @@
   </div></div>
   <div class="card"><div class="fr" style="align-items:center;gap:8px;flex-wrap:wrap">
     <input class="fc" id="inc-filter" type="search" placeholder="Поиск по #номеру, OLT, порту или причине" oninput="incSearch()" style="min-width:220px;flex:1">
+    <input class="fc" id="inc-login" type="search" placeholder="Логин абонента" aria-label="Логин абонента" title="Полный логин RADIUS без учёта регистра" oninput="incSearch()" style="width:185px">
     <select class="fc h" id="inc-date-field" aria-label="Фильтровать архив по дате" onchange="incLoad(1)" style="width:auto">
       <option value="closed_at">По дате закрытия</option>
       <option value="started_at">По дате начала</option>

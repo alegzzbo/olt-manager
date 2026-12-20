@@ -189,6 +189,33 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertFalse(incidents.list_incidents(**dates))
         self.assertEqual([r['id'] for r in incidents.list_incidents(**dates, by_closure=True)], [iid])
 
+    def test_incident_login_api_uses_exact_radius_login_in_archive(self):
+        from flask import Flask
+        from routes.incidents import incidents_bp
+
+        app = Flask(__name__)
+        app.secret_key = 'test'
+        app.register_blueprint(incidents_bp)
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess['user'] = 'operator'
+        with db_conn() as c:
+            iid = execute(c, "INSERT INTO incidents (dedup_key, olt, status, started_at, last_signal_at) "
+                             "VALUES ('old','OLT1','closed','2026-03-01 10:00:00','2026-03-01 10:01:00')")
+            executemany(c, 'INSERT INTO incident_sessions (incident_id,skey,login,recovered) VALUES (?,?,?,?)',
+                        [(iid, 'аб_%+1', 'Аб_%+1', 0), (iid, 'other', 'other', 1), (iid, 'no-login', '', 0)])
+        query = {'login': 'АБ_%+1'}
+        self.assertEqual(client.get('/api/incidents', query_string=query).json['total'], 0)
+        result = client.get('/api/incidents', query_string=dict(query, archive=1, search='olt1')).json
+        row, = result['incidents']
+        self.assertEqual((row['id'], row['login_recovered']), (iid, 0))
+        for value in ('Аб_', 'Аб_%', 'no-login', 'other1', "' OR 1=1 --"):
+            res = client.get('/api/incidents', query_string={'archive': 1, 'login': value})
+            self.assertEqual(res.json['total'], 0)
+        detail = client.get(f'/api/incidents/{iid}', query_string=query).json
+        self.assertEqual(detail['session_login'], query['login'])
+        self.assertEqual([s['login'] for s in detail['sessions']], ['Аб_%+1'])
+
     def test_incident_sort_api(self):
         from flask import Flask
         from routes.incidents import incidents_bp

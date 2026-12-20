@@ -61,6 +61,7 @@ def list_():
         result = inc.incident_page(
             request.args.get('archive') == '1', date_from=start, date_to=end,
             page=page, per_page=per_page, search=request.args.get('search', ''),
+            login=request.args.get('login', ''),
             sort=request.args.get('sort', ''), order=request.args.get('order', 'desc'),
             by_closure=request.args.get('date_field') == 'closed_at',
         )
@@ -76,7 +77,7 @@ def get_(iid):
         page = max(1, int(request.args['pending_page'])) if 'pending_page' in request.args else 0
     except ValueError:
         return jsonify({'error': 'Некорректная страница абонентов'}), 400
-    d = inc.get_incident(iid, pending_page=page)
+    d = inc.get_incident(iid, pending_page=page, login=request.args.get('login', ''))
     return (jsonify(d), 200) if d else (jsonify({'error': 'Не найдено'}), 404)
 
 

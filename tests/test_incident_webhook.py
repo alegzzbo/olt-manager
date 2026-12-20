@@ -155,6 +155,31 @@ class AlertmanagerWebhookTests(unittest.TestCase):
                                                  for n in range(total)])
         return iid
 
+    def test_subscriber_search_includes_nested_ports_and_prioritizes_pending(self):
+        root = self._stale('RCA', 0, 0)
+        olt = self._stale('OLT', 1, 1, root)
+        port = self._stale('port', 1, 0, olt)
+        self._stale('other', 0, 0)
+        row, = incidents.list_incidents(login=' USER0 ')
+        self.assertEqual((row['id'], row['login_recovered']), (root, 0))
+        detail = incidents.get_incident(root, login='User0')
+        session, = detail['sessions']
+        self.assertEqual((session['incident_id'], session['recovered']), (port, 0))
+        self.assertFalse(incidents.list_incidents(login='user'))
+        self.assertFalse(incidents.list_incidents(login='user0', search='other'))
+        self.assertFalse(incidents.list_incidents(login='user0', date_from='2026-01-01'))
+
+    def test_subscriber_search_precedes_list_and_card_limits(self):
+        first = self._stale('first', 1002, 1002)
+        second = self._stale('second', 1002, 1002)
+        self._stale('unrelated', 1, 0)
+        result = incidents.incident_page(login='user1001', per_page=1, page=2)
+        self.assertEqual((result['total'], result['incidents'][0]['id']), (2, first))
+        self.assertEqual(result['incidents'][0]['login_recovered'], 1)
+        session, = incidents.get_incident(second, login='user1001')['sessions']
+        self.assertEqual(session['login'], 'user1001')
+        self.assertNotIn('login_recovered', incidents.list_incidents()[0])
+
     def test_expired_partial_stays_open_until_last_start(self):
         iid = self._stale('OLT', 204, 182)
         self.cfg.update(vlogs_url='https://logs.invalid', recovery_full_pct=80)

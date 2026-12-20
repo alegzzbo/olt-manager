@@ -749,15 +749,16 @@ function renderBrasSessions(sessions) {
   const tbody = document.getElementById('bras-tbody');
   if (!sessions.length) {
     const q = gv('bq').trim();
-    tbody.innerHTML = `<tr><td colspan="12"><div class="empty"><div class="ei">🔎</div>Не найдено
+    tbody.innerHTML = `<tr><td colspan="13"><div class="empty"><div class="ei">🔎</div>Не найдено
       ${q ? `<div style="margin-top:8px;display:flex;gap:6px;justify-content:center;flex-wrap:wrap">
         <button class="btn bg bsm" onclick="addrSearchFromBras('${EA(q)}')">
           📒 Адресная книга
         </button>
         <button class="btn bg bsm" onclick="nav('esb',document.querySelector('.ni[onclick*=esb]'));
-          gv2('esb-q','${E(q)}');esbSearch()">
+          gv2('esb-q','${EA(q)}');esbSearch()">
           🔎 Поиск абонента (ESB)
         </button>
+        <button class="btn bg bsm" onclick="incFromBras('${EA(q)}')">🚨 Проверить по авариям</button>
       </div>` : ''}
     </div></td></tr>`;
     return;
@@ -805,8 +806,9 @@ function renderBrasSessions(sessions) {
           ondblclick="event.stopPropagation();cpText('${EA(s.in_policy||'')}');toast('Policy In скопирован','ok')">${E(s.in_policy||'—')}</td>
       <td style="font-size:10px"
           ondblclick="event.stopPropagation();cpText('${EA(s.out_policy||'')}');toast('Policy Out скопирован','ok')">${E(s.out_policy||'—')}</td>
-      <td onclick="event.stopPropagation()">
+      <td onclick="event.stopPropagation()" style="white-space:nowrap">
         <button class="btn bg bsm bic" title="Адресный справочник" onclick="brasAddrBook(${i})">📒</button>
+        ${s.username ? `<button class="btn bg bsm bic" title="Проверить по авариям" onclick="incFromBras(window._sessions[${i}].username)">🚨</button>` : ''}
       </td>
     </tr>`;
   }).join('');
@@ -6812,9 +6814,19 @@ function _incMarkSeen(key) {
   return false;
 }
 
+function incFromBras(value) {
+  const login = value.trim();
+  if(!login) return toast('Введите логин абонента', 'warn');
+  nav('inc', document.querySelector(".ni[onclick*=\"nav('inc'\"]"));
+  for(const key of ['inc-filter', 'inc-date-from', 'inc-date-to']) gv2(key, '');
+  gv2('inc-login', login);
+  return incTab(0, true);
+}
+
 async function _incOpenFromToast(id, archive = false) {
   const navEl = document.querySelector(".ni[onclick*=\"nav('inc'\"]");
   if(navEl) nav('inc', navEl);
+  gv2('inc-login', '');
   if(archive) {
     for(const key of ['inc-filter', 'inc-date-from', 'inc-date-to']) document.getElementById(key).value = '';
     _incSort[1] = {key:'closed_at', order:'desc'};
@@ -6892,12 +6904,12 @@ function _incNotify(d){
        onclick: () => _incOpenFromToast(d.id)});
 }
 
-function incTab(a){
+function incTab(a, checkArchive = false){
   _incArchive = a;
   document.getElementById('inc-tab-a').className = 'btn bsm ' + (a ? 'bg' : 'bw');
   document.getElementById('inc-tab-h').className = 'btn bsm ' + (a ? 'bw' : 'bg');
   document.getElementById('inc-date-field').classList.toggle('h', !a);
-  return incLoad(1);
+  return incLoad(1, checkArchive);
 }
 function incSearch(){
   clearTimeout(_incSearchTimer);
@@ -6974,7 +6986,7 @@ function _incPending(i){
     onclick="event.stopPropagation();incPendingPage(1,${i.id})">${i.pending}</button>`;
 }
 function incPendingPage(page, id = _incCurr?.id){
-  if(id) return incOpen(id, {toggle:false, pendingPage:page, scrollToRow:true})
+  if(id) return incOpen(id, {toggle:false, pendingPage:page, scrollToRow:true, login:''})
     .catch(e => toast(e.message || 'Ошибка загрузки абонентов','err'));
 }
 function incRender(){
@@ -6985,7 +6997,8 @@ function incRender(){
   const prevFilter = document.getElementById('inc-sess-filter')?.value || '';
   if(!_incList.length){
     const filtered = ['inc-filter','inc-date-from','inc-date-to'].some(id => document.getElementById(id).value.trim());
-    el.innerHTML = filtered ? '<div class="empty">По фильтру ничего не найдено</div>'
+    el.innerHTML = gv('inc-login').trim() ? '<div class="empty">По заданным фильтрам нет аварий с записью RADIUS для этого логина</div>'
+                 : filtered ? '<div class="empty">По фильтру ничего не найдено</div>'
                             : '<div class="empty"><div class="ei">✅</div>Нет аварий</div>';
     _incMountCard(prevFilter);
     return;
@@ -6995,18 +7008,20 @@ function incRender(){
     if(!reason && !by) return '—';
     return (reason ? E(reason) : '—') + (by ? ` <span style="font-size:10px;color:var(--txt3)">(${E(by)})</span>` : '');
   };
-  el.innerHTML = `<div class="tw"><table><thead><tr>${_incHeaders()}<th></th></tr></thead><tbody>` +
+  const subscriber = _incList[0].login_recovered != null;
+  el.innerHTML = `<div class="tw"><table><thead><tr>${_incHeaders()}${subscriber ? '<th>Абонент · RADIUS</th>' : ''}<th></th></tr></thead><tbody>` +
     _incList.map(i => `<tr data-inc-id="${i.id}" class="${_incCurr && _incCurr.id === i.id ? 'sel' : ''}" style="cursor:pointer" onclick="incOpen(${i.id})">
       <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
       <td>${E(i.started_at)}</td>${_incArchive ? `<td>${E(i.closed_at || '—')}</td>` : ''}<td>${i.peak_stops}</td>
       <td>${_incRecovery(i)}</td><td>${_incPending(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_incStatus(i)}</td>
+      ${subscriber ? `<td>${i.login_recovered ? '<span class="badge bok2">Есть Start</span>' : '<span class="badge bwarn2">Нет подтверждения Start</span>'}</td>` : ''}
       <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
   el.querySelector('.tw').scrollLeft = scrollLeft;
   if(focusedSort) el.querySelector(`.inc-sort[data-sort="${focusedSort}"]`)?.focus({preventScroll:true});
   _incMountCard(prevFilter);
 }
 let _incRequest = 0;
-async function incLoad(page){
+async function incLoad(page, checkArchive = false){
   if(page !== undefined){
     _incPage = page;
     _incOpenSeq++;
@@ -7019,6 +7034,14 @@ async function incLoad(page){
     page:_incPage, per_page:document.getElementById('inc-per-page').value});
   const search = document.getElementById('inc-filter').value.trim();
   if(search) params.set('search', search);
+  const login = gv('inc-login').trim();
+  if(login) params.set('login', login);
+  if(page !== undefined && (login || _incList[0]?.login_recovered != null)){
+    // Never leave another subscriber's results under a new login while loading.
+    _incList = [];
+    for(const id of ['inc-total','inc-pag-top','inc-pag','inc-card']) document.getElementById(id).replaceChildren();
+    document.getElementById('inc-out').textContent = 'Поиск аварий…';
+  }
   if(_incArchive) params.set('date_field', document.getElementById('inc-date-field').value);
   for (const [key,id] of [['from','inc-date-from'],['to','inc-date-to']]) {
     const v = document.getElementById(id)?.value;
@@ -7027,6 +7050,10 @@ async function incLoad(page){
   try {
     const d = await GET('/incidents?' + params);
     if(seq !== _incRequest) return;
+    if(checkArchive && login && !_incArchive && !d.total) {
+      toast('Активных аварий по логину нет. Проверяю архив', 'ok');
+      return incTab(1);
+    }
     _incList = d.incidents || [];
     _incPage = d.page;
     const pages = Math.ceil(d.total / d.per_page);
@@ -7035,15 +7062,20 @@ async function incLoad(page){
     for(const id of ['inc-pag-top','inc-pag']) renderPag(id, d.page, pages, incGoPage);
     incRender();
     const current = _incCurr && _incList.find(i => i.id === _incCurr.id);
-    if(current && ['pending','status','needs_attention','sessions_total'].some(k => current[k] !== _incCurr[k])){
-      await incOpen(current.id, {toggle:false, pendingPage:_incCurr.pending_page || 0});
+    if(current && (['pending','status','needs_attention','sessions_total'].some(k => current[k] !== _incCurr[k])
+        || (_incCurr.session_login && current.login_recovered !== _incCurr.sessions[0]?.recovered))){
+      await incOpen(current.id, {toggle:false, pendingPage:_incCurr.pending_page || 0, login:_incCurr.session_login || ''});
       if(seq !== _incRequest) return;
     }
-    if(!_incArchive && !search && !params.has('from') && !params.has('to')) {
+    if(!_incArchive && !search && !login && !params.has('from') && !params.has('to')) {
       const b = document.getElementById('inc-badge');
       if(b){ b.textContent = d.total; b.classList.toggle('h', !d.total); }
     }
-  } catch(e) { if(seq === _incRequest) toast(e.message || 'Ошибка загрузки аварий','err'); }
+  } catch(e) {
+    if(seq !== _incRequest) return;
+    if(!_incList.length) document.getElementById('inc-out').textContent = 'Не удалось загрузить аварии';
+    toast(e.message || 'Ошибка загрузки аварий','err');
+  }
 }
 async function incDiag(id){
   try {
@@ -7121,11 +7153,15 @@ function _incCardHtml(i, prevFilter = ''){
     ${i.pending_page ? `<div class="ct" style="margin-top:12px">Без подтверждения восстановления · ${i.pending_total}
       <button class="btn bg bsm" onclick="incPendingPage(0)">Все сессии</button></div><div class="pag" id="inc-pending-pag"></div>`
       : i.pending ? `<div style="margin-top:10px">Не восстановлено: ${_incPending(i)}</div>` : ''}
-    ${sess.length ? `<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+    ${i.session_login ? `<div class="ct" style="margin-top:12px">Абонент · ${E(i.session_login)}
+      <button class="btn bg bsm" onclick="incOpen(${i.id}, {toggle:false,login:''})">Все сессии</button>
+      ${sess.length ? '' : '<span>В этой аварии логин не найден</span>'}</div>` : ''}
+    ${sess.length && !i.session_login ? `<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <input class="fc" id="inc-sess-filter" placeholder="Поиск на странице по логину, MAC, ONU или порту"
         oninput="_incRenderSessions()" value="${E(prevFilter)}" style="max-width:360px;font-size:11px">
       <span id="inc-sess-count" style="font-size:11px;color:var(--txt3)"></span>
-    </div><div id="inc-sess-tables"></div>` : ''}
+    </div>` : ''}
+    ${sess.length ? '<div id="inc-sess-tables"></div>' : ''}
     ${i.logs?.length ? `<div class="ct" style="margin-top:12px">Syslog оборудования (${i.logs.length})</div><div style="font-size:11px;font-family:monospace;max-height:260px;overflow:auto">${i.logs.map(l=>E(l.ts+' '+l.host+' '+l.msg)).join('<br>')}</div>` : ''}
   </div>`;
 }
@@ -7159,7 +7195,7 @@ function incCollapse(){
   _incMountCard();
 }
 async function incOpen(id, opts = {}){
-  const { toggle = true, scrollToRow = false, pendingPage = 0 } = opts;
+  const { toggle = true, scrollToRow = false, pendingPage = 0, login = gv('inc-login').trim() } = opts;
   if(toggle && _incCurr && _incCurr.id === id) {
     incCollapse();
     return;
@@ -7167,7 +7203,10 @@ async function incOpen(id, opts = {}){
   const seq = ++_incOpenSeq;
   const prevFilter = (_incCurr && _incCurr.id === id && (_incCurr.pending_page || 0) === pendingPage)
     ? (document.getElementById('inc-sess-filter')?.value || '') : '';
-  const i = await GET('/incidents/'+id + (pendingPage ? '?pending_page='+pendingPage : ''));
+  const params = new URLSearchParams();
+  if(pendingPage) params.set('pending_page', pendingPage);
+  else if(login) params.set('login', login);
+  const i = await GET('/incidents/'+id + (params.toString() ? '?' + params : ''));
   if(seq !== _incOpenSeq) return;
   _incCurr = i;
   _incMountCard(prevFilter);
