@@ -371,6 +371,8 @@ function renderCfg() {
   _esbRenderCfg(s);
   gv2('c-ri', s.rogue_check_interval||300);
   gv2('c-rcd', s.reg_auto_cooldown_min ?? 5);
+  gv2('c-session-mode', s.session_timeout_mode ?? 'idle');
+  gv2('c-session-min', s.session_timeout_min ?? 1440);
   _incCfgRender(s);
   document.getElementById('c-ren').checked = !!s.rogue_enabled;
   gv2('c-bras-pool', s.bras_pool_size||1);
@@ -572,6 +574,14 @@ function addOltCfg() {
 
 async function cfgSave() {
   const s = S.settings;
+  const minutes = document.getElementById('c-session-min');
+  if(!minutes.checkValidity()){
+    cfgTab('sessions', document.getElementById('cfg-tab-sessions'));
+    minutes.reportValidity();
+    return;
+  }
+  s.session_timeout_mode = gv('c-session-mode');
+  s.session_timeout_min = minutes.valueAsNumber;
   // Warn if credentials contain non-ASCII (e.g. Russian keyboard layout)
   const checkAscii = (v, label) => {
     if(v && /[^\x00-\x7F]/.test(v)) {
@@ -622,6 +632,7 @@ async function cfgSave() {
   setBtnLoad('btn-cfg-save', true, '💾 Сохранить');
   try {
     await POST('/settings', s);
+    window.dispatchEvent(new Event('session-policy-changed'));
     toast('Настройки сохранены', 'ok');
     fillDropdowns(); renderCfg();
   } catch(e) { toast('Ошибка: '+e.message, 'err'); }

@@ -261,7 +261,8 @@ def create_app() -> Flask:
         refresh_session()           # удалённый пользователь / смена роли действуют сразу
         if session.get('role') != 'installer':
             return
-        allowed_exact = {'/installer', '/login', '/api/auth/login', '/api/auth/logout', '/api/auth/me', '/api/v1/olt/unconfigured'}
+        allowed_exact = {'/installer', '/login', '/api/auth/login', '/api/auth/logout', '/api/auth/me',
+                         '/api/auth/activity', '/api/v1/olt/unconfigured'}
         if path in allowed_exact:
             return
         if path.startswith('/api/v1/onu/') and (path.endswith('/register-auto') or path.endswith('/signal')):
@@ -348,7 +349,12 @@ def create_app() -> Flask:
         if path.startswith('/static/') and _rq.args.get('v') and response.status_code == 200:
             response.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
         return response
-    app.config['PERMANENT_SESSION_LIFETIME'] = __import__('datetime').timedelta(hours=24)
+    # Upper bound for signed cookies. auth.refresh_session enforces the live
+    # setting. A background response must never overwrite a newer activity cookie.
+    from auth import LoginSessionInterface, MAX_SESSION_MINUTES
+    app.session_interface = LoginSessionInterface()
+    app.config['PERMANENT_SESSION_LIFETIME'] = __import__('datetime').timedelta(minutes=MAX_SESSION_MINUTES)
+    app.config['SESSION_REFRESH_EACH_REQUEST'] = False
     app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024    # по умолчанию 2 МБ; import Telegram — см. _body_limit
 
     cm._sio = socketio
@@ -359,6 +365,7 @@ def create_app() -> Flask:
     def static_ver():
         return {
             'ver_js':  _file_hash(os.path.join(base, 'static', 'js',  'main.js')),
+            'ver_session': _file_hash(os.path.join(base, 'static', 'js', 'session.js')),
             'ver_css': _file_hash(os.path.join(base, 'static', 'css', 'style.css')),
         }
 
@@ -437,7 +444,7 @@ def create_app() -> Flask:
         from auth import refresh_session
         from flask import session as _sess, request as _req
         from flask_socketio import join_room
-        from socket_access import lock, clients
+        from socket_access import lock, clients, watch_session
         with lock:
             u = refresh_session()
             if u is None or u.get('role') not in ('admin', 'user'):
@@ -448,13 +455,13 @@ def create_app() -> Flask:
             join_room(f'user:{uname}')
             join_room('operators')
             clients[_req.sid] = uname
+            watch_session(socketio, _req.sid, _sess)
 
     @socketio.on('disconnect')
     def _sio_disconnect(reason=None):
         from flask import request as _req
-        from socket_access import lock, clients
-        with lock:
-            clients.pop(_req.sid, None)
+        from socket_access import forget_client
+        forget_client(_req.sid)
 
     # Flask must not open OLT sessions when the standalone Connection Service
     # is the configured owner. BRAS and HTTP startup remain unaffected.

@@ -226,6 +226,115 @@ class AppSecurityTests(unittest.TestCase):
             self.assertEqual(post(action='change_role', username='admin', role='user').status_code, 400)
 
 
+class SessionTimeoutTests(unittest.TestCase):
+    XHR = AppSecurityTests.XHR
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = _make_app()
+
+    def setUp(self):
+        self.client = self.app.test_client()
+        self.settings = {'session_timeout_mode': 'idle', 'session_timeout_min': 1}
+        self.user = {'password': 'test', 'role': 'user'}
+        self.enterContext(patch('auth.load_users', return_value={'bob': self.user}))
+        self.enterContext(patch('auth.check_password_hash', return_value=True))
+        self.enterContext(patch('db.load_settings', return_value=self.settings))
+        self.clock = self.enterContext(patch('auth.time'))
+        self.start = datetime.datetime.now().timestamp()
+        self.clock.time.return_value = self.start
+
+    def login(self, client=None):
+        response = (client or self.client).post('/api/auth/login', json={'username': 'bob', 'password': 'test'})
+        self.assertEqual(response.status_code, 200)
+
+    def test_pre_upgrade_cookie_requires_new_login(self):
+        self.login()
+        with self.client.session_transaction() as old:
+            for key in ('login_id', 'login_at', 'active_at', 'timeout_policy'):
+                del old[key]
+        self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+        self.login()
+        self.assertEqual(self.client.get('/api/auth/me').status_code, 200)
+
+    def test_idle_only_explicit_input_renews_a_live_session(self):
+        self.login()
+        self.clock.time.return_value = self.start + 45
+        self.assertNotIn('Set-Cookie', self.client.get('/api/version').headers)
+        self.assertEqual(self.client.get('/api/auth/me').json['expires_in'], 15)
+        self.assertEqual(self.client.post('/api/auth/activity', json={}).status_code, 403)
+        response = self.client.post('/api/auth/activity', headers=self.XHR)
+        self.assertEqual(response.json['expires_in'], 60)
+        self.assertIn('Set-Cookie', response.headers)
+        self.clock.time.return_value = self.start + 104
+        self.assertEqual(self.client.get('/api/auth/me').json['expires_in'], 1)
+        self.clock.time.return_value += 1
+        self.assertEqual(self.client.post('/api/auth/activity', headers=self.XHR).status_code, 401)
+        self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+
+    def test_absolute_installer_does_not_extend_login(self):
+        self.settings['session_timeout_mode'] = 'absolute'
+        self.user['role'] = 'installer'
+        self.login()
+        self.assertIn(b'js/session.js', self.client.get('/installer').data)
+        self.clock.time.return_value += 50
+        response = self.client.post('/api/auth/activity', headers=self.XHR)
+        self.assertEqual(response.json['expires_in'], 10)
+        self.assertNotIn('Set-Cookie', response.headers)
+        self.clock.time.return_value += 10
+        self.assertEqual(self.client.get('/installer').status_code, 302)
+        self.assertEqual(self.client.get('/api/v1/olt/unconfigured').status_code, 401)
+
+    def test_policy_change_affects_existing_login(self):
+        self.settings.clear()
+        self.login()
+        self.assertEqual(self.client.get('/api/auth/me').json['expires_in'], 86400)
+        self.clock.time.return_value += 90
+        self.client.post('/api/auth/activity', headers=self.XHR)
+        self.settings.update(session_timeout_mode='absolute', session_timeout_min=1)
+        self.assertEqual(self.client.get('/api/auth/me').status_code, 401)
+
+    def test_expired_socket_is_disconnected_per_login(self):
+        import app as appmod
+        import socket_access
+        other = self.app.test_client()
+        self.login()
+        self.login(other)
+        self.enterContext(patch('socket_access._watcher', None))
+        with patch('socket_access.Thread'), patch('socket_access.time', self.clock):
+            sockets = [appmod.socketio.test_client(self.app, flask_test_client=c) for c in (self.client, other)]
+            for sock in sockets:
+                self.addCleanup(lambda s=sock: s.is_connected() and s.disconnect())
+            self.assertTrue(all(s.is_connected() for s in sockets))
+            self.clock.time.return_value += 40
+            with patch('cluster_state.publish_control') as publish:
+                self.client.post('/api/auth/activity', headers=self.XHR)
+                self.assertEqual(publish.call_args.args[0], 'session_activity')
+            self.clock.time.return_value += 20
+            socket_access._expire_sessions(appmod.socketio)
+            self.assertTrue(sockets[0].is_connected())
+            self.assertFalse(sockets[1].is_connected())
+            self.assertFalse(appmod.socketio.test_client(self.app, flask_test_client=other).is_connected())
+
+    def test_admin_can_save_only_valid_timeout(self):
+        self.login()
+        self.assertEqual(self.client.post('/api/settings', json=self.settings, headers=self.XHR).status_code, 403)
+        self.user['role'] = 'admin'
+        with patch('routes.settings.load_settings', return_value=self.settings), \
+             patch('routes.settings.save_settings') as save, patch('routes.settings.invalidate_settings_cache'), \
+             patch('routes.settings._apply_local_olt_runtime_settings'), patch('routes.settings.cm.stop_oxidized_timer'):
+            for value in (0, -1, 43201, 1.5, True, '60', None):
+                result = self.client.post('/api/settings', headers=self.XHR, json={'session_timeout_min': value})
+                self.assertEqual(result.status_code, 400)
+            self.assertEqual(self.client.post('/api/settings', headers=self.XHR,
+                                              json={'session_timeout_mode': 'unknown'}).status_code, 400)
+            save.assert_not_called()
+            result = self.client.post('/api/settings', headers=self.XHR, json={'session_timeout_mode': 'absolute'})
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(save.call_args.args[0]['session_timeout_min'], 1)
+            self.assertEqual(save.call_args.args[0]['session_timeout_mode'], 'absolute')
+
+
 class ApiKeyTests(unittest.TestCase):
     def setUp(self):
         from routes.api_v1 import api_v1

@@ -1113,11 +1113,12 @@
 <!-- ═══ SETTINGS ═══ -->
 <div class="panel" id="p-cfg">
   <div class="sh"><div class="st">Настройки</div></div>
-  <div class="stabs">
+  <div class="stabs" style="flex-wrap:wrap">
     <div class="stab act" onclick="cfgTab('bras',this)">BRAS</div>
     <div class="stab" onclick="cfgTab('olt',this)">OLT / Алиасы</div>
     <div class="stab" onclick="cfgTab('rogue-c',this)">Unconfigured ONU</div>
     <div class="stab" onclick="cfgTab('pools',this)">Соединения</div>
+    <div class="stab" id="cfg-tab-sessions" onclick="cfgTab('sessions',this)">Сеансы</div>
     <div class="stab" onclick="cfgTab('zabbix',this)">Zabbix</div>
     <div class="stab" onclick="cfgTab('esb',this)">ESB</div>
     <div class="stab" onclick="cfgTab('inc',this)">Аварии</div>
@@ -1125,6 +1126,30 @@
     <div class="stab" onclick="cfgTab('oxidized',this)">Oxidized</div>
     <div class="stab" onclick="cfgTab('onu-map',this)">ONU маппинг</div>
     <div class="stab" onclick="cfgTab('addrbook',this);addrBookLoad()">Адр. книга</div>
+  </div>
+  <div id="cfg-sessions" class="cfg-sub h">
+    <div class="card">
+      <div class="ct">Автоматический выход</div>
+      <div class="fr" style="flex-wrap:wrap">
+        <div class="fg" style="max-width:320px">
+          <label class="fl" for="c-session-mode">Когда завершать сеанс</label>
+          <select class="fc" id="c-session-mode">
+            <option value="idle">После бездействия</option>
+            <option value="absolute">Через заданное время после входа</option>
+          </select>
+        </div>
+        <div class="fg" style="max-width:180px">
+          <label class="fl" for="c-session-min">Время до выхода, мин</label>
+          <input class="fc" id="c-session-min" type="number" min="1" max="43200" step="1" required value="1440">
+        </div>
+      </div>
+      <div style="font-size:11px;color:var(--txt2);line-height:1.6;margin-top:8px">
+        От 1 минуты до 30 дней. 1440 минут = 24 часа.<br>
+        При бездействии отсчёт начинается заново после действий в любой вкладке этого браузера.
+        Фоновое обновление данных время не продлевает.<br>
+        Настройка действует для всех пользователей, включая уже открытые сеансы.
+      </div>
+    </div>
   </div>
   <div id="cfg-bras" class="cfg-sub">
     <div class="card"><div class="ct">BRAS-серверы</div>
@@ -1664,6 +1689,7 @@
   </div>
 </div>
 
+<script src="{{ url_for('static', filename='js/session.js') }}?v={{ ver_session }}"></script>
 <script src="{{ url_for('static', filename='js/main.js') }}?v={{ ver_js }}"></script>
 
 <div class="mbk h" id="addr-import-modal">

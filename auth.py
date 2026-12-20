@@ -4,16 +4,55 @@ Roles:
   admin — full access (settings, user management + everything below)
   user  — BRAS search, diagnostics, registration, copy/migrate ONU, migrations log
 """
+from datetime import datetime, timezone
 from functools import wraps
 from flask import Blueprint, g, has_request_context, jsonify, request, session, redirect, url_for
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.security import generate_password_hash, check_password_hash
 from db import load_users, save_users
 import time
 import threading
 import hashlib
 import hmac
+import secrets
 
 auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
+DEFAULT_SESSION_MINUTES = 24 * 60
+MAX_SESSION_MINUTES = 30 * DEFAULT_SESSION_MINUTES
+SESSION_MODES = ('idle', 'absolute')
+
+
+def session_policy():
+    from db import load_settings
+    settings = load_settings()
+    mode = settings.get('session_timeout_mode', 'idle')
+    minutes = settings.get('session_timeout_min', DEFAULT_SESSION_MINUTES)
+    if type(minutes) is not int or not 1 <= minutes <= MAX_SESSION_MINUTES:
+        minutes = DEFAULT_SESSION_MINUTES
+    return (mode if mode in SESSION_MODES else 'idle'), minutes * 60
+
+
+def session_deadline(login_at, active_at, policy):
+    mode, seconds = policy
+    return (login_at if mode == 'absolute' else active_at) + seconds
+
+
+class LoginSessionInterface(SecureCookieSessionInterface):
+    """Keep the browser cookie expiry aligned with the server-side deadline."""
+
+    def get_expiration_time(self, app, session):
+        if not session.permanent or 'login_at' not in session:
+            return super().get_expiration_time(app, session)
+        policy = getattr(g, 'session_policy', None) if has_request_context() else None
+        deadline = session_deadline(session['login_at'], session['active_at'], policy or session_policy())
+        return datetime.fromtimestamp(deadline, timezone.utc)
+
+
+def _start_session_clock():
+    session['login_id'] = secrets.token_hex(16)
+    session['login_at'] = session['active_at'] = time.time()
+    g.session_policy = session_policy()
+    session['timeout_policy'] = list(g.session_policy)
 
 
 def client_ip() -> str:
@@ -32,6 +71,17 @@ def refresh_session():
         cached = getattr(g, '_refreshed_session_cache', None)
         if cached is not None and cached[0] == name:
             return cached[1]
+    if 'login_at' not in session:
+        # A pre-upgrade persistent cookie has no trustworthy login timestamp.
+        if session.permanent:
+            session.clear()
+            return None
+        _start_session_clock()
+    else:
+        g.session_policy = session_policy()
+    if time.time() >= session_deadline(session['login_at'], session['active_at'], g.session_policy):
+        session.clear()
+        return None
     users = load_users()
     if not users:
         return None
@@ -235,6 +285,7 @@ def login():
     session['user'] = username
     session['role'] = user['role']
     session['password_stamp'] = _password_stamp(user)
+    _start_session_clock()
     if has_request_context():
         g._refreshed_session_cache = (username, user)
     redir = '/installer' if user['role'] == 'installer' else '/'
@@ -265,10 +316,20 @@ def logout():
 
 
 @auth_bp.get('/me')
+@auth_bp.post('/activity')
+@csrf_protected
 def me():
     if refresh_session() is None:
         return jsonify({'error': 'not logged in'}), 401
-    return jsonify({'user': session['user'], 'role': session['role']})
+    if session.get('timeout_policy') != list(g.session_policy):
+        session['timeout_policy'] = list(g.session_policy)
+    if request.method == 'POST' and g.session_policy[0] == 'idle':
+        from socket_access import note_activity
+        session['active_at'] = time.time()
+        note_activity(session['login_id'], session['active_at'])
+    expires = session_deadline(session['login_at'], session['active_at'], g.session_policy)
+    return jsonify(user=session['user'], role=session['role'], expires_in=max(0, expires - time.time()),
+                   timeout_mode=g.session_policy[0])
 
 
 @auth_bp.get('/users')

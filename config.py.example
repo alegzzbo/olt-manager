@@ -43,6 +43,8 @@ OXIDIZED_URL   = os.environ.get('OLT_OXIDIZED_URL', '')
 OXIDIZED_MODEL = os.environ.get('OLT_OXIDIZED_MODEL', 'ZTEOLT, ZTEOLT620')
 
 DEFAULT_SETTINGS = {
+    'session_timeout_mode': 'idle',  # idle — по бездействию, absolute — с момента входа
+    'session_timeout_min': 1440,
     'bras': [],
     'olt_credentials': {'username': '', 'password': '', 'community': 'public'},
     'olts': [],

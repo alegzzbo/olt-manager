@@ -1,6 +1,7 @@
 """Settings + audit log routes — /api/settings, /api/olts, /api/audit"""
 from flask import Blueprint, jsonify, request
-from auth import login_required, admin_required, csrf_protected
+from auth import (login_required, admin_required, csrf_protected, DEFAULT_SESSION_MINUTES,
+                  MAX_SESSION_MINUTES, SESSION_MODES)
 from connection_manager import cm
 try:
     from app import safe_error
@@ -18,6 +19,8 @@ def settings_get():
     from flask import session
     from db import load_users
     s = load_settings()  # load_settings() already returns an isolated deep copy
+    s.setdefault('session_timeout_mode', 'idle')
+    s.setdefault('session_timeout_min', DEFAULT_SESSION_MINUTES)
     # Never expose secret key to anyone
     s.pop('_secret_key', None)
     if s.get('incidents'):
@@ -90,10 +93,19 @@ def settings_post():
     d = request.get_json(silent=True)
     if not isinstance(d, dict) or not d:
         return jsonify({'error': 'Empty request'}), 400
+    if 'session_timeout_mode' in d and d['session_timeout_mode'] not in SESSION_MODES:
+        return jsonify(error='Неизвестный режим автоматического выхода'), 400
+    if 'session_timeout_min' in d:
+        minutes = d['session_timeout_min']
+        if type(minutes) is not int or not 1 <= minutes <= MAX_SESSION_MINUTES:
+            return jsonify(error=f'Укажите целое число минут от 1 до {MAX_SESSION_MINUTES}'), 400
     for reserved in ('_secret_key', '_enc_key', '_enc_key_sha256', 'main', 'db'):
         d.pop(reserved, None)  # never allow client to overwrite internal keys
     with settings_write_lock():
         old = load_settings()
+        for key in ('session_timeout_mode', 'session_timeout_min'):
+            if key in old:
+                d.setdefault(key, old[key])
 
         # Preserve original api_keys — client only gets masked versions (key[:8]+'…')
         # so we must not overwrite with masked values
