@@ -77,9 +77,10 @@ class OltReadOnlyRpcAdapter:
         client = RpcClient(self.socket_path, self.token,
                            timeout=self.timeout if timeout is None else timeout)
         try:
-            # Preserve test doubles that patch RpcClient or RpcClient.call directly,
-            # while avoiding per-request asyncio.run() event loop churn in production.
-            if RpcClient is not _BASE_RPC_CLIENT or RpcClient.call is not _BASE_RPC_CLIENT_CALL:
+            # Older installations only have async call(). Choose before sending:
+            # retrying a failed call_sync could execute a write twice.
+            if (not callable(getattr(client, "call_sync", None))
+                    or RpcClient is not _BASE_RPC_CLIENT or RpcClient.call is not _BASE_RPC_CLIENT_CALL):
                 return asyncio.run(client.call(method, params or {}))
             return client.call_sync(method, params or {})
         except RpcError as exc:

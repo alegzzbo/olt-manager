@@ -70,6 +70,34 @@ def _serve_once(server_sock: socket.socket, handler):
 
 
 class SyncRpcClientTests(unittest.TestCase):
+    def test_adapter_with_installed_async_only_client(self):
+        class LegacyClient:
+            def __init__(self, path, token, *, timeout):
+                self.timeout = timeout
+
+            async def call(self, method, params):
+                return method, params, self.timeout
+
+        # Emulate importing the adapter alongside the pre-call_sync client.
+        with patch.multiple("olt_rpc.adapter", RpcClient=LegacyClient,
+                            _BASE_RPC_CLIENT=LegacyClient, _BASE_RPC_CLIENT_CALL=LegacyClient.call):
+            adapter = OltReadOnlyRpcAdapter(token="t" * 40)
+            self.assertEqual(adapter.monitor_snapshot()[0], "monitor.snapshot")
+            self.assertEqual(adapter.bras_search("login")[0], "bras.search")
+            self.assertEqual(adapter.onu_aggregate("A", "gpon-onu_1/1/1:1")[0], "diagnostics.onu_aggregate")
+            self.assertEqual(adapter.port_admin("A", "gpon-olt_1/2/13"),
+                             ("diagnostics.port_admin", {"olt": "A", "olt_port": "gpon-olt_1/2/13"}, 10))
+            self.assertEqual(adapter.port_admin("A", None),
+                             ("diagnostics.port_admin", {"olt": "A", "all_ports": True}, 30))
+
+    def test_sync_failure_does_not_dispatch_a_second_call(self):
+        with (patch.object(RpcClient, "call_sync", side_effect=AttributeError("after send")) as send,
+              patch("olt_rpc.adapter.asyncio.run") as run):
+            with self.assertRaisesRegex(AttributeError, "after send"):
+                OltReadOnlyRpcAdapter(token="t" * 40).inventory()
+            send.assert_called_once()
+            run.assert_not_called()
+
     def _pair(self):
         client_raw, server_raw = socket.socketpair()
         return _FakeUnixSocket(client_raw), server_raw
