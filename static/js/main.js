@@ -6756,7 +6756,7 @@ let _incSearchTimer;
 const _incSort = [{key:'id', order:'desc'}, {key:'closed_at', order:'desc'}];
 const _incColumns = [
   ['id', '#'], ['title', 'Объект'], ['started_at', 'Начало'], ['closed_at', 'Закрыта / восст.'],
-  ['peak_stops', 'Stop'], ['recovery_pct', 'Восст.'], ['cause_tag', 'Причина'],
+  ['peak_stops', 'Stop'], ['recovery_pct', 'Восст.'], ['pending', 'Не восстановлено'], ['cause_tag', 'Причина'],
   ['close_reason', 'Причина закрытия'], ['status', 'Статус']
 ];
 let _incList = [];
@@ -6947,6 +6947,22 @@ function _incRecovery(i){
   if(i.status === 'recovered') return i.closed_at ? E(i.closed_at) : 'Восстановлена';
   return 'Нет данных RADIUS';
 }
+function _incStatus(i){
+  const status = _INC_ST[i.status] || E(i.status);
+  return i.needs_attention
+    ? `<span class="badge berr2" title="Истёк таймаут Alertmanager. Проверка восстановления продолжается">Требует внимания</span> ${status}`
+    : status;
+}
+function _incPending(i){
+  if(i.pending == null) return '<span title="Нет данных RADIUS">—</span>';
+  if(!i.pending) return '0';
+  return `<button class="btn be bsm" title="Показать абонентов без подтверждённого Start RADIUS"
+    onclick="event.stopPropagation();incPendingPage(1,${i.id})">${i.pending}</button>`;
+}
+function incPendingPage(page, id = _incCurr?.id){
+  if(id) return incOpen(id, {toggle:false, pendingPage:page, scrollToRow:true})
+    .catch(e => toast(e.message || 'Ошибка загрузки абонентов','err'));
+}
 function incRender(){
   const el = document.getElementById('inc-out');
   if(!el) return;
@@ -6969,7 +6985,7 @@ function incRender(){
     _incList.map(i => `<tr data-inc-id="${i.id}" class="${_incCurr && _incCurr.id === i.id ? 'sel' : ''}" style="cursor:pointer" onclick="incOpen(${i.id})">
       <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
       <td>${E(i.started_at)}</td>${_incArchive ? `<td>${E(i.closed_at || '—')}</td>` : ''}<td>${i.peak_stops}</td>
-      <td>${_incRecovery(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_INC_ST[i.status]||E(i.status)}</td>
+      <td>${_incRecovery(i)}</td><td>${_incPending(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_incStatus(i)}</td>
       <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
   el.querySelector('.tw').scrollLeft = scrollLeft;
   if(focusedSort) el.querySelector(`.inc-sort[data-sort="${focusedSort}"]`)?.focus({preventScroll:true});
@@ -7004,6 +7020,11 @@ async function incLoad(page){
       `Всего: ${d.total}` + (pages > 1 ? ` · стр. ${d.page} из ${pages}` : '');
     for(const id of ['inc-pag-top','inc-pag']) renderPag(id, d.page, pages, incGoPage);
     incRender();
+    const current = _incCurr && _incList.find(i => i.id === _incCurr.id);
+    if(current && ['pending','status','needs_attention','sessions_total'].some(k => current[k] !== _incCurr[k])){
+      await incOpen(current.id, {toggle:false, pendingPage:_incCurr.pending_page || 0});
+      if(seq !== _incRequest) return;
+    }
     if(!_incArchive && !search && !params.has('from') && !params.has('to')) {
       const b = document.getElementById('inc-badge');
       if(b){ b.textContent = d.total; b.classList.toggle('h', !d.total); }
@@ -7048,7 +7069,7 @@ function _incRenderSessions() {
     return;
   }
   wrap.innerHTML =
-    (off.length ? `<div class="ct" style="margin-top:12px">Офлайн (${off.length})</div><div class="tw" style="max-height:260px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th></th></tr></thead><tbody>${off.map(row).join('')}</tbody></table></div>` : '') +
+    (off.length ? `<div class="ct" style="margin-top:12px">Нет подтверждения Start RADIUS (${off.length})</div><div class="tw" style="max-height:260px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th></th></tr></thead><tbody>${off.map(row).join('')}</tbody></table></div>` : '') +
     (on.length ? `<div class="ct" style="margin-top:12px">Восстановились (${on.length})</div><div class="tw" style="max-height:200px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>Поднялся</th></tr></thead><tbody>${on.map(row).join('')}</tbody></table></div>` : '');
 }
 
@@ -7065,7 +7086,8 @@ function _incCardHtml(i, prevFilter = ''){
     : '';
   return `<div class="card"><div class="ct">Авария #${i.id} — ${E(i.title)}<button class="btn bg bsm bic" style="margin-left:auto" title="Свернуть" onclick="incCollapse()">✕</button></div>
     <div style="font-size:12px;line-height:1.8">
-      ${_INC_ST[i.status]||E(i.status)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
+      ${_incStatus(i)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
+      ${i.needs_attention ? '<b style="color:var(--err)">Истёк таймаут Alertmanager. Проверка восстановления продолжается.</b><br>' : ''}
       ${i.recovery_pct>=0 ? `Восстановление: <b>${i.recovery_pct}%</b> (${i.sessions_recovered} из ${i.sessions_total} сессий)<br>` : ''}
       ${i.cause_note ? `<b style="color:var(--${(i.cause_tag || i.olt_reach === 'down' || i.olt_reach === 'unknown_service') ? 'err' : 'warn'})">${E(i.cause_note)}</b><br>` : ''}
       ${i.olt_reach ? 'Доступность узла: <b>'+E({up:'в сети',down:'НЕ ОТВЕЧАЕТ',unknown_olt:'OLT нет в настройках'}[i.olt_reach]||i.olt_reach)+'</b><br>' : ''}
@@ -7082,8 +7104,11 @@ function _incCardHtml(i, prevFilter = ''){
     </div>
     ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id}, {toggle: false})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}
     ${ev && ev.syslog?.length ? `<div class="ct" style="margin-top:12px">Syslog коммутатора</div><div style="font-size:11px;font-family:monospace">${ev.syslog.map(l=>E(l.ts+' '+l.msg)).join('<br>')}</div>` : ''}
+    ${i.pending_page ? `<div class="ct" style="margin-top:12px">Без подтверждения восстановления · ${i.pending_total}
+      <button class="btn bg bsm" onclick="incPendingPage(0)">Все сессии</button></div><div class="pag" id="inc-pending-pag"></div>`
+      : i.pending ? `<div style="margin-top:10px">Не восстановлено: ${_incPending(i)}</div>` : ''}
     ${sess.length ? `<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-      <input class="fc" id="inc-sess-filter" placeholder="Фильтр абонентов: логин, MAC, ONU или порт..."
+      <input class="fc" id="inc-sess-filter" placeholder="Поиск на странице по логину, MAC, ONU или порту"
         oninput="_incRenderSessions()" value="${E(prevFilter)}" style="max-width:360px;font-size:11px">
       <span id="inc-sess-count" style="font-size:11px;color:var(--txt3)"></span>
     </div><div id="inc-sess-tables"></div>` : ''}
@@ -7103,13 +7128,15 @@ function _incMountCard(prevFilter = ''){
     const detailTr = document.createElement('tr');
     detailTr.className = 'inc-detail-row';
     const td = document.createElement('td');
-    td.colSpan = row.children.length || (_incArchive ? 10 : 8);
+    td.colSpan = row.children.length;
     td.innerHTML = html;
     detailTr.appendChild(td);
     row.insertAdjacentElement('afterend', detailTr);
   } else if(fallback && !_incList.some(x => x.id === _incCurr.id)) {
     fallback.innerHTML = html;
   }
+  if(_incCurr.pending_page) renderPag('inc-pending-pag', _incCurr.pending_page,
+    Math.ceil(_incCurr.pending_total / _incCurr.pending_per_page), incPendingPage);
   if((_incCurr.sessions || []).length && document.getElementById('inc-sess-tables')) _incRenderSessions();
 }
 function incCollapse(){
@@ -7118,20 +7145,22 @@ function incCollapse(){
   _incMountCard();
 }
 async function incOpen(id, opts = {}){
-  const { toggle = true, scrollToRow = false } = opts;
+  const { toggle = true, scrollToRow = false, pendingPage = 0 } = opts;
   if(toggle && _incCurr && _incCurr.id === id) {
     incCollapse();
     return;
   }
   const seq = ++_incOpenSeq;
-  const prevFilter = (_incCurr && _incCurr.id === id) ? (document.getElementById('inc-sess-filter')?.value || '') : '';
-  const i = await GET('/incidents/'+id);
+  const prevFilter = (_incCurr && _incCurr.id === id && (_incCurr.pending_page || 0) === pendingPage)
+    ? (document.getElementById('inc-sess-filter')?.value || '') : '';
+  const i = await GET('/incidents/'+id + (pendingPage ? '?pending_page='+pendingPage : ''));
   if(seq !== _incOpenSeq) return;
   _incCurr = i;
   _incMountCard(prevFilter);
   if(scrollToRow) {
     const row = document.querySelector(`#inc-out tbody tr[data-inc-id="${i.id}"]`);
-    (row || document.getElementById('inc-card'))?.scrollIntoView({behavior:'smooth', block:'nearest'});
+    const target = pendingPage && document.getElementById('inc-pending-pag');
+    (target || row || document.getElementById('inc-card'))?.scrollIntoView({behavior:'smooth', block:'nearest'});
   }
 }
 async function incRefresh(id){
@@ -7140,8 +7169,9 @@ async function incRefresh(id){
   catch(e){ toast(e.message||'Ошибка','err'); }
 }
 async function incClose(id){
-  const reason = prompt('Причина закрытия (необязательно):');
+  const reason = prompt('Укажите причину закрытия аварии:');
   if(reason === null) return;
+  if(!reason.trim()) return toast('Укажите причину закрытия аварии', 'warn');
   try{
     await POST('/incidents/'+id+'/close', {reason});
     toast(`Авария #${id} закрыта · Открыть в архиве`, 'ok', 7000, '', {
@@ -7161,7 +7191,6 @@ const _INC_FIELDS = [
   ['window_min','Окно давности отключения, мин',15,'number'],
   ['Обработка', null],
   ['notify_delay_sec','Задержка уведомления (сбор шторма), сек',15,'number'],
-  ['recovery_full_pct','Порог полного восстановления, %',100,'number'],
   ['recheck_sec','Период фоновой сверки Start, сек',120,'number'],
   ['Labels алертов', null],
   ['label_olt','Label OLT','olt','text'],

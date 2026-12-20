@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import incidents
-from db import db_conn, execute, fetchall, fetchone, init_db
+from db import db_conn, execute, executemany, fetchall, fetchone, init_db
 
 
 class AlertmanagerWebhookTests(unittest.TestCase):
@@ -85,19 +85,91 @@ class AlertmanagerWebhookTests(unittest.TestCase):
         self.assertEqual(incident['alerts_count'], 1)
         self.assertEqual(len(alerts), 1)
 
-    def test_timeout_closes_stale_incident(self):
+    def test_timeout_without_radius_needs_attention_only_once(self):
         self._process(self._payload(
             'RadiusMassDisconnectsOlt', 'OLT_Fedotovo', 'critical', 'fp-timeout'))
         old = (datetime.datetime.now() - datetime.timedelta(seconds=172801)).strftime('%Y-%m-%d %H:%M:%S')
         with db_conn() as c:
             execute(c, 'UPDATE incidents SET last_signal_at=?', (old,))
 
-        incidents._close_expired_incidents()
+        with patch('incidents._emit_update') as emit:
+            incidents._close_expired_incidents()
+            incidents._close_expired_incidents()
+            emit.assert_called_once()
 
+        row, = incidents.list_incidents()
+        self.assertEqual(row['status'], 'active')
+        self.assertTrue(row['needs_attention'])
+        self.assertIsNone(row['pending'])
+        self.assertEqual(row['closed_at'], '')
+
+    def _stale(self, name, total, recovered, parent=0):
+        old = '2020-01-01 01:00:00'
         with db_conn() as c:
-            row = fetchone(c, 'SELECT status, close_reason FROM incidents LIMIT 1')
-        self.assertEqual(row['status'], 'closed')
-        self.assertEqual(row['close_reason'], 'Истёк timeout Alertmanager')
+            iid = execute(c, 'INSERT INTO incidents (dedup_key,olt,status,parent_id,started_at,'
+                          'last_signal_at,timeout_sec,sessions_total,sessions_recovered,recovery_pct) '
+                          'VALUES (?,?,?,?,?,?,?,?,?,?)',
+                          (name, name, 'merged' if parent else 'active', parent, old, old, 60,
+                           total, recovered, int(100 * recovered / total) if total else -1))
+            executemany(c, 'INSERT INTO incident_sessions (incident_id,skey,login,recovered,stopped_at) '
+                           'VALUES (?,?,?,?,?)', [(iid, str(n), f'user{n}', int(n < recovered), old)
+                                                 for n in range(total)])
+        return iid
+
+    def test_expired_partial_stays_open_until_last_start(self):
+        iid = self._stale('OLT', 204, 182)
+        self.cfg.update(vlogs_url='https://logs.invalid', recovery_full_pct=80)
+        with patch('incidents.cfg', return_value=self.cfg), patch('incidents._emit'), \
+             patch('incidents.threading.Thread'), patch('olt_driver.get_olt_config', return_value=None), \
+             patch('incident_vlogs.fetch_sessions', return_value=[]) as fetch:
+            incidents.check_recovery(iid)
+            incidents._close_expired_incidents()
+            self.assertFalse(incidents._mark_recovered(iid, 'Alertmanager recovery'))
+            row, = incidents.list_incidents()
+            self.assertEqual((row['status'], row['needs_attention'], row['pending']), ('partial', 1, 22))
+            self.assertFalse(incidents.list_incidents(True))
+            detail = incidents.get_incident(iid, pending_page=1)
+            self.assertEqual({s['login'] for s in detail['sessions']}, {f'user{i}' for i in range(182, 204)})
+            fetch.return_value = [dict(skey=str(i), ts='2020-01-02 01:00:00') for i in range(182, 204)]
+            incidents.check_recovery(iid)
+            row, = incidents.list_incidents(True)
+            self.assertEqual((row['status'], row['needs_attention'], row['pending']), ('recovered', 0, 0))
+            self.assertEqual(row['close_reason'], 'Восстановлено')
+
+    def test_group_timeout_and_manual_close(self):
+        parent = self._stale('OLT', 2, 2)
+        full = self._stale('port1', 1, 1, parent)
+        child = self._stale('port2', 3, 1, parent)
+        with db_conn() as c:
+            execute(c, 'UPDATE incidents SET timeout_sec=0 WHERE id=?', (parent,))
+        with patch('incidents._emit'), patch('incidents.threading.Thread'):
+            incidents._rollup(parent)
+            incidents._close_expired_incidents()
+            self.assertFalse(incidents._mark_recovered(parent, 'Alertmanager recovery'))
+            row, = incidents.list_incidents()
+            self.assertEqual((row['id'], row['needs_attention'], row['pending']), (parent, 1, 2))
+            self.assertEqual(incidents.get_incident(parent, pending_page=1)['pending_total'], 2)
+            self.assertFalse(incidents.close_incident(parent, 'operator', '  '))
+            self.assertTrue(incidents.close_incident(parent, 'operator', 'проверено'))
+            self.assertEqual(incidents.get_incident(child)['close_reason'], 'проверено')
+            self.assertEqual(incidents.get_incident(full)['status'], 'recovered')
+            self.assertFalse(incidents.get_incident(parent)['needs_attention'])
+            self.assertFalse(incidents._mark_recovered(parent, 'late'))
+
+    def test_pending_pages_and_sort(self):
+        large = self._stale('OLT1', 2101, 2000)
+        zero = self._stale('OLT2', 2, 0)
+        full = self._stale('OLT3', 2, 2)
+        with patch('incidents._emit'), patch('incidents.threading.Thread'):
+            incidents._close_expired_incidents()
+        self.assertEqual(incidents.get_incident(full)['status'], 'recovered')
+        rows = incidents.list_incidents(sort='pending', order='asc')
+        self.assertEqual([r['id'] for r in rows], [zero, large])
+        self.assertTrue(all(r['needs_attention'] for r in rows))
+        page1 = incidents.get_incident(large, pending_page=1)
+        page2 = incidents.get_incident(large, pending_page=2)
+        self.assertEqual((page1['pending_total'], len(page1['sessions']), len(page2['sessions'])), (101, 100, 1))
+        self.assertEqual(page2['sessions'][0]['login'], 'user2100')
 
 
 if __name__ == '__main__':

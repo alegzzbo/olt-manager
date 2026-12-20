@@ -175,7 +175,7 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
                 (str(n), 'OLT2', started, started, 'recovered', '2026-02-01 12:00:00') for n in range(201)
             ])
         with patch('incidents._now', return_value='2026-03-01 23:59:59'), patch('incidents._emit'):
-            self.assertTrue(incidents.close_incident(iid, 'operator'))
+            self.assertTrue(incidents.close_incident(iid, 'operator', 'проверено'))
         rows = incidents.list_incidents(archive=True)
         self.assertEqual(len(rows), 200)
         self.assertEqual(rows[0]['id'], iid)
@@ -232,6 +232,10 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         first = client.get('/api/incidents?per_page=1').get_json()
         self.assertEqual((first['page'], first['per_page'], first['total']), (1, 1, 3))
         self.assertEqual(objects('search=%23' + str(first['incidents'][0]['id'])), ['OLT2'])
+        url = '/api/incidents/' + str(first['incidents'][0]['id'])
+        self.assertEqual(client.post(url + '/close', json={'reason': '  '}).status_code, 400)
+        self.assertEqual(client.get(url + '?pending_page=abc').status_code, 400)
+        self.assertEqual(client.get(url + '?pending_page=1').get_json()['pending_total'], 0)
         for invalid in ('sort=other', 'sort=closed_at', 'sort=id,olt', 'order=asc%20LIMIT%201',
                         'page=foo', 'per_page=bar'):
             self.assertEqual(client.get('/api/incidents?' + invalid).status_code, 400)
@@ -412,13 +416,17 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertEqual(rec_res['recovery_checks'], [iid])
 
         mid = incidents.get_incident(iid)
-        self.assertEqual(mid['status'], 'recovered')
+        self.assertEqual(mid['status'], 'active')
         self.assertEqual(mid['olt_reach'], 'down')
-        self.assertEqual(mid['close_reason'], 'Alertmanager recovery')
-        orig_closed_at = mid['closed_at']
-        self.assertTrue(orig_closed_at)
+        self.assertEqual(mid['close_reason'], '')
+        self.assertEqual(mid['closed_at'], '')
         self.assertEqual(mid['sessions'][0]['started_at'], '')
 
+        # A legacy record archived before the last Start can still be reconciled.
+        orig_closed_at = '2026-12-16 12:05:00'
+        with db_conn() as c:
+            execute(c, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
+                       "close_reason='Alertmanager recovery' WHERE id=?", (orig_closed_at, iid))
         start_rows = [stop_rows[0] | {'_time': '2026-12-16T12:05:30Z', 'status': 'Start'}]
         with patch('incidents.cfg', return_value=cfg), \
              patch('olt_driver.get_olt_config', return_value=ocfg), \

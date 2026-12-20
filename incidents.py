@@ -212,6 +212,7 @@ _NEW_COLS = {
     'sessions_recovered': ('INTEGER NOT NULL DEFAULT 0', 'INT NOT NULL DEFAULT 0'),
     'recovery_pct':      ('INTEGER NOT NULL DEFAULT -1', 'INT NOT NULL DEFAULT -1'),
     'timeout_sec':       ('INTEGER NOT NULL DEFAULT 0', 'INT NOT NULL DEFAULT 0'),
+    'needs_attention':   ('INTEGER NOT NULL DEFAULT 0', 'TINYINT NOT NULL DEFAULT 0'),
 }
 
 
@@ -261,7 +262,6 @@ DEFAULTS = {
     'notify_health': 0,     # 1 — слать в Telegram/webhook падение/восстановление OLT и BRAS
     'notify_delay_sec': 15, 'enrich_throttle_sec': 120, 'recheck_sec': 120,
     'enrich_before_min': 2, 'syslog_before_min': 10,
-    'recovery_full_pct': 100,
     # VictoriaLogs (схема docs/victorialogs-guide.md; legacy Agent-Circuit-Id поддержан при пустом vl_f_node)
     'vlogs_url': '', 'vlogs_user': '', 'vlogs_password': '', 'vlogs_timeout': 20,
     'vl_radius_filter': 'log_source:radius_accounting circuit_node:*',
@@ -312,7 +312,7 @@ def cfg() -> dict:
         if d[k] > 1:                       # в UI вводят проценты
             d[k] /= 100
     for k in ('mass_min', 'window_min', 'notify_delay_sec', 'enrich_throttle_sec',
-              'recheck_sec', 'enrich_before_min', 'syslog_before_min', 'recovery_full_pct',
+              'recheck_sec', 'enrich_before_min', 'syslog_before_min',
               'rca_window_min', 'rca_port_min', 'rca_olt_min'):
         d[k] = int(d[k])
     if isinstance(d['topology'], str):
@@ -474,9 +474,13 @@ def _process_webhook_alert(al: dict, payload: dict, c: dict, skip_re, res: dict,
         if not ids:
             res['skipped'] += 1
             return
+        import incident_vlogs as vl
         for iid in ids:
             _record_alert(iid, al, labels, ann, am_status)
-            _mark_recovered(iid, 'Alertmanager recovery')
+            # With VictoriaLogs, Stop enrichment may still be running. Reconcile
+            # in _post before deciding whether every subscriber is back.
+            if not vl.enabled(c):
+                _mark_recovered(iid, 'Alertmanager recovery')
             recov.add(iid)
         return
 
@@ -536,20 +540,37 @@ def _insert_alert(c, iid: int, al: dict, labels: dict, ann: dict, am_status: str
              json.dumps(labels, ensure_ascii=False), json.dumps(ann, ensure_ascii=False), _now()))
 
 
-def _mark_recovered(iid: int, reason: str) -> None:
-    inc = _get(iid)
-    if not inc or inc['status'] not in ACTIVE:
-        return
+def _mark_recovered(iid: int, reason: str, *, allow_merged: bool = False) -> bool:
+    """A recovery signal must not override outstanding Stop sessions in the group."""
     def _tx(c):
+        ids = _descendants(c, iid)
+        ph = ','.join('?' * len(ids))
+        lock = ' FOR UPDATE' if db_type() == 'mariadb' else ''
+        rows = fetchall(c, f'SELECT id,status,sessions_total,sessions_recovered FROM incidents '
+                           f'WHERE id IN ({ph}) ORDER BY id' + lock, tuple(ids))
+        root = next((r for r in rows if r['id'] == iid), None)
+        if not root or root['status'] not in (DEDUP if allow_merged else ACTIVE):
+            return False
+        if any(r['sessions_recovered'] < r['sessions_total'] for r in rows):
+            return False
+        if fetchone(c, f'SELECT id FROM incident_sessions WHERE incident_id IN ({ph}) '
+                       'AND recovered=0 LIMIT 1', tuple(ids)):
+            return False
         execute(c, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
-                   "close_reason=? WHERE id=?", (_now(), reason, iid))
+                   "close_reason=?, needs_attention=0 WHERE id=?", (_now(), reason, iid))
         _close_children(c, iid, 'recovered', 'auto', reason)
-    _run_tx(_tx)
-    inc_now = _get(iid) or inc
+        return True
+    if not _run_tx(_tx):
+        return False
+    inc_now = _get(iid)
+    if inc_now['parent_id']:
+        _emit_update(iid)
+        return True
     _emit_update(iid, status='recovered', **_inc_event_meta(inc_now))
     threading.Thread(target=_send,
                      args=(f"✅ Авария #{iid} ({_title(inc_now)}) восстановлена",),
                      daemon=True).start()
+    return True
 
 
 def _upsert_incident(olt, port, labels, stops, am_status, al, ann, kind='olt'):
@@ -941,9 +962,7 @@ def _enrich_switch(inc: dict, c: dict) -> None:
             def _sw_tx(cn):
                 rows = fetchall(cn, 'SELECT cause, COUNT(*) AS n FROM incident_sessions '
                                     'WHERE incident_id=? GROUP BY cause', (iid,))
-                tot = fetchone(cn, 'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM '
-                                   'incident_sessions WHERE incident_id=?', (iid,))
-                n, r = tot['n'] or 0, int(tot['r'] or 0)
+                n, r = _session_totals(cn, iid)
                 execute(cn, 'UPDATE incidents SET sessions_total=?, sessions_recovered=?, '
                             'recovery_pct=?, term_json=? WHERE id=?',
                         (n, r, int(r * 100 / n) if n else -1,
@@ -1000,9 +1019,7 @@ def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict) -> dict:
         _sync_incident_logs(cn, inc['id'], logs)
         rows = fetchall(cn, 'SELECT cause, COUNT(*) AS n FROM incident_sessions '
                             'WHERE incident_id=? GROUP BY cause', (inc['id'],))
-        tot = fetchone(cn, 'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM incident_sessions '
-                           'WHERE incident_id=?', (inc['id'],))
-        n, r = tot['n'] or 0, int(tot['r'] or 0)
+        n, r = _session_totals(cn, inc['id'])
         execute(cn, 'UPDATE incidents SET sessions_total=?, sessions_recovered=?, recovery_pct=? '
                     'WHERE id=?', (n, r, int(r * 100 / n) if n else -1, inc['id']))
         return rows
@@ -1034,6 +1051,20 @@ def _store_sessions(iid: int, sessions: list[dict]) -> None:
 
 
 # ─── ЭТАП 3: ВОССТАНОВЛЕНИЕ ─────────────────────────────────────────────────
+
+def _session_totals(c, iid: int) -> tuple[int, int]:
+    # One subscriber can be present in both OLT and port alerts. Keep them
+    # pending until every Stop for that key has a corresponding Start.
+    ids = _descendants(c, iid)
+    if len(ids) == 1:
+        source = 'incident_sessions WHERE incident_id=?'
+    else:
+        ph = ','.join('?' * len(ids))
+        source = (f'(SELECT MIN(recovered) AS recovered FROM incident_sessions '
+                  f'WHERE incident_id IN ({ph}) GROUP BY skey) AS grouped_sessions')
+    row = fetchone(c, f'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM {source}', tuple(ids))
+    return row['n'], int(row['r'] or 0)
+
 
 def _vlogs_window_end(inc: dict, post_recovery_min: int = 30) -> str:
     """Верхняя граница окна VictoriaLogs (для recovered ограничена closed_at + окно)."""
@@ -1098,9 +1129,7 @@ def check_recovery(iid: int, allow_recovered: bool = False) -> None:
         if updates:
             from db import executemany
             executemany(cn, 'UPDATE incident_sessions SET recovered=1, started_at=? WHERE id=?', updates)
-        tot = fetchone(cn, 'SELECT COUNT(*) AS n, SUM(recovered) AS r FROM incident_sessions '
-                           'WHERE incident_id=?', (iid,))
-        n, rec = tot['n'] or 0, int(tot['r'] or 0)
+        n, rec = _session_totals(cn, iid)
         pct_ = int(rec * 100 / n) if n else -1
         execute(cn, 'UPDATE incidents SET sessions_total=?, sessions_recovered=?, recovery_pct=? '
                     'WHERE id=?', (n, rec, pct_, iid))
@@ -1112,6 +1141,8 @@ def check_recovery(iid: int, allow_recovered: bool = False) -> None:
         _emit_update(iid, **_inc_event_meta(inc_now))
     if inc['parent_id']:
         _rollup(inc['parent_id'])
+    if changed and pct < 100 and (inc['status'] == 'partial' or inc['parent_id']):
+        _emit_update(iid)
 
 
 def _all_resolved(iid: int) -> bool:
@@ -1124,31 +1155,26 @@ def _all_resolved(iid: int) -> bool:
 
 
 def _apply_recovery_status(iid: int, pct: int) -> None:
-    """Меняет статус аварии по проценту восстановления (дочерние остаются merged)."""
-    c = cfg()
+    """Частично восстановленные дочерние аварии остаются в группе."""
     inc = _get(iid)
-    if not inc or inc['status'] not in ACTIVE or pct < 0:
+    if not inc or inc['status'] not in DEDUP or pct < 0:
         return
-    if pct >= c['recovery_full_pct']:
-        def _full_tx(cn):
-            execute(cn, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
-                        "close_reason=? WHERE id=?", (_now(), 'Восстановлено', iid))
-            _close_children(cn, iid, 'recovered', 'auto', 'Восстановлено')
-        _run_tx(_full_tx)
+    if pct >= 100:
+        _mark_recovered(iid, 'Восстановлено', allow_merged=True)
+    elif (pct > 0 or inc['sessions_recovered'] > 0) and inc['status'] == 'active':
+        _run_tx(lambda cn: execute(cn, "UPDATE incidents SET status='partial' WHERE id=? AND status='active'", (iid,)))
         inc_now = _get(iid) or inc
-        _emit_update(iid, status='recovered', **_inc_event_meta(inc_now))
-        threading.Thread(target=_send, args=(f"✅ Авария #{iid} ({_title(inc_now)}) восстановлена",), daemon=True).start()
-    elif pct > 0 and inc['status'] != 'partial':
-        _run_tx(lambda cn: execute(cn, "UPDATE incidents SET status='partial' WHERE id=?", (iid,)))
-        inc_now = _get(iid) or inc
-        _emit_update(iid, status='partial', **_inc_event_meta(inc_now))
+        if inc_now['status'] == 'partial':
+            _emit_update(iid, status='partial', **_inc_event_meta(inc_now))
 
 
 def _close_children(cn, pid: int, status: str, who: str, reason: str) -> None:
-    for k in fetchall(cn, 'SELECT id FROM incidents WHERE parent_id=? AND status IN (?,?,?)',
+    for k in fetchall(cn, 'SELECT id,sessions_total,sessions_recovered FROM incidents WHERE parent_id=? AND status IN (?,?,?)',
                       (pid, *DEDUP)):
-        execute(cn, 'UPDATE incidents SET status=?, closed_at=?, closed_by=?, close_reason=? '
-                    'WHERE id=?', (status, _now(), who, reason, k['id']))
+        full = k['sessions_total'] > 0 and k['sessions_recovered'] == k['sessions_total']
+        values = ('recovered', 'auto', 'Восстановлено') if full else (status, who, reason)
+        execute(cn, 'UPDATE incidents SET status=?, closed_by=?, close_reason=?, closed_at=?, needs_attention=0 '
+                    'WHERE id=?', (*values, _now(), k['id']))
         _close_children(cn, k['id'], status, who, reason)
 
 
@@ -1156,8 +1182,12 @@ def _rollup(pid: int) -> None:
     """Агрегаты мастера (Этап 4) + статус по суммарному восстановлению детей."""
     _refresh_master(pid)
     inc = _get(pid)
-    if inc:
+    while inc:
         _apply_recovery_status(pid, inc['recovery_pct'])
+        if not inc['parent_id']:
+            break
+        pid = inc['parent_id']
+        inc = _get(pid)
 
 
 def _refresh_master(pid: int) -> None:
@@ -1172,8 +1202,10 @@ def _refresh_master(pid: int) -> None:
             else:
                 ps = json.loads(k['affected_ports'] or '[]')
                 ports.update(f"{k['olt']} {p}".strip() for p in ps) if ps else ports.add(k['olt'])
-        tot = sum(k['sessions_total'] for k in kids)
-        rec = sum(k['sessions_recovered'] for k in kids)
+        tot, rec = _session_totals(cn, pid)
+        if not tot:
+            tot = sum(k['sessions_total'] for k in kids)
+            rec = sum(k['sessions_recovered'] for k in kids)
         own = fetchone(cn, 'SELECT scope, started_at, affected_ports FROM incidents WHERE id=?', (pid,))
         started = min(k['started_at'] for k in kids)
         if own['scope'] == 'rca':
@@ -1196,11 +1228,12 @@ def _refresh_master(pid: int) -> None:
 
 
 def _close_expired_incidents() -> None:
+    """Only confirmed recovery closes a timed-out incident. Keep polling the rest."""
     with _cross_worker_lock('incident_webhook', ttl_sec=20, wait_sec=15.0):
         now = datetime.datetime.now()
         with db_conn() as c:
             rows = fetchall(c, "SELECT id, last_signal_at, timeout_sec FROM incidents "
-                              "WHERE status IN (?,?,?) AND timeout_sec>0", DEDUP)
+                              "WHERE status IN (?,?,?) AND timeout_sec>0 AND needs_attention=0", DEDUP)
         for row in rows:
             try:
                 last_signal = datetime.datetime.strptime(row['last_signal_at'], '%Y-%m-%d %H:%M:%S')
@@ -1208,16 +1241,32 @@ def _close_expired_incidents() -> None:
                 continue
             if last_signal + datetime.timedelta(seconds=int(row['timeout_sec'])) > now:
                 continue
-            inc = _get(row['id'])
-            if not inc or inc['status'] not in DEDUP:
+            iid = row['id']
+            inc = _get(iid)
+            if not inc or inc['status'] not in DEDUP or inc['needs_attention']:
                 continue
-            def _exp_tx(c, iid=row['id']):
-                execute(c, "UPDATE incidents SET status='closed', closed_at=?, closed_by='auto', "
-                           "close_reason=? WHERE id=? AND status IN (?,?,?)",
-                        (_now(), 'Истёк timeout Alertmanager', iid, *DEDUP))
-                _close_children(c, iid, 'closed', 'auto', 'Истёк timeout Alertmanager')
-            _run_tx(_exp_tx)
-            _emit_update(row['id'], status='closed', **_inc_event_meta(inc))
+            if inc['sessions_total'] and inc['sessions_recovered'] == inc['sessions_total']:
+                if _mark_recovered(iid, 'Восстановлено', allow_merged=True):
+                    if inc['parent_id']:
+                        _rollup(inc['parent_id'])
+                    continue
+            elif inc['sessions_recovered']:
+                _apply_recovery_status(iid, inc['recovery_pct'])
+            def _flag(c):
+                current = iid
+                while current:
+                    item = fetchone(c, 'SELECT status,parent_id,needs_attention FROM incidents WHERE id=?',
+                                    (current,))
+                    if not item or item['status'] not in DEDUP or item['needs_attention']:
+                        return None
+                    execute(c, 'UPDATE incidents SET needs_attention=1 WHERE id=? AND status IN (?,?,?)',
+                            (current, *DEDUP))
+                    if not item['parent_id']:
+                        return current
+                    current = item['parent_id']
+            root = _run_tx(_flag)
+            if root:
+                _emit_update(root, needs_attention=True)
 
 
 # фоновая сверка (Start-алерт может прийти один раз, сессии поднимаются долго)
@@ -1251,7 +1300,6 @@ def start_background() -> bool:
                     # Pick up vlogs/incidents settings saved by Flask in this worker process.
                     from db import invalidate_settings_cache
                     invalidate_settings_cache()
-                    _close_expired_incidents()
                     with db_conn() as cn:
                         ids = [r['id'] for r in fetchall(
                             cn, "SELECT id FROM incidents WHERE status IN (?,?,?) AND scope!='rca' "
@@ -1261,6 +1309,7 @@ def start_background() -> bool:
                                 "AND closed_at >= ? AND (sessions_total=0 OR sessions_recovered < sessions_total)",
                             (_ago(1800),))]
                     list(_pool.map(_safe(check_recovery), ids))
+                    _close_expired_incidents()
                     if recov_ids:
                         list(_pool.map(_safe(_check_recovery_recovered), recov_ids))
                 except Exception:
@@ -1382,9 +1431,10 @@ _SORT_FIELDS = {
     'closed_at': ('closed_at',),
     'peak_stops': ('peak_stops',),
     'recovery_pct': ('recovery_pct',),
+    'pending': ('(sessions_total - sessions_recovered)',),
     'cause_tag': ("COALESCE(NULLIF(cause_tag, ''), NULLIF(olt_reach, ''), cause_note)", 'cause_note'),
     'close_reason': ('close_reason', 'closed_by'),
-    'status': ("CASE WHEN status IN ('active', 'recovered') THEN 0 ELSE 1 END",),
+    'status': ("CASE WHEN needs_attention=1 THEN 2 WHEN status IN ('active', 'recovered') THEN 0 ELSE 1 END",),
 }
 
 
@@ -1401,6 +1451,8 @@ def _incident_order(archive: bool, sort: str, order: str) -> str:
     parts = []
     if key == 'recovery_pct':
         parts.append('(recovery_pct < 0) ASC')  # Нет данных RADIUS — всегда в конце.
+    elif key == 'pending':
+        parts.append('(sessions_total = 0) ASC')
     elif key == 'closed_at':
         parts.append("(closed_at = '') ASC")
     fields = _SORT_FIELDS[key]
@@ -1458,16 +1510,16 @@ def list_incidents(archive: bool = False, limit: int = 200, date_from='', date_t
 
 
 def _descendants(c, iid: int) -> list[int]:
-    out, stack = [iid], [iid]
-    while stack:
-        kids = fetchall(c, 'SELECT id FROM incidents WHERE parent_id=?', (stack.pop(),))
-        for k in kids:
-            out.append(k['id'])
-            stack.append(k['id'])
+    out, level = [iid], [iid]
+    while level:
+        ph = ','.join('?' * len(level))
+        kids = fetchall(c, f'SELECT id FROM incidents WHERE parent_id IN ({ph})', tuple(level))
+        level = [k['id'] for k in kids]
+        out.extend(level)
     return out
 
 
-def get_incident(inc_id: int) -> dict | None:
+def get_incident(inc_id: int, *, pending_page: int = 0) -> dict | None:
     with db_conn() as c:
         r = fetchone(c, 'SELECT * FROM incidents WHERE id=?', (inc_id,))
         if not r:
@@ -1477,19 +1529,23 @@ def get_incident(inc_id: int) -> dict | None:
         alerts = fetchall(c, 'SELECT id,incident_id,am_status,alertname,starts_at,stops,labels,'
                              f'received_at FROM incident_alerts WHERE incident_id IN ({ph}) '
                              'ORDER BY id DESC LIMIT 100', tuple(ids))
-        raw_sessions = fetchall(c, 'SELECT incident_id,skey,login,mac,onu,port,cause,stopped_at,started_at,'
-                                f'recovered FROM incident_sessions WHERE incident_id IN ({ph}) '
-                                'ORDER BY recovered DESC, stopped_at LIMIT 2000', tuple(ids))
-        deduped: dict[str, dict] = {}
-        for s in raw_sessions:
-            k = s.get('skey') or f"{s.get('login','')}|{s.get('mac','')}|{s.get('onu','')}"
-            if k not in deduped:
-                deduped[k] = dict(s)
-        sessions = sorted(deduped.values(), key=lambda x: (int(bool(x.get('recovered'))), x.get('stopped_at', '')))[:1000]
+        # Pick an unresolved row first for duplicate keys, before paging.
+        pending_filter = 'AND recovered=0' if pending_page else ''
+        grouped = (f'SELECT COALESCE(MIN(CASE WHEN recovered=0 THEN id END), MIN(id)) AS sid '
+                   f'FROM incident_sessions WHERE incident_id IN ({ph}) {pending_filter} GROUP BY skey')
+        if pending_page:
+            count = fetchone(c, f'SELECT COUNT(*) AS n FROM ({grouped}) AS pending', tuple(ids))['n']
+            pending_page = min(pending_page, max(1, (count + 99) // 100))
+        limit, offset = (100, (pending_page - 1) * 100) if pending_page else (1000, 0)
+        sessions = fetchall(c, 'SELECT incident_id,skey,login,mac,onu,port,cause,stopped_at,started_at,'
+                            f'recovered FROM incident_sessions JOIN ({grouped}) AS selected ON id=sid '
+                            'ORDER BY recovered, stopped_at, id LIMIT ? OFFSET ?', (*ids, limit, offset))
         logs = fetchall(c, f'SELECT incident_id,ts,host,msg FROM incident_logs '
                            f'WHERE incident_id IN ({ph}) ORDER BY ts DESC LIMIT 300', tuple(ids))
         kids = fetchall(c, 'SELECT * FROM incidents WHERE parent_id=? ORDER BY id', (inc_id,))
     d = _row(r)
+    if pending_page:
+        d.update(pending_page=pending_page, pending_total=count, pending_per_page=limit)
     d.update(alerts=alerts, sessions=sessions, logs=logs, children=[_row(k) for k in kids])
     d['title'] = _title(r)
     return d
@@ -1497,6 +1553,7 @@ def get_incident(inc_id: int) -> dict | None:
 
 def _row(r: dict) -> dict:
     d = dict(r)
+    d['pending'] = max(0, d['sessions_total'] - d['sessions_recovered']) if d['sessions_total'] else None
     d['affected_ports'] = json.loads(d.get('affected_ports') or '[]')
     d['cause'] = json.loads(d['cause_json']) if d.get('cause_json') else None
     d['terminate'] = json.loads(d['term_json']).get('terminate') if d.get('term_json') else None
@@ -1509,11 +1566,13 @@ def _row(r: dict) -> dict:
 
 def close_incident(inc_id: int, user: str, reason: str = '') -> bool:
     reason_clean = str(reason or '').strip()[:500]
+    if not reason_clean:
+        return False
     def _close_tx(c):
         inc = fetchone(c, 'SELECT status, parent_id FROM incidents WHERE id=?', (inc_id,))
         if not inc or inc['status'] not in DEDUP:
             return None
-        execute(c, "UPDATE incidents SET status='closed', closed_at=?, closed_by=?, "
+        execute(c, "UPDATE incidents SET status='closed', needs_attention=0, closed_at=?, closed_by=?, "
                    "close_reason=? WHERE id=?", (_now(), user, reason_clean, inc_id))
         _close_children(c, inc_id, 'closed', user, reason_clean)
         return inc

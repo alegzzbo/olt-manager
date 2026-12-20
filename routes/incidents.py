@@ -72,7 +72,11 @@ def list_():
 @incidents_bp.get('/api/incidents/<int:iid>')
 @login_required
 def get_(iid):
-    d = inc.get_incident(iid)
+    try:
+        page = max(1, int(request.args['pending_page'])) if 'pending_page' in request.args else 0
+    except ValueError:
+        return jsonify({'error': 'Некорректная страница абонентов'}), 400
+    d = inc.get_incident(iid, pending_page=page)
     return (jsonify(d), 200) if d else (jsonify({'error': 'Не найдено'}), 404)
 
 
@@ -81,6 +85,8 @@ def get_(iid):
 def close_(iid):
     body = request.get_json(silent=True)
     reason = str((body if isinstance(body, dict) else {}).get('reason') or '').strip()
+    if not reason:
+        return jsonify({'error': 'Укажите причину закрытия аварии'}), 400
     if not inc.close_incident(iid, get_current_user() or '', reason):
         return jsonify({'error': 'Авария не найдена или уже закрыта'}), 404
     try:
