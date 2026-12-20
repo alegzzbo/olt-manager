@@ -1,4 +1,5 @@
 import datetime
+import os
 import unittest
 from unittest.mock import patch
 
@@ -199,6 +200,103 @@ class AlertmanagerWebhookTests(unittest.TestCase):
             row, = incidents.list_incidents(True)
             self.assertEqual((row['status'], row['needs_attention'], row['pending']), ('recovered', 0, 0))
             self.assertEqual(row['close_reason'], 'Восстановлено OLT Manager')
+
+    def _partial_gpon(self, parent=0):
+        iid = self._stale('OLT', 4, 1, parent)
+        with db_conn() as c:
+            execute(c, "UPDATE incidents SET port='gpon-olt_1/2/3',needs_attention=1 WHERE id=?", (iid,))
+            executemany(c, 'UPDATE incident_sessions SET onu=? WHERE incident_id=? AND skey=?',
+                        [(f'gpon-onu_1/2/3:{lead}', iid, str(n)) for n, lead in enumerate((1, 2, 3, 3))])
+        self.cfg.update(vlogs_url='https://logs.invalid')
+        self.enterContext(patch('incidents.cfg', return_value=self.cfg))
+        self.enterContext(patch('incidents._emit'))
+        self.enterContext(patch('incidents.threading.Thread'))
+        self.enterContext(patch('olt_driver.get_olt_config', return_value={
+            'host': '192.0.2.1', 'vendor': 'zte_c620', 'community': 'test'}))
+        self.starts = self.enterContext(patch('incident_vlogs.fetch_sessions', return_value=[]))
+        self.working = [dict(onu_iface=f'gpon-onu_1/2/3:{n}', status='working') for n in (2, 3)]
+        self.poll = self.enterContext(patch('snmp.snmp_onu_states_get', return_value=self.working))
+        return iid
+
+    def test_working_onus_close_without_inventing_starts(self):
+        iid = self._partial_gpon()
+        self.poll.return_value = self.working[1:]
+        self.starts.return_value = [dict(skey='1', ts='2020-01-02 01:00:00')]
+        incidents.check_recovery(iid)
+        self.poll.assert_called_once_with('192.0.2.1', 'test', ['gpon-onu_1/2/3:3'],
+                                          timeout=10.0, phase_only=True)
+        row = incidents.get_incident(iid, pending_page=1)
+        self.assertEqual((row['status'], row['close_reason'], row['needs_attention']),
+                         ('recovered', incidents.RECOVERY_ONU, 0))
+        self.assertEqual((row['sessions_recovered'], row['recovery_pct'], row['pending']), (2, 50, 2))
+        self.assertEqual([s['started_at'] for s in row['sessions']], ['', ''])
+        self.starts.return_value = [dict(skey='2', ts='2020-01-02 01:01:00')]
+        incidents.check_recovery(iid, allow_recovered=True)
+        after = incidents.get_incident(iid)
+        self.assertEqual((after['pending'], after['closed_at'], after['close_reason']),
+                         (1, row['closed_at'], incidents.RECOVERY_ONU))
+        self.poll.assert_called_once()
+
+    def test_onu_check_requires_complete_current_evidence(self):
+        iid = self._partial_gpon()
+        for result in ([], self.working[:1], [self.working[0], self.working[1] | {'status': 'los'}]):
+            self.poll.return_value = result
+            incidents.check_recovery(iid)
+            self.assertEqual(incidents.get_incident(iid)['status'], 'partial')
+        self.poll.side_effect = TimeoutError()
+        incidents.check_recovery(iid)
+        self.assertEqual(incidents.get_incident(iid)['status'], 'partial')
+
+        def new_stop(*args, **kwargs):
+            with db_conn() as c:
+                execute(c, "INSERT INTO incident_sessions (incident_id,skey,onu) VALUES (?,'late','gpon-onu_1/2/3:4')", (iid,))
+            return self.working
+        self.poll.side_effect = new_stop
+        incidents.check_recovery(iid)
+        self.assertEqual(incidents.get_incident(iid)['status'], 'partial')
+
+    def test_skip_onu_check_when_unmapped_recent_or_no_radius_recovery(self):
+        iid = self._partial_gpon()
+        with db_conn() as c:
+            execute(c, "UPDATE incident_sessions SET onu='' WHERE incident_id=? AND skey='2'", (iid,))
+        incidents.check_recovery(iid)
+        with db_conn() as c:
+            execute(c, "UPDATE incident_sessions SET onu='gpon-onu_1/2/3:3' WHERE incident_id=? AND skey='2'", (iid,))
+            execute(c, "UPDATE incidents SET last_signal_at=? WHERE id=?", (incidents._now(), iid))
+        incidents.check_recovery(iid)
+        with db_conn() as c:
+            execute(c, 'UPDATE incidents SET last_signal_at=started_at WHERE id=?', (iid,))
+            execute(c, 'UPDATE incident_sessions SET recovered=0 WHERE incident_id=?', (iid,))
+        incidents.check_recovery(iid)
+        self.poll.assert_not_called()
+        self.assertFalse(incidents.get_incident(iid)['closed_at'])
+
+    def test_service_owner_checks_pending_onus_via_rpc_without_local_fallback(self):
+        iid = self._partial_gpon()
+        with patch.dict(os.environ, {'OLT_CONNECTION_OWNER': 'service', 'OLT_CONNECTION_PROCESS': 'flask'}), \
+             patch('olt_rpc.adapter.OltReadOnlyRpcAdapter') as adapter:
+            rpc = adapter.return_value.incidents_onus_working
+            rpc.side_effect = [OSError('unavailable'), {'working': False}, {'working': True}]
+            for expected in ('partial', 'partial', 'recovered'):
+                incidents.check_recovery(iid)
+                self.assertEqual(incidents.get_incident(iid)['status'], expected)
+            rpc.assert_called_with('OLT', ['gpon-onu_1/2/3:2', 'gpon-onu_1/2/3:3'])
+        self.poll.assert_not_called()
+
+    def test_onu_recovery_waits_for_sibling_before_closing_rca(self):
+        master = self._stale('group', 0, 0)
+        with db_conn() as c:
+            execute(c, "UPDATE incidents SET scope='rca' WHERE id=?", (master,))
+        iid = self._partial_gpon(master)
+        sibling = self._stale('other', 1, 1, master)
+        incidents.check_recovery(iid)
+        self.assertEqual(incidents.get_incident(iid)['status'], 'recovered')
+        self.assertEqual(incidents.get_incident(sibling)['status'], 'merged')
+        self.assertFalse(incidents.get_incident(master)['closed_at'])
+        incidents.check_recovery(sibling)
+        row = incidents.get_incident(master)
+        self.assertEqual((row['status'], row['close_reason'], row['pending']),
+                         ('recovered', incidents.RECOVERY_ONU, 3))
 
     def test_group_timeout_and_manual_close(self):
         parent = self._stale('OLT', 2, 2)

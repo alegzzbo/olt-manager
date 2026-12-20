@@ -133,6 +133,7 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
     )
     from olt_rpc.incidents import (
         olt_enrichment as incidents_olt_enrichment,
+        onus_working as incidents_onus_working,
         port_offline_summary as incidents_port_offline_summary,
         host_alive as incidents_host_alive,
     )
@@ -445,6 +446,7 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         "diagnostics.snmp_interfaces": snmp_interfaces,
         "diagnostics.snmp_walk_debug": snmp_walk_debug,
         "incidents.olt_enrichment": incidents_olt_enrichment,
+        "incidents.onus_working": incidents_onus_working,
         "incidents.port_offline_summary": incidents_port_offline_summary,
         "incidents.host_alive": incidents_host_alive,
         "reg.free_lead": reg_free_lead,

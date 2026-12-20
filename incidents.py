@@ -32,7 +32,9 @@ log = logging.getLogger(__name__)
 ACTIVE = ('active', 'partial')
 DEDUP = ACTIVE + ('merged',)        # merged = дочерняя авария внутри мастера (Этап 4)
 RECOVERY_LOCAL = 'Восстановлено OLT Manager'
+RECOVERY_ONU = 'Восстановлено OLT Manager по RADIUS и состоянию ONU (SNMP)'
 RECOVERY_ALERT = 'Восстановлено по алерту VictoriaLogs'
+_STOP_CATCHUP_SEC = 300
 _lock = threading.RLock()           # дополняется cluster_state.dist_lock при нескольких воркерах
 
 
@@ -545,21 +547,44 @@ def _insert_alert(c, iid: int, al: dict, labels: dict, ann: dict, am_status: str
              json.dumps(labels, ensure_ascii=False), json.dumps(ann, ensure_ascii=False), _now()))
 
 
-def _mark_recovered(iid: int, *, by_alert: bool = False) -> bool:
-    """Local reconciliation requires all known Starts. An explicit recovery alert is independent."""
-    reason = RECOVERY_ALERT if by_alert else RECOVERY_LOCAL
+def _pending_onus(c, iid: int, lock: str = '') -> dict[int, str]:
+    rows = fetchall(c, 'SELECT id,onu FROM incident_sessions WHERE incident_id=? '
+                       'AND recovered=0 ORDER BY id' + lock, (iid,))
+    return {r['id']: r['onu'] for r in rows}
+
+
+def _mark_recovered(iid: int, *, by_alert: bool = False,
+                    checked_onus: dict[int, str] | None = None) -> bool:
+    """Revalidate the evidence under lock before moving the incident to the archive."""
     def _tx(c):
         ids = _descendants(c, iid)
         ph = ','.join('?' * len(ids))
         lock = ' FOR UPDATE' if db_type() == 'mariadb' else ''
-        rows = fetchall(c, f'SELECT id,scope,status,sessions_total,sessions_recovered FROM incidents '
+        rows = fetchall(c, 'SELECT id,scope,status,sessions_total,sessions_recovered,close_reason,last_signal_at '
+                           'FROM incidents '
                            f'WHERE id IN ({ph}) ORDER BY id' + lock, tuple(ids))
         root = next((r for r in rows if r['id'] == iid), None)
         if not root or root['status'] not in DEDUP:
             return False
-        if root['scope'] == 'rca' and any(r['id'] != iid and r['status'] != 'recovered' for r in rows):
-            return False
-        if not by_alert:
+        reason = RECOVERY_ALERT if by_alert else RECOVERY_LOCAL
+        children = [r for r in rows if r['id'] != iid]
+        if root['scope'] == 'rca':
+            if not children or any(r['status'] != 'recovered' for r in children):
+                return False
+            if any(r['close_reason'] == RECOVERY_ONU for r in children):
+                reason = RECOVERY_ONU
+            elif any(r['close_reason'] == RECOVERY_ALERT for r in children):
+                reason = RECOVERY_ALERT
+        elif checked_onus is not None:
+            if (root['scope'] not in ('olt', 'port') or not root['sessions_recovered']
+                    or root['last_signal_at'] > _ago(_STOP_CATCHUP_SEC)
+                    or any(r['status'] != 'recovered' for r in children)
+                    or _pending_onus(c, iid, lock) != checked_onus):
+                return False
+            if not checked_onus and not any(r['close_reason'] == RECOVERY_ONU for r in children):
+                return False
+            reason = RECOVERY_ONU
+        if reason == RECOVERY_LOCAL:
             if any(r['sessions_recovered'] < r['sessions_total'] for r in rows):
                 return False
             if fetchone(c, f'SELECT id FROM incident_sessions WHERE incident_id IN ({ph}) '
@@ -568,8 +593,9 @@ def _mark_recovered(iid: int, *, by_alert: bool = False) -> bool:
         execute(c, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
                    "close_reason=?, needs_attention=0 WHERE id=?", (_now(), reason, iid))
         _close_children(c, iid, 'recovered', 'auto', reason)
-        return True
-    if not _run_tx(_tx):
+        return reason
+    reason = _run_tx(_tx)
+    if not reason:
         return False
     inc_now = _get(iid)
     if inc_now['parent_id']:
@@ -1089,8 +1115,40 @@ def _vlogs_window_end(inc: dict, post_recovery_min: int = 30) -> str:
     return now_limit.strftime('%Y-%m-%d %H:%M:%S')
 
 
+def _check_onu_recovery(inc: dict) -> bool:
+    """After the Stop catch-up window, check the remaining subscribers on the OLT."""
+    iid = inc['id']
+    if (inc['scope'] not in ('olt', 'port') or inc['status'] not in DEDUP
+            or not inc['sessions_recovered'] or inc['last_signal_at'] > _ago(_STOP_CATCHUP_SEC)):
+        return False
+    with db_conn() as cn:
+        if fetchone(cn, "SELECT id FROM incidents WHERE parent_id=? AND status!='recovered' LIMIT 1", (iid,)):
+            return False
+        pending = _pending_onus(cn, iid)
+    if pending:
+        ifaces = sorted(set(pending.values()))
+        port = _norm_port(inc['port'])
+        if any(not onu or (port and _norm_port(onu) != port) for onu in ifaces):
+            return False
+        try:
+            from olt_service.ownership import olt_rpc_route_enabled, olt_connection_process
+            if olt_rpc_route_enabled() and olt_connection_process() != 'service':
+                from olt_rpc.adapter import OltReadOnlyRpcAdapter
+                result = OltReadOnlyRpcAdapter().incidents_onus_working(inc['olt'], ifaces)
+                if result.get('working') is not True:
+                    return False
+            else:
+                from olt_rpc.incidents import onus_working_sync
+                if not onus_working_sync(inc['olt'], ifaces):
+                    return False
+        except Exception as exc:
+            log.warning('incident #%s ONU recovery check failed: %s', iid, exc)
+            return False
+    return _mark_recovered(iid, checked_onus=pending)
+
+
 def check_recovery(iid: int, allow_recovered: bool = False) -> None:
-    """Сверка упавших сессий со Start-пакетами; статусы recovered / partial."""
+    """Сверка Start RADIUS и проверка ONU абонентов без Start."""
     c = cfg()
     import incident_vlogs as vl
     inc = _get(iid)
@@ -1106,7 +1164,7 @@ def check_recovery(iid: int, allow_recovered: bool = False) -> None:
     need_stop_catchup = (
         vl.enabled(c)
         and inc['status'] in ACTIVE
-        and inc.get('started_at', '') > _ago(300)
+        and inc.get('started_at', '') > _ago(_STOP_CATCHUP_SEC)
         and inc['sessions_total'] < inc.get('peak_stops', 0)
     )
     if (not inc['sessions_total'] or need_stop_catchup) and vl.enabled(c):
@@ -1146,7 +1204,7 @@ def check_recovery(iid: int, allow_recovered: bool = False) -> None:
                     'WHERE id=?', (n, rec, pct_, iid))
         return pct_, bool(updates)
     pct, changed = _run_tx(_rec_tx)
-    _apply_recovery_status(iid, pct)
+    _apply_recovery_status(iid, pct, check_onus=True)
     if inc['status'] == 'recovered' and changed:
         inc_now = _get(iid) or inc
         _emit_update(iid, **_inc_event_meta(inc_now))
@@ -1165,13 +1223,15 @@ def _all_resolved(iid: int) -> bool:
     return bool(last) and all(v != 'firing' for v in last.values())
 
 
-def _apply_recovery_status(iid: int, pct: int) -> None:
+def _apply_recovery_status(iid: int, pct: int, *, check_onus: bool = False) -> None:
     """Частично восстановленные дочерние аварии остаются в группе."""
     inc = _get(iid)
     if not inc or inc['status'] not in DEDUP or pct < 0:
         return
     if pct >= 100:
         _mark_recovered(iid)
+    elif check_onus and _check_onu_recovery(inc):
+        return
     elif (pct > 0 or inc['sessions_recovered'] > 0) and inc['status'] == 'active':
         _run_tx(lambda cn: execute(cn, "UPDATE incidents SET status='partial' WHERE id=? AND status='active'", (iid,)))
         inc_now = _get(iid) or inc
@@ -1196,15 +1256,7 @@ def _rollup(pid: int) -> None:
     while inc:
         # A synthetic RCA group has no webhook of its own. A recovery for
         # one port must never resolve an unrelated sibling.
-        by_alert = False
-        if inc['scope'] == 'rca' and inc['status'] in DEDUP:
-            with db_conn() as cn:
-                kids = fetchall(cn, 'SELECT status,close_reason FROM incidents WHERE parent_id=?', (pid,))
-            by_alert = (all(k['status'] == 'recovered' for k in kids)
-                        and any(k['close_reason'] == RECOVERY_ALERT for k in kids))
-        if by_alert:
-            _mark_recovered(pid, by_alert=True)
-        else:
+        if not (inc['scope'] == 'rca' and inc['status'] in DEDUP and _mark_recovered(pid)):
             _apply_recovery_status(pid, inc['recovery_pct'])
         if not inc['parent_id']:
             break

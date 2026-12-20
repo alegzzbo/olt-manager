@@ -1109,11 +1109,12 @@ def snmp_onu_oper_states_sync(host: str, community: str,
 
 
 def snmp_onu_states_get(host: str, community: str,
-                        ifaces: list, timeout: float = 10.0) -> list[dict]:
+                        ifaces: list, timeout: float = 10.0, *, phase_only: bool = False) -> list[dict]:
     """
     SNMP GET for specific ONU phase states (faster than walk).
     ifaces: list of 'gpon-onu_1/1/13:98' (any C320/C620 style).
     Returns: [{onu_iface, status, last_online, last_offline}]
+    For periodic phase-only checks, bound the whole poll and skip per-OID retries.
     """
     async def _get():
         P = await _profile(host, community, timeout)
@@ -1127,7 +1128,7 @@ def snmp_onu_states_get(host: str, community: str,
                 o = (f"{P['phase']}.{suffix}", f"{P['last_online']}.{suffix}",
                      f"{P['last_offline']}.{suffix}")
                 oid_map[o[0]] = (iface, o[1], o[2])
-                all_oids += list(o)
+                all_oids.extend(o[:1] if phase_only else o)
             except Exception:
                 continue
         if not all_oids:
@@ -1143,6 +1144,8 @@ def snmp_onu_states_get(host: str, community: str,
                     try:
                         vals.update(await s.get_many(batch))
                     except Exception as batch_error:
+                        if phase_only:
+                            raise
                         # Preserve the old per-OID fallback for agents that
                         # reject multi-varbind GET requests.
                         log.debug('SNMP GET-many failed for %s (%d OIDs): %r',
@@ -1167,7 +1170,7 @@ def snmp_onu_states_get(host: str, community: str,
 
     loop = asyncio.new_event_loop()
     try:
-        return loop.run_until_complete(_get())
+        return loop.run_until_complete(asyncio.wait_for(_get(), timeout) if phase_only else _get())
     finally:
         loop.close()
 

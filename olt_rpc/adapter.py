@@ -219,6 +219,9 @@ class OltReadOnlyRpcAdapter:
             params["window_min"] = window_min
         return self._call("incidents.port_offline_summary", params, timeout=30.0)
 
+    def incidents_onus_working(self, olt: str, ifaces: list[str]) -> dict:
+        return self._call("incidents.onus_working", {"olt": olt, "ifaces": ifaces}, timeout=15.0)
+
     def incidents_host_alive(self, host: str, timeout: float = 2.0) -> dict:
         return self._call("incidents.host_alive", {
             "host": host, "timeout": timeout,

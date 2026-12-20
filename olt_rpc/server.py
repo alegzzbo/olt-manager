@@ -35,7 +35,7 @@ ALLOWED_METHODS = frozenset({
     "diagnostics.olt_uptime", "diagnostics.olt_signals_all",
     "diagnostics.snmp_sysinfo", "diagnostics.snmp_interfaces",
     "diagnostics.snmp_walk_debug",
-    "incidents.olt_enrichment",
+    "incidents.olt_enrichment", "incidents.onus_working",
     "incidents.port_offline_summary", "incidents.host_alive",
     "reg.free_lead", "reg.check_replace",
     "reg.profiles", "reg.vlan_from_profile", "reg.detect", "reg.unconfigured",

@@ -6887,7 +6887,7 @@ let _incSearchTimer;
 const _incSort = [{key:'id', order:'desc'}, {key:'closed_at', order:'desc'}];
 const _incColumns = [
   ['id', '#'], ['title', 'Объект'], ['started_at', 'Начало'], ['closed_at', 'Закрыта / восст.'],
-  ['peak_stops', 'Stop'], ['recovery_pct', 'Восст.'], ['pending', 'Не восстановлено'], ['cause_tag', 'Причина'],
+  ['peak_stops', 'Stop'], ['recovery_pct', 'Start, %'], ['pending', 'Без Start'], ['cause_tag', 'Причина'],
   ['close_reason', 'Причина закрытия'], ['status', 'Статус']
 ];
 let _incList = [];
@@ -7291,7 +7291,7 @@ function _incCardHtml(i, prevFilter = ''){
     <div style="font-size:12px;line-height:1.8">
       ${_incStatus(i)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
       ${i.needs_attention ? '<b style="color:var(--err)">Истёк таймаут Alertmanager. Проверка восстановления продолжается.</b><br>' : ''}
-      ${i.recovery_pct>=0 ? `Восстановление: <b>${i.recovery_pct}%</b> (${i.sessions_recovered} из ${i.sessions_total} сессий)<br>` : ''}
+      ${i.recovery_pct>=0 ? `Восстановление сессий RADIUS: <b>${i.recovery_pct}%</b> (${i.sessions_recovered} из ${i.sessions_total})<br>` : ''}
       ${i.cause_note ? `<b style="color:var(--${(i.cause_tag || i.olt_reach === 'down' || i.olt_reach === 'unknown_service') ? 'err' : 'warn'})">${E(i.cause_note)}</b><br>` : ''}
       ${i.olt_reach ? 'Доступность узла: <b>'+E({up:'в сети',down:'НЕ ОТВЕЧАЕТ',unknown_olt:'OLT нет в настройках'}[i.olt_reach]||i.olt_reach)+'</b><br>' : ''}
       ${snmp ? 'Причины отключения ONU (SNMP): '+E(snmp)+'<br>' : ''}
@@ -7307,9 +7307,9 @@ function _incCardHtml(i, prevFilter = ''){
     </div>
     ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id}, {toggle: false})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}
     ${ev && ev.syslog?.length ? `<div class="ct" style="margin-top:12px">Syslog коммутатора</div><div style="font-size:11px;font-family:monospace">${ev.syslog.map(l=>E(l.ts+' '+l.msg)).join('<br>')}</div>` : ''}
-    ${i.pending_page ? `<div class="ct" style="margin-top:12px">Без подтверждения восстановления · ${i.pending_total}
+    ${i.pending_page ? `<div class="ct" style="margin-top:12px">Без Start RADIUS · ${i.pending_total}
       <button class="btn bg bsm" onclick="incPendingPage(0)">Все сессии</button></div><div class="pag" id="inc-pending-pag"></div>`
-      : i.pending ? `<div style="margin-top:10px">Не восстановлено: ${_incPending(i)}</div>` : ''}
+      : i.pending ? `<div style="margin-top:10px">Без Start RADIUS: ${_incPending(i)}</div>` : ''}
     ${i.session_login ? `<div class="ct" style="margin-top:12px">Абонент · ${E(i.session_login)}
       <button class="btn bg bsm" onclick="incOpen(${i.id}, {toggle:false,login:''})">Все сессии</button>
       ${sess.length ? '' : '<span>В этой аварии логин не найден</span>'}</div>` : ''}

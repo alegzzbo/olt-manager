@@ -44,7 +44,7 @@ from routes.reg import reg_bp
 from unittest.mock import Mock, patch
 from routes.settings import settings_bp
 from olt_rpc.incidents import (
-    _ports, _summarize, _since, olt_enrichment, port_offline_summary,
+    _ports, _summarize, _since, olt_enrichment, onus_working, port_offline_summary,
 )
 
 from pathlib import Path as _MergePath
@@ -1555,9 +1555,32 @@ class Delta4D5DD3CValidationTests(unittest.TestCase):
 class Delta4D5DD3CServiceTests(unittest.TestCase):
     def test_handlers_are_registered_and_allowlisted(self):
         handlers = build_handlers(types.SimpleNamespace())
-        for method in ("incidents.olt_enrichment", "incidents.port_offline_summary"):
+        for method in ("incidents.olt_enrichment", "incidents.port_offline_summary", "incidents.onus_working"):
             self.assertIn(method, handlers)
             self.assertIn(method, ALLOWED_METHODS)
+
+    def test_onu_recovery_validates_interfaces_and_reads_only_phase_for_both_platforms(self):
+        params = {"olt": "OLT-A", "ifaces": ["gpon-onu_1/2/3:5", "gpon-onu_1/2/3:7"]}
+        with patch("snmp._session") as session, patch("olt_driver.get_olt_config") as get_cfg:
+            for bad in ([], ["gpon-olt_1/2/3"], ["gpon-onu_1/2/259:5"], ["gpon-onu_1/2/3:5;"]):
+                with self.assertRaises(ValueError):
+                    asyncio.run(onus_working(params | {"ifaces": bad}))
+            session.assert_not_called()
+            client = AsyncMock()
+            session.return_value.__aenter__.return_value = client
+            for vendor, family, working, index in (("zte", "c300", 3, 0x10020300),
+                                                   ("zte_c620", "c600", 4, 0x11010203)):
+                get_cfg.return_value = {"vendor": vendor, "host": "192.0.2.1", "community": "test"}
+                with patch("snmp._detect_platform", return_value=family):
+                    client.get_many.side_effect = lambda oids: dict.fromkeys(oids, working)
+                    self.assertEqual(asyncio.run(onus_working(params)), {"working": True})
+                    oids, = client.get_many.call_args.args
+                    self.assertEqual(len(oids), 2)
+                    self.assertTrue(oids[0].endswith(f".{index}.5"))
+                    self.assertTrue(oids[1].endswith(f".{index}.7"))
+                    client.get_many.side_effect = lambda oids: {oids[0]: working}
+                    self.assertEqual(asyncio.run(onus_working(params)), {"working": False})
+            client.get.assert_not_called()
 
     def test_olt_enrichment_resolves_credentials_inside_service_and_returns_summary(self):
         fake_driver = types.ModuleType("olt_driver")
