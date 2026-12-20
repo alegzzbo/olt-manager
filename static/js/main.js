@@ -1755,17 +1755,9 @@ function _findKnownOlt(n) {
 }
 
 function diagPortStateFilter() {
-  const f = gv('d-port-filter');
-  let filtered = _applyFilter(PORT.states, f);
-  if(PORT.timeFilter) {
-    const {from, to} = PORT.timeFilter;
-    filtered = filtered.filter(s => {
-      const td = _parseOnuTime(s._time);
-      return td && td >= from && td < to;
-    });
-  }
-  PORT.filtered = filtered;
-  _renderPortStateTable(PORT.filtered, !!PORT.timeFilter || PORT.states.some(s=>s._time));
+  const states = _applyFilter(PORT.states, gv('d-port-filter'));
+  PORT.filtered = _filterPortTimes(states);
+  _renderPortStateTable(PORT.filtered, PORT.states.some(s=>s._time));
   _renderPortStateSummary();
 }
 
@@ -2057,58 +2049,74 @@ async function diagPortStateTime() {
       s._time = (typeof t === 'string' ? t : t?.time) || 'N/A';
       s._cause = t?.cause || '';
     });
-    show('d-time-filter-wrap');
-    _portTimeFilterRender();
+    diagPortStateFilter();
     const count = offline.filter(s => _parseOnuTime(s._time)).length;
     toast(`Время получено для ${count} из ${offline.length} ONU`, count ? 'ok' : 'warn');
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
   finally { setBtnLoad('btn-port-time', false, '🕐 Время'); }
 }
 
-function _portTimeFilterRender() {
+function _filterPortTimes(states) {
+  // Build navigation from the phase selection, before narrowing it to a single period.
   const filter = PORT.timeFilter;
-  const label = document.getElementById('d-time-filter-label');
-  label.textContent = 'все';
-  if(filter) {
-    const {from, to, day} = filter;
-    const date = from.toLocaleDateString('ru-RU');
-    const hour = d => String(d.getHours()).padStart(2, '0') + ':00';
-    label.textContent = day ? date : `${date} · ${hour(from)}–${hour(to)}`;
+  const now = new Date();
+  const groups = new Map();
+  for(const s of states) {
+    const time = _parseOnuTime(s._time);
+    if(!time || time > now) continue;
+    const start = filter?.day ? time.setHours(0, 0, 0, 0) : time.setMinutes(0, 0, 0);
+    if(!groups.has(start)) groups.set(start, []);
+    groups.get(start).push(s);
   }
+
+  show('d-time-filter-wrap', groups.size > 0);
+  if(!groups.size) {
+    PORT.timeFilter = null;
+    return states;
+  }
+  const starts = [...groups.keys()].sort((a, b) => a - b);
+  const latest = starts[starts.length - 1];
+  const today = latest >= now.setHours(0, 0, 0, 0);
+  const dayBtn = document.getElementById('btn-time-filter-day');
+  dayBtn.textContent = today ? 'Сегодня' : 'По дням';
+  dayBtn.title = today ? 'Отключения за сегодня' : 'Последний день с отключениями';
+
+  const index = filter ? starts.indexOf(filter.start) : -1;
+  const selected = index < 0 ? starts.length - 1 : index;
+  document.getElementById('btn-time-filter-prev').disabled = !!filter && selected === 0;
+  document.getElementById('btn-time-filter-next').disabled = selected === starts.length - 1;
   show('btn-time-filter-clear', !!filter);
-  document.getElementById('btn-time-filter-next').disabled = !!filter && filter.to > new Date();
-  diagPortStateFilter();
+  const label = document.getElementById('d-time-filter-label');
+  if(!filter) {
+    label.textContent = 'все';
+    return states;
+  }
+
+  filter.start = starts[selected];
+  filter.prev = starts[selected - 1];
+  filter.next = starts[selected + 1];
+  const from = new Date(filter.start);
+  const date = from.toLocaleDateString('ru-RU');
+  const hour = h => String(h).padStart(2, '0') + ':00';
+  label.textContent = filter.day ? date : `${date} · ${hour(from.getHours())}–${hour((from.getHours()+1)%24)}`;
+  return groups.get(filter.start);
 }
 
 function portTimeFilterStep(step) {
-  // «Сегодня» (step = 0) switches the arrows to calendar days.
   const filter = PORT.timeFilter;
-  const day = step === 0 || !!filter?.day;
-  let from = new Date();
-  if(step === 0) {
-    from.setHours(0, 0, 0, 0);
-  } else if(filter) {
-    from = new Date(filter.from);
-    if(day) from.setDate(from.getDate() + step);
-    else from.setHours(from.getHours() + step);
-    if(from > new Date()) return;
+  if(step === 0 || !filter) {
+    PORT.timeFilter = {day: step === 0};
   } else {
-    // ONU index order is unrelated to the time of the last outage.
-    const times = PORT.filtered.map(s => _parseOnuTime(s._time)).filter(t => t && t <= from);
-    if(!times.length) return toast('Нет времени отключения для выбранных ONU', 'warn');
-    from = new Date(Math.max(...times));
-    from.setMinutes(0, 0, 0);
+    const start = step < 0 ? filter.prev : filter.next;
+    if(start === undefined) return;
+    filter.start = start;
   }
-  const to = new Date(from);
-  if(day) to.setDate(to.getDate() + 1);
-  else to.setHours(to.getHours() + 1);
-  PORT.timeFilter = {from, to, day};
-  _portTimeFilterRender();
+  diagPortStateFilter();
 }
 
 function portTimeFilterClear() {
   PORT.timeFilter = null;
-  _portTimeFilterRender();
+  diagPortStateFilter();
 }
 
 

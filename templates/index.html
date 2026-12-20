@@ -419,7 +419,7 @@
           <!-- Time filter controls (shown after fetching offline times) -->
           <div class="h" id="d-time-filter-wrap" style="font-size:11px;color:var(--txt3);margin:4px 0 6px;display:flex;gap:6px;align-items:center;flex-wrap:wrap">
             <span style="color:var(--txt2)">🕐 Показать</span>
-            <button class="btn bg bsm" onclick="portTimeFilterStep(0)" title="Все отключения за сегодня, стрелки переключают дни">Сегодня</button>
+            <button class="btn bg bsm" id="btn-time-filter-day" onclick="portTimeFilterStep(0)">Сегодня</button>
             <button class="btn bg bsm" id="btn-time-filter-prev" onclick="portTimeFilterStep(-1)">◀ раньше</button>
             <span id="d-time-filter-label" style="min-width:120px;text-align:center;color:var(--acc)">все</span>
             <button class="btn bg bsm" id="btn-time-filter-next" onclick="portTimeFilterStep(1)">позже ▶</button>

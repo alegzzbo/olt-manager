@@ -55,6 +55,58 @@ test('PORT starts with the latest hour and keeps day and hour boundaries disjoin
   assert.equal(ids().length, ui.port.states.length);
 });
 
+test('PORT skips empty hours and days in both directions and stops at the ends', () => {
+  const {context: ui, element} = diagnostics();
+  element('d-port-filter').value = 'LOS';
+  ui.port.states = [
+    {phase:'LOS', _time:'2026-09-10 01:10:00'},
+    {phase:'DyingGasp', _time:'2026-11-30 12:00:00'},
+    {phase:'LOS', _time:'2026-12-01 10:45:00'},
+    {phase:'LOS', _time:'2026-12-01 10:59:59'},
+    {phase:'LOS', _time:'N/A'},
+    {phase:'LOS', _time:'2026-12-02 00:00:00'},
+  ];
+  ui.diagPortStateFilter();
+  for(const start of [-1, 0]) {
+    ui.portTimeFilterStep(start);
+    assert.equal(ui.port.filtered.length, 2);
+    assert.equal(element('btn-time-filter-next').disabled, true);
+    ui.portTimeFilterStep(-1);
+    assert.deepEqual(Array.from(ui.port.filtered), [ui.port.states[0]]);
+    assert.equal(element('btn-time-filter-prev').disabled, true);
+    assert.equal(element('btn-time-filter-next').disabled, false);
+    ui.portTimeFilterStep(-1);
+    assert.deepEqual(Array.from(ui.port.filtered), [ui.port.states[0]]);
+    ui.portTimeFilterStep(1);
+    assert.deepEqual(Array.from(ui.port.filtered), ui.port.states.slice(2, 4));
+    ui.portTimeFilterClear();
+  }
+});
+
+test('PORT offers the latest populated day when today is empty and adjusts to phase changes', () => {
+  const {context: ui, element} = diagnostics();
+  element('d-port-filter').value = 'all';
+  ui.port.states = [
+    {phase:'LOS', _time:'2026-10-10 11:00:00'},
+    {phase:'DyingGasp', _time:'2026-11-18 00:00:00'},
+    {phase:'OffLine', _time:'N/A'},
+  ];
+  ui.diagPortStateFilter();
+  assert.equal(element('btn-time-filter-day').textContent, 'По дням');
+  ui.portTimeFilterStep(0);
+  assert.equal(element('d-time-filter-label').textContent, '18.11.2026');
+  element('d-port-filter').value = 'LOS';
+  ui.diagPortStateFilter();
+  assert.equal(element('d-time-filter-label').textContent, '10.10.2026');
+  assert.deepEqual(Array.from(ui.port.filtered), [ui.port.states[0]]);
+  assert.equal(element('btn-time-filter-prev').disabled, true);
+  assert.equal(element('btn-time-filter-next').disabled, true);
+  element('d-port-filter').value = 'OffLine';
+  ui.diagPortStateFilter();
+  assert.equal(ui.port.timeFilter, null);
+  assert.deepEqual(Array.from(ui.port.filtered), [ui.port.states[2]]);
+});
+
 test('PORT combines the phase filter with SNMP and Telnet timestamps', async () => {
   const {context: ui, element} = diagnostics();
   element('d-port-filter').value = 'offline_any';
