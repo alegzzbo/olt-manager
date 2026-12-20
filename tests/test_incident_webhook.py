@@ -70,7 +70,46 @@ class AlertmanagerWebhookTests(unittest.TestCase):
             row = fetchone(c, 'SELECT status, close_reason FROM incidents LIMIT 1')
         self.assertEqual(result['skipped'], 0)
         self.assertEqual(row['status'], 'recovered')
-        self.assertEqual(row['close_reason'], 'Alertmanager recovery')
+        self.assertEqual(row['close_reason'], 'Восстановлено по алерту VictoriaLogs')
+
+    def test_explicit_recovery_archives_partial_without_inventing_starts(self):
+        self.cfg.update(vlogs_url='https://logs.invalid')
+        iid = self._stale('OLT', 204, 182)
+        with db_conn() as c:
+            execute(c, "UPDATE incidents SET scope='olt' WHERE id=?", (iid,))
+            execute(c, "INSERT INTO incident_alerts (incident_id,alertname,received_at) "
+                       "VALUES (?,'RadiusMassDisconnectsOlt','2020-01-01 01:00:00')", (iid,))
+        with patch('incidents._emit'), patch('incidents.threading.Thread'):
+            incidents._close_expired_incidents()
+        self.assertTrue(incidents.get_incident(iid)['needs_attention'])
+        self.assertEqual(self._process(self._payload(
+            'GponMassLosiOltRecovered', 'OLT', 'normal', 'wrong-rule'))['skipped'], 1)
+        self.assertEqual(incidents.get_incident(iid)['status'], 'partial')
+        alert = self._payload('RadiusRecoveredOlt', 'OLT', 'normal', 'normal')
+        self.assertEqual(self._process(alert)['recovery_checks'], [iid])
+        self.assertEqual(self._process(alert)['deduplicated'], 1)
+        self.assertFalse(incidents.list_incidents())
+        row, = incidents.list_incidents(True)
+        self.assertEqual((row['status'], row['close_reason'], row['needs_attention']),
+                         ('recovered', 'Восстановлено по алерту VictoriaLogs', 0))
+        self.assertEqual((row['sessions_total'], row['sessions_recovered'], row['pending']), (204, 182, 22))
+        detail = incidents.get_incident(iid, pending_page=1)
+        self.assertEqual({s['login'] for s in detail['sessions']}, {f'user{i}' for i in range(182, 204)})
+
+    def test_recovery_alert_for_one_port_does_not_close_sibling(self):
+        self.cfg.update(vlogs_url='https://logs.invalid')
+        ids = [self._process(self._payload('RadiusMassDisconnects', 'OLT-' + port, 'warning',
+                                           'open-' + port))['created'][0] for port in ('1', '2')]
+        with db_conn() as c:
+            master = execute(c, "INSERT INTO incidents (dedup_key,olt,scope,started_at,last_signal_at) "
+                             "VALUES ('rca','OLT','rca','2020-01-01 01:00:00','2020-01-01 01:00:00')")
+            execute(c, "UPDATE incidents SET status='merged',parent_id=? WHERE id IN (?,?)", (master, *ids))
+        self._process(self._payload('RadiusRecovered', 'OLT-1', 'normal', 'rec-1'))
+        self.assertEqual(incidents.get_incident(ids[0])['status'], 'recovered')
+        self.assertEqual(incidents.get_incident(ids[1])['status'], 'merged')
+        self.assertEqual(incidents.get_incident(master)['status'], 'active')
+        self._process(self._payload('RadiusRecovered', 'OLT-2', 'normal', 'rec-2'))
+        self.assertEqual(incidents.get_incident(master)['close_reason'], 'Восстановлено по алерту VictoriaLogs')
 
     def test_fingerprint_retry_is_idempotent(self):
         payload = self._payload(
@@ -124,7 +163,7 @@ class AlertmanagerWebhookTests(unittest.TestCase):
              patch('incident_vlogs.fetch_sessions', return_value=[]) as fetch:
             incidents.check_recovery(iid)
             incidents._close_expired_incidents()
-            self.assertFalse(incidents._mark_recovered(iid, 'Alertmanager recovery'))
+            self.assertFalse(incidents._mark_recovered(iid))
             row, = incidents.list_incidents()
             self.assertEqual((row['status'], row['needs_attention'], row['pending']), ('partial', 1, 22))
             self.assertFalse(incidents.list_incidents(True))
@@ -134,7 +173,7 @@ class AlertmanagerWebhookTests(unittest.TestCase):
             incidents.check_recovery(iid)
             row, = incidents.list_incidents(True)
             self.assertEqual((row['status'], row['needs_attention'], row['pending']), ('recovered', 0, 0))
-            self.assertEqual(row['close_reason'], 'Восстановлено')
+            self.assertEqual(row['close_reason'], 'Восстановлено OLT Manager')
 
     def test_group_timeout_and_manual_close(self):
         parent = self._stale('OLT', 2, 2)
@@ -145,7 +184,7 @@ class AlertmanagerWebhookTests(unittest.TestCase):
         with patch('incidents._emit'), patch('incidents.threading.Thread'):
             incidents._rollup(parent)
             incidents._close_expired_incidents()
-            self.assertFalse(incidents._mark_recovered(parent, 'Alertmanager recovery'))
+            self.assertFalse(incidents._mark_recovered(parent))
             row, = incidents.list_incidents()
             self.assertEqual((row['id'], row['needs_attention'], row['pending']), (parent, 1, 2))
             self.assertEqual(incidents.get_incident(parent, pending_page=1)['pending_total'], 2)
@@ -154,7 +193,7 @@ class AlertmanagerWebhookTests(unittest.TestCase):
             self.assertEqual(incidents.get_incident(child)['close_reason'], 'проверено')
             self.assertEqual(incidents.get_incident(full)['status'], 'recovered')
             self.assertFalse(incidents.get_incident(parent)['needs_attention'])
-            self.assertFalse(incidents._mark_recovered(parent, 'late'))
+            self.assertFalse(incidents._mark_recovered(parent, by_alert=True))
 
     def test_pending_pages_and_sort(self):
         large = self._stale('OLT1', 2101, 2000)

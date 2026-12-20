@@ -31,6 +31,8 @@ log = logging.getLogger(__name__)
 
 ACTIVE = ('active', 'partial')
 DEDUP = ACTIVE + ('merged',)        # merged = дочерняя авария внутри мастера (Этап 4)
+RECOVERY_LOCAL = 'Восстановлено OLT Manager'
+RECOVERY_ALERT = 'Восстановлено по алерту VictoriaLogs'
 _lock = threading.RLock()           # дополняется cluster_state.dist_lock при нескольких воркерах
 
 
@@ -474,13 +476,14 @@ def _process_webhook_alert(al: dict, payload: dict, c: dict, skip_re, res: dict,
         if not ids:
             res['skipped'] += 1
             return
-        import incident_vlogs as vl
         for iid in ids:
             _record_alert(iid, al, labels, ann, am_status)
-            # With VictoriaLogs, Stop enrichment may still be running. Reconcile
-            # in _post before deciding whether every subscriber is back.
-            if not vl.enabled(c):
-                _mark_recovered(iid, 'Alertmanager recovery')
+            # The matching recovery rule resolves the incident independently
+            # of RADIUS. Only actual Start records may change session counters.
+            if _mark_recovered(iid, by_alert=True):
+                inc = _get(iid)
+                if inc['parent_id']:
+                    _rollup(inc['parent_id'])
             recov.add(iid)
         return
 
@@ -540,22 +543,26 @@ def _insert_alert(c, iid: int, al: dict, labels: dict, ann: dict, am_status: str
              json.dumps(labels, ensure_ascii=False), json.dumps(ann, ensure_ascii=False), _now()))
 
 
-def _mark_recovered(iid: int, reason: str, *, allow_merged: bool = False) -> bool:
-    """A recovery signal must not override outstanding Stop sessions in the group."""
+def _mark_recovered(iid: int, *, by_alert: bool = False) -> bool:
+    """Local reconciliation requires all known Starts. An explicit recovery alert is independent."""
+    reason = RECOVERY_ALERT if by_alert else RECOVERY_LOCAL
     def _tx(c):
         ids = _descendants(c, iid)
         ph = ','.join('?' * len(ids))
         lock = ' FOR UPDATE' if db_type() == 'mariadb' else ''
-        rows = fetchall(c, f'SELECT id,status,sessions_total,sessions_recovered FROM incidents '
+        rows = fetchall(c, f'SELECT id,scope,status,sessions_total,sessions_recovered FROM incidents '
                            f'WHERE id IN ({ph}) ORDER BY id' + lock, tuple(ids))
         root = next((r for r in rows if r['id'] == iid), None)
-        if not root or root['status'] not in (DEDUP if allow_merged else ACTIVE):
+        if not root or root['status'] not in DEDUP:
             return False
-        if any(r['sessions_recovered'] < r['sessions_total'] for r in rows):
+        if root['scope'] == 'rca' and any(r['id'] != iid and r['status'] != 'recovered' for r in rows):
             return False
-        if fetchone(c, f'SELECT id FROM incident_sessions WHERE incident_id IN ({ph}) '
-                       'AND recovered=0 LIMIT 1', tuple(ids)):
-            return False
+        if not by_alert:
+            if any(r['sessions_recovered'] < r['sessions_total'] for r in rows):
+                return False
+            if fetchone(c, f'SELECT id FROM incident_sessions WHERE incident_id IN ({ph}) '
+                           'AND recovered=0 LIMIT 1', tuple(ids)):
+                return False
         execute(c, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
                    "close_reason=?, needs_attention=0 WHERE id=?", (_now(), reason, iid))
         _close_children(c, iid, 'recovered', 'auto', reason)
@@ -566,10 +573,12 @@ def _mark_recovered(iid: int, reason: str, *, allow_merged: bool = False) -> boo
     if inc_now['parent_id']:
         _emit_update(iid)
         return True
-    _emit_update(iid, status='recovered', **_inc_event_meta(inc_now))
-    threading.Thread(target=_send,
-                     args=(f"✅ Авария #{iid} ({_title(inc_now)}) восстановлена",),
-                     daemon=True).start()
+    _emit_update(iid, status='recovered', close_reason=reason, **_inc_event_meta(inc_now))
+    text = f"✅ Авария #{iid} ({_title(inc_now)}) — {reason}"
+    pending = inc_now['sessions_total'] - inc_now['sessions_recovered']
+    if pending > 0:
+        text += f"\nБез подтверждения Start RADIUS: {pending} из {inc_now['sessions_total']}"
+    threading.Thread(target=_send, args=(text,), daemon=True).start()
     return True
 
 
@@ -1160,7 +1169,7 @@ def _apply_recovery_status(iid: int, pct: int) -> None:
     if not inc or inc['status'] not in DEDUP or pct < 0:
         return
     if pct >= 100:
-        _mark_recovered(iid, 'Восстановлено', allow_merged=True)
+        _mark_recovered(iid)
     elif (pct > 0 or inc['sessions_recovered'] > 0) and inc['status'] == 'active':
         _run_tx(lambda cn: execute(cn, "UPDATE incidents SET status='partial' WHERE id=? AND status='active'", (iid,)))
         inc_now = _get(iid) or inc
@@ -1172,7 +1181,7 @@ def _close_children(cn, pid: int, status: str, who: str, reason: str) -> None:
     for k in fetchall(cn, 'SELECT id,sessions_total,sessions_recovered FROM incidents WHERE parent_id=? AND status IN (?,?,?)',
                       (pid, *DEDUP)):
         full = k['sessions_total'] > 0 and k['sessions_recovered'] == k['sessions_total']
-        values = ('recovered', 'auto', 'Восстановлено') if full else (status, who, reason)
+        values = ('recovered', 'auto', RECOVERY_LOCAL) if full and status == 'closed' else (status, who, reason)
         execute(cn, 'UPDATE incidents SET status=?, closed_by=?, close_reason=?, closed_at=?, needs_attention=0 '
                     'WHERE id=?', (*values, _now(), k['id']))
         _close_children(cn, k['id'], status, who, reason)
@@ -1183,7 +1192,18 @@ def _rollup(pid: int) -> None:
     _refresh_master(pid)
     inc = _get(pid)
     while inc:
-        _apply_recovery_status(pid, inc['recovery_pct'])
+        # A synthetic RCA group has no webhook of its own. A recovery for
+        # one port must never resolve an unrelated sibling.
+        by_alert = False
+        if inc['scope'] == 'rca' and inc['status'] in DEDUP:
+            with db_conn() as cn:
+                kids = fetchall(cn, 'SELECT status,close_reason FROM incidents WHERE parent_id=?', (pid,))
+            by_alert = (all(k['status'] == 'recovered' for k in kids)
+                        and any(k['close_reason'] == RECOVERY_ALERT for k in kids))
+        if by_alert:
+            _mark_recovered(pid, by_alert=True)
+        else:
+            _apply_recovery_status(pid, inc['recovery_pct'])
         if not inc['parent_id']:
             break
         pid = inc['parent_id']
@@ -1246,7 +1266,7 @@ def _close_expired_incidents() -> None:
             if not inc or inc['status'] not in DEDUP or inc['needs_attention']:
                 continue
             if inc['sessions_total'] and inc['sessions_recovered'] == inc['sessions_total']:
-                if _mark_recovered(iid, 'Восстановлено', allow_merged=True):
+                if _mark_recovered(iid):
                     if inc['parent_id']:
                         _rollup(inc['parent_id'])
                     continue

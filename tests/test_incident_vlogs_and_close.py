@@ -338,7 +338,7 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         with patch('incidents._emit', side_effect=lambda ev, data: emitted.append((ev, dict(data)))), \
              patch('incidents._send'):
             incidents._notify_new(iid)
-            incidents._mark_recovered(iid, 'Alertmanager recovery')
+            incidents._mark_recovered(iid, by_alert=True)
 
         ev_new, data_new = emitted[0]
         self.assertEqual(ev_new, 'incident_new')
@@ -349,6 +349,7 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         ev_upd, data_upd = emitted[1]
         self.assertEqual(ev_upd, 'incident_update')
         self.assertEqual(data_upd['status'], 'recovered')
+        self.assertEqual(data_upd['close_reason'], 'Восстановлено по алерту VictoriaLogs')
         self.assertEqual(data_upd['olt'], 'OLT_Pokrov')
         self.assertEqual(data_upd['port'], 'gpon-olt_1/2/7')
         self.assertEqual(data_upd['title'], 'OLT_Pokrov gpon-olt_1/2/7')
@@ -416,17 +417,14 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertEqual(rec_res['recovery_checks'], [iid])
 
         mid = incidents.get_incident(iid)
-        self.assertEqual(mid['status'], 'active')
+        self.assertEqual(mid['status'], 'recovered')
         self.assertEqual(mid['olt_reach'], 'down')
-        self.assertEqual(mid['close_reason'], '')
-        self.assertEqual(mid['closed_at'], '')
+        self.assertEqual(mid['close_reason'], 'Восстановлено по алерту VictoriaLogs')
+        self.assertEqual(mid['pending'], 1)
+        orig_closed_at = mid['closed_at']
+        self.assertTrue(orig_closed_at)
         self.assertEqual(mid['sessions'][0]['started_at'], '')
 
-        # A legacy record archived before the last Start can still be reconciled.
-        orig_closed_at = '2026-12-16 12:05:00'
-        with db_conn() as c:
-            execute(c, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
-                       "close_reason='Alertmanager recovery' WHERE id=?", (orig_closed_at, iid))
         start_rows = [stop_rows[0] | {'_time': '2026-12-16T12:05:30Z', 'status': 'Start'}]
         with patch('incidents.cfg', return_value=cfg), \
              patch('olt_driver.get_olt_config', return_value=ocfg), \
@@ -439,7 +437,8 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertEqual(after['status'], 'recovered')
         self.assertEqual(after['closed_at'], orig_closed_at)
         self.assertEqual(after['closed_by'], 'auto')
-        self.assertEqual(after['close_reason'], 'Alertmanager recovery')
+        self.assertEqual(after['close_reason'], mid['close_reason'])
+        self.assertEqual(after['pending'], 0)
         self.assertEqual(after['sessions_recovered'], 1)
         self.assertEqual(after['recovery_pct'], 100)
         self.assertEqual(after['olt_reach'], 'down')

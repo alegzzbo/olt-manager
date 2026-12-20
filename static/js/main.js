@@ -6837,20 +6837,23 @@ async function _incStatusNotify(d){
   const rec = d.status === 'recovered';
   const head = 'Авария #' + d.id + (rec ? ' восстановлена' : ' восстанавливается') + (target ? ' — ' + target : '');
   const lines = [head];
+  if(rec && info.close_reason) lines.push(info.close_reason);
   if(Number(info.sessions_total) > 0) {
     const pct = Number(info.recovery_pct);
     const pctTxt = Number.isFinite(pct) && pct >= 0 ? ` (${pct}%)` : '';
     lines.push(`Сессии: ${info.sessions_recovered || 0}/${info.sessions_total}${pctTxt}`);
+    const pending = info.sessions_total - (info.sessions_recovered || 0);
+    if(rec && pending > 0) lines.push(`Без подтверждения Start RADIUS: ${pending}`);
   }
   if(info.cause_note) lines.push(info.cause_note);
   toast(lines.join('\n'), rec ? 'ok' : 'warn', 12000, '', {
     wide: true,
     title: 'Нажмите чтобы открыть аварию',
-    onClick: () => _incOpenFromToast(d.id),
+    onClick: () => _incOpenFromToast(d.id, rec),
   });
   if(_incNotifyOn()) _bn((rec ? '✅ ' : '🟡 ') + head, lines.slice(1).join('\n') || target, {
     tag: 'incident-'+d.id+'-'+d.status,
-    onclick: () => _incOpenFromToast(d.id),
+    onclick: () => _incOpenFromToast(d.id, rec),
   });
 }
 
