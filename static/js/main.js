@@ -4136,9 +4136,11 @@ function _cpTextFallback(text){
   const ta=document.createElement('textarea');
   ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
   document.body.appendChild(ta);ta.focus();ta.select();
-  try{document.execCommand('copy');toast('Скопировано','ok');}
-  catch(e){toast('Ошибка копирования — скопируйте вручную','warn');}
+  let copied = false;
+  try { copied = document.execCommand('copy'); } catch {}
   document.body.removeChild(ta);
+  if(copied) toast('Скопировано','ok');
+  else toast('Ошибка копирования — скопируйте вручную','warn');
 }
 
 function fmtBytes(b){
@@ -7087,36 +7089,75 @@ async function incDiag(id){
     location.href = location.pathname + '?' + p;
   } catch(e) { toast(e.message || 'Ошибка','err'); }
 }
+function _incOutageDuration(s) {
+  if(!s.recovered || !s.stopped_at || !s.started_at) return '';
+  // Both timestamps use the server's wall clock. Ignore the browser's time zone.
+  const timestamp = value => {
+    const iso = value.replace(' ', 'T') + '.000Z';
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) && new Date(ms).toISOString() === iso ? ms : NaN;
+  };
+  const seconds = (timestamp(s.started_at) - timestamp(s.stopped_at)) / 1000;
+  if(!Number.isFinite(seconds) || seconds < 0) return '';
+  const days = Math.floor(seconds / 86400);
+  const clock = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(n => String(n).padStart(2, '0')).join(':');
+  return days ? `${days} дн. ${clock}` : clock;
+}
+
+function incCopySession(index) {
+  const s = _incCurr?.sessions?.[index];
+  if(!s) return;
+  const restored = s.recovered ? (s.started_at || 'время неизвестно') : 'не подтверждено (нет Start RADIUS)';
+  cpText([
+    s.login ? `Логин: ${s.login}` : `MAC: ${s.mac || 'нет данных'}`,
+    `Отключение: ${s.stopped_at || 'время неизвестно'}`,
+    `Восстановление: ${restored}`,
+    `Длительность перерыва: ${_incOutageDuration(s) || 'неизвестна'}`,
+    `Причина отключения (RADIUS): ${s.cause || 'не указана'}`,
+  ].join('\n'));
+}
+
 function _incRenderSessions() {
   const wrap = document.getElementById('inc-sess-tables');
   if(!wrap || !_incCurr) return;
   const sess = _incCurr.sessions || [];
   const q = (document.getElementById('inc-sess-filter')?.value || '').trim().toLowerCase();
-  const filtered = q
-    ? sess.filter(x => [x.login, x.mac, x.onu, x.port, x.cause, x.stopped_at, x.started_at]
-        .some(v => String(v || '').toLowerCase().includes(q)))
-    : sess;
+  // Keep the original session index after filtering and splitting by recovery.
+  const off = [], on = [];
+  sess.forEach((x, index) => {
+    if(q && ![x.login, x.mac, x.onu, x.port, x.cause, x.stopped_at, x.started_at]
+        .some(v => String(v || '').toLowerCase().includes(q))) return;
+    (x.recovered ? on : off).push(index);
+  });
+  const count = off.length + on.length;
   const cntEl = document.getElementById('inc-sess-count');
   if(cntEl) {
-    cntEl.textContent = q ? `Показано ${filtered.length} из ${sess.length}` : `Всего: ${sess.length}`;
+    cntEl.textContent = q ? `Показано ${count} из ${sess.length}` : `Всего: ${sess.length}`;
   }
-  const off = filtered.filter(x => !x.recovered);
-  const on = filtered.filter(x => x.recovered);
-  const row = x => {
+  const row = index => {
+    const x = sess[index];
     const main = x.login || x.mac || '';
     const mainHtml = main ? _brasLink(main, main) : '—';
     const macHtml = (x.login && x.mac)
       ? ` ${_brasLink(x.mac, x.mac, 'font-size:10px;color:var(--txt3)')}`
       : '';
-    return `<tr><td>${mainHtml}${macHtml}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td><td>${E(x.stopped_at)}</td><td>${E(x.started_at||'')}</td></tr>`;
+    return `<tr><td>${mainHtml}${macHtml}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td>
+      <td>${E(x.stopped_at || '—')}</td><td>${E(x.recovered && x.started_at || '—')}</td>
+      <td>${_incOutageDuration(x) || '—'}</td>
+      <td><button type="button" class="btn bg bsm" onclick="incCopySession(${index})"
+        title="Скопировать данные об отключении абонента ${E(main)}">📋 Копировать</button></td></tr>`;
   };
-  if(!filtered.length) {
+  if(!count) {
     wrap.innerHTML = `<div style="margin-top:8px;font-size:11px;color:var(--txt3)">По фильтру «${E(q)}» абоненты не найдены</div>`;
     return;
   }
-  wrap.innerHTML =
-    (off.length ? `<div class="ct" style="margin-top:12px">Нет подтверждения Start RADIUS (${off.length})</div><div class="tw" style="max-height:260px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th></th></tr></thead><tbody>${off.map(row).join('')}</tbody></table></div>` : '') +
-    (on.length ? `<div class="ct" style="margin-top:12px">Восстановились (${on.length})</div><div class="tw" style="max-height:200px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>Поднялся</th></tr></thead><tbody>${on.map(row).join('')}</tbody></table></div>` : '');
+  const table = (indices, title, height) => indices.length ? `
+    <div class="ct" style="margin-top:12px">${title} (${indices.length})</div>
+    <div class="tw" style="max-height:${height}px;overflow:auto"><table><thead><tr>
+      <th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>Поднялся</th><th>Перерыв</th><th></th>
+    </tr></thead><tbody>${indices.map(row).join('')}</tbody></table></div>` : '';
+  wrap.innerHTML = table(off, 'Нет подтверждения Start RADIUS', 260) + table(on, 'Восстановились', 200);
 }
 
 function _incCardHtml(i, prevFilter = ''){
