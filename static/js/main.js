@@ -6877,6 +6877,26 @@ function _incBadges(i){
   let h = '';
   if(i.cause_tag) h += `<span class="badge berr2">${E(_INC_TAG[i.cause_tag]||i.cause_tag)}</span> `;
   if(i.olt_reach === 'down') h += '<span class="badge berr2">узел недоступен</span> ';
+  if(!h) {
+    const tip = i.cause_note ? ` title="${E(i.cause_note)}"` : '';
+    const causes = Object.entries(i.cause?.causes || {});
+    if(i.olt_reach === 'unknown_olt')
+      h += `<span class="badge bwarn2"${tip}>⚠️ OLT нет в настройках</span> `;
+    else if(i.olt_reach === 'unknown_service')
+      h += `<span class="badge bwarn2"${tip}>⚠️ Ошибка проверки OLT</span> `;
+    else if(i.cause && i.cause.total > 0 && i.cause.mass === 'Unknown')
+      h += `<span class="badge"${tip}>❓ SNMP: Unknown (${i.cause.total})</span> `;
+    else if(causes.length) {
+      const top = causes.slice(0, 2).map(([k, v]) => `${k}: ${v}`).join(', ');
+      h += `<span class="badge bwarn2"${tip}>🔀 ${E(top)}${causes.length > 2 ? '…' : ''}</span> `;
+    } else if(i.terminate && Object.keys(i.terminate).length) {
+      const topT = Object.entries(i.terminate).slice(0, 2).map(([k, v]) => `${k}: ${v}`).join(', ');
+      h += `<span class="badge"${tip}>RADIUS: ${E(topT)}</span> `;
+    } else if(i.olt_reach === 'up' && i.cause && i.cause.total === 0)
+      h += '<span class="badge" title="OLT отвечает; массового ухода ONU в офлайн на GPON по SNMP и syslog не зафиксировано (возможен сброс PPPoE/BRAS или короткий разрыв до опроса)">🟢 OLT в сети · нет офлайна ONU</span> ';
+    else if(i.scope === 'switch' && i.olt_reach === 'up')
+      h += '<span class="badge">🟢 Коммутатор в сети</span> ';
+  }
   return h || '—';
 }
 function _incRecovery(i){
@@ -6997,7 +7017,7 @@ function _incCardHtml(i, prevFilter = ''){
     <div style="font-size:12px;line-height:1.8">
       ${_INC_ST[i.status]||E(i.status)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
       ${i.recovery_pct>=0 ? `Восстановление: <b>${i.recovery_pct}%</b> (${i.sessions_recovered} из ${i.sessions_total} сессий)<br>` : ''}
-      ${i.cause_note ? '<b style="color:var(--err)">'+E(i.cause_note)+'</b><br>' : ''}
+      ${i.cause_note ? `<b style="color:var(--${(i.cause_tag || i.olt_reach === 'down' || i.olt_reach === 'unknown_service') ? 'err' : 'warn'})">${E(i.cause_note)}</b><br>` : ''}
       ${i.olt_reach ? 'Доступность узла: <b>'+E({up:'в сети',down:'НЕ ОТВЕЧАЕТ',unknown_olt:'OLT нет в настройках'}[i.olt_reach]||i.olt_reach)+'</b><br>' : ''}
       ${snmp ? 'Причины отключения ONU (SNMP): '+E(snmp)+'<br>' : ''}
       ${term ? 'Acct-Terminate-Cause: '+E(term)+'<br>' : ''}

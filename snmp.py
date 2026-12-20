@@ -1370,12 +1370,18 @@ async def get_port_offline_info_snmp(host: str, community: str,
                     break
                 lead = int(oid[len(base_t) + 1:].split('.')[0])
                 results[lead] = {'time': _parse_snmp_time(val), 'cause': ''}
-            base_c = f"{P['offline_cause']}.{port_ifindex}"
-            async for oid, val in s.getbulk(base_c):
-                if not oid.startswith(base_c + '.'):
-                    break
-                lead = int(oid[len(base_c) + 1:].split('.')[0])
-                results.setdefault(lead, {'time': '', 'cause': ''})['cause'] = _cause_name(val)
+        base_c = f"{P['offline_cause']}.{port_ifindex}"
+        for attempt in range(2):
+            try:
+                async with _session(host, community, max(timeout, 4.0)) as s:
+                    async for oid, val in s.getbulk(base_c):
+                        if not oid.startswith(base_c + '.'):
+                            break
+                        lead = int(oid[len(base_c) + 1:].split('.')[0])
+                        results.setdefault(lead, {'time': '', 'cause': ''})['cause'] = _cause_name(val)
+                break
+            except Exception as exc:
+                log.warning(f'get_port_offline_info_snmp cause {host} {olt_port} (try {attempt + 1}): {exc}')
     except Exception as e:
         log.warning(f'get_port_offline_info_snmp {host} {olt_port}: {e}')
     return results
@@ -1410,15 +1416,24 @@ async def get_olt_offline_info_snmp(host: str, community: str, timeout: float = 
     results: dict = {}
     try:
         P = await _profile(host, community, timeout)
-        async with _session(host, community, timeout) as s:
-            for base, field in ((P['last_offline'], 'time'), (P['offline_cause'], 'cause')):
-                pref = base + '.'
-                async for oid, val in s.getbulk(base):
-                    if not oid.startswith(pref):
-                        break
-                    port_oid, _, lead = oid[len(pref):].rpartition('.')
-                    v = _parse_snmp_time(val) if field == 'time' else _cause_name(val)
-                    results.setdefault((port_oid, lead), {'time': '', 'cause': ''})[field] = v
+        for base, field in ((P['last_offline'], 'time'), (P['offline_cause'], 'cause')):
+            pref = base + '.'
+            attempts = 2 if field == 'cause' else 1
+            for attempt in range(attempts):
+                try:
+                    async with _session(host, community, max(timeout, 5.0)) as s:
+                        async for oid, val in s.getbulk(base):
+                            if not oid.startswith(pref):
+                                break
+                            port_oid, _, lead = oid[len(pref):].rpartition('.')
+                            v = _parse_snmp_time(val) if field == 'time' else _cause_name(val)
+                            results.setdefault((port_oid, lead), {'time': '', 'cause': ''})[field] = v
+                    break
+                except Exception as exc:
+                    if field == 'cause':
+                        log.warning(f'get_olt_offline_info_snmp cause {host} (try {attempt + 1}): {exc}')
+                    else:
+                        raise
     except Exception as e:
         log.warning(f'get_olt_offline_info_snmp {host}: {e}')
     return results

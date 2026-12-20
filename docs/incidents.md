@@ -37,10 +37,14 @@ Legacy-режим по `Agent-Circuit-Id` (`"Acct-Status-Type":="Stop" "Agent-Ci
 API: `POST /select/logsql/query` (`query`, `start`, `end`, `limit`, базовые учётные данные при заданных `vlogs_user`/`vlogs_password`).
 
 ## Статусы, закрытие, уведомления и фоновый воркер
-- `active` → `partial` (часть сессий поднялась) → `recovered` (`≥ recovery_full_pct`, авто).
+- `active` → `partial` (часть сессий поднялась) → `recovered`.
+- Причины автозакрытия (`closed_by='auto'`):
+  - `Восстановлено (auto)` — внутренняя сверка с VictoriaLogs (`check_recovery`) увидела восстановление `Start`-сессий у `≥ recovery_full_pct` (по умолчанию 100%) отключившихся абонентов.
+  - `Alertmanager recovery (auto)` — Alertmanager прислал вебхук с `severity: normal` (`RadiusRecovered`, `RadiusRecoveredOlt`, `GponMassLosiRecovered`, `GponMassLosiOltRecovered`), независимо от того, успели ли все RADIUS `Start` прийти в VictoriaLogs.
+  - `Истёк timeout Alertmanager (auto)` — время жизни алерта (`timeout`) истекло без новых сигналов и без восстановления.
 - `closed` — вручную через UI (`POST /api/incidents/<id>/close` с необязательным `reason`; причина и автор сохраняются в `close_reason`/`closed_by` и показываются в карточке и в таблице **Архив**) либо автоматически по истечении `timeout` Alertmanager.
 - `merged` — авария внутри мастера (RCA), закрывается вместе с ним.
-- Теги причины: `olt_unreachable`, `mass_dying_gasp`, `mass_los`, `power_outage`, `switch_down`, `uplink_down`, `olt_ports`.
+- Теги причины: `olt_unreachable`, `mass_dying_gasp`, `mass_los`, `power_outage`, `switch_down`, `uplink_down`, `olt_ports`. Смешанная потеря оптики (`LOS` + `LOSi` в сумме ≥ порога) также распознаётся как `mass_los`. Если тега массовой PON-причины нет (неизвестная OLT, смешанные/Unknown причины SNMP ниже порога, сброс сессий без офлайна ONU на GPON), в таблице показывается поясняющий статус.
 - В карточке аварии поддерживаются фильтр абонентов (по логину, MAC, ONU и порту) и переход в **BRAS** по клику на логин/MAC.
 - Уведомления на странице (`incident_new` / `incident_update`) содержат OLT/порт/объект, число Stop и прогресс восстановления; клик по уведомлению открывает вкладку **Аварии** и нужную карточку.
 - Фоновый цикл сверки (`start_background()` в `incidents.py`) запускается только в процессе-владельце соединений (`olt-connection.service` при `OLT_CONNECTION_OWNER=service`). Записи в `incident_sessions`/`incident_logs`/`incidents` защищены от гонок `INSERT IGNORE`/`INSERT OR IGNORE` (с детерминированной сортировкой) и повтором транзакции при MariaDB deadlock `1213`.

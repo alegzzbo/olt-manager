@@ -366,3 +366,158 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertEqual(after['sessions'][0]['recovered'], 1)
         self.assertTrue(after['sessions'][0]['started_at'])
         self.assertTrue(mock_emit.called)
+
+    def test_cause_detection_combined_los_gpon_alert_mixed_and_fast_recovery(self):
+        cfg = dict(incidents.DEFAULTS, notify_delay_sec=0)
+        # 1) Combined LOS + LOSi above mass_ratio sets mass_los
+        with patch('incidents.cfg', return_value=cfg), patch('incidents.threading.Thread'):
+            r1 = incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {'alertname': 'RadiusMassDisconnectsOlt', 'severity': 'critical',
+                               'instance': 'OLT_Pokrov', 'service': 'radius'},
+                    'annotations': {}, 'fingerprint': 'fp-comb-los',
+                }]
+            })
+        iid1 = r1['created'][0]
+        mixed_los = {'total': 138, 'causes': {'LOSi': 71, 'LOS': 38, 'DyingGasp': 29}, 'mass': '', 'ratio': 0.51}
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('olt_driver.get_olt_config', return_value={'name': 'OLT_Pokrov', 'host': '10.21.108.2', 'community': 'pub', 'vendor': 'zte'}), \
+             patch('incidents.host_alive', return_value=True), \
+             patch('incidents._snmp_summary', return_value=mixed_los):
+            incidents.enrich(iid1, force=True)
+        d1 = incidents.get_incident(iid1)
+        self.assertEqual(d1['cause_tag'], 'mass_los')
+        self.assertIn('109 из 138', d1['cause_note'])
+
+        # 2) GponMassLosi alert fallback when SNMP returns 0 after quick recovery
+        with patch('incidents.cfg', return_value=cfg), patch('incidents.threading.Thread'):
+            r2 = incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {'alertname': 'GponMassLosiOlt', 'severity': 'critical',
+                               'instance': 'OLT_Horosino', 'service': 'gpon'},
+                    'annotations': {}, 'fingerprint': 'fp-gpon-alert',
+                }]
+            })
+        iid2 = r2['created'][0]
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('olt_driver.get_olt_config', return_value={'name': 'OLT_Horosino', 'host': '10.5.0.10', 'community': 'pub', 'vendor': 'zte'}), \
+             patch('incidents.host_alive', return_value=True), \
+             patch('incidents._snmp_summary', return_value={'total': 0, 'causes': {}, 'mass': '', 'ratio': 0.0}):
+            incidents.enrich(iid2, force=True)
+        d2 = incidents.get_incident(iid2)
+        self.assertEqual(d2['cause_tag'], 'mass_los')
+        self.assertIn('GponMassLosi', d2['cause_note'])
+
+        # 3) Fast-recovered incident (recovered before initial enrich) still runs initial OLT/SNMP enrichment
+        with patch('incidents.cfg', return_value=cfg), patch('incidents.threading.Thread'):
+            r3 = incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {'alertname': 'RadiusMassDisconnects', 'severity': 'warning',
+                               'instance': 'OLT_Pokrov-1/2/1', 'service': 'radius'},
+                    'annotations': {}, 'fingerprint': 'fp-fast-fire',
+                }]
+            })
+            iid3 = r3['created'][0]
+            incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {'alertname': 'RadiusRecovered', 'severity': 'normal',
+                               'instance': 'OLT_Pokrov-1/2/1', 'service': 'radius'},
+                    'annotations': {}, 'fingerprint': 'fp-fast-rec',
+                }]
+            })
+        dg_snmp = {'total': 10, 'causes': {'DyingGasp': 10}, 'mass': 'DyingGasp', 'ratio': 1.0}
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('olt_driver.get_olt_config', return_value={'name': 'OLT_Pokrov', 'host': '10.21.108.2', 'community': 'pub', 'vendor': 'zte'}), \
+             patch('incidents.host_alive', return_value=True), \
+             patch('incidents._snmp_summary', return_value=dg_snmp):
+            incidents.enrich(iid3, force=True, allow_recovered=True)
+        d3 = incidents.get_incident(iid3)
+        self.assertEqual(d3['status'], 'recovered')
+        self.assertEqual(d3['olt_reach'], 'up')
+        self.assertEqual(d3['cause_tag'], 'mass_dying_gasp')
+
+        # 4) Mixed / Unknown SNMP below mass threshold populates clear cause_note without fake cause_tag
+        with patch('incidents.cfg', return_value=cfg), patch('incidents.threading.Thread'):
+            r_mix = incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {'alertname': 'RadiusMassDisconnectsOlt', 'severity': 'critical',
+                               'instance': 'OLT_SNT_Sokol', 'service': 'radius'},
+                    'annotations': {}, 'fingerprint': 'fp-mixed',
+                }]
+            })
+        iid_mix = r_mix['created'][0]
+        mixed = {'total': 39, 'causes': {'LOS': 19, 'DyingGasp': 19, 'LOSi': 1}, 'mass': '', 'ratio': 0.49}
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('olt_driver.get_olt_config', return_value={'name': 'OLT_SNT_Sokol', 'host': '10.21.105.6', 'community': 'pub', 'vendor': 'zte'}), \
+             patch('incidents.host_alive', return_value=True), \
+             patch('incidents._snmp_summary', return_value=mixed):
+            incidents.enrich(iid_mix, force=True)
+        d_mix = incidents.get_incident(iid_mix)
+        self.assertEqual(d_mix['cause_tag'], '')
+        self.assertIn('LOS: 19', d_mix['cause_note'])
+        self.assertIn('DyingGasp: 19', d_mix['cause_note'])
+
+        # 5) Service-owned OltRpcBadRequest must not falsely blame Connection Service availability
+        from olt_rpc.adapter import OltRpcBadRequest
+        with patch.dict(os.environ, {'OLT_RPC_TOKEN': 't' * 32}), \
+             patch('incidents.cfg', return_value=cfg), \
+             patch('olt_service.ownership.flask_owns_olt_connections', return_value=False), \
+             patch('olt_driver.get_olt_config', side_effect=ValueError('missing')), \
+             patch('olt_rpc.adapter.OltReadOnlyRpcAdapter.incidents_olt_enrichment',
+                   side_effect=OltRpcBadRequest('bad port')):
+            with patch('incidents.threading.Thread'):
+                r4 = incidents.process_webhook({
+                    'alerts': [{
+                        'status': 'firing',
+                        'labels': {'alertname': 'RadiusMassDisconnects', 'severity': 'warning',
+                                   'instance': 'OLT_BDCM-epon0/2', 'service': 'radius'},
+                        'annotations': {}, 'fingerprint': 'fp-bad-req',
+                    }]
+                })
+            iid4 = r4['created'][0]
+            incidents.enrich(iid4, force=True)
+        d4 = incidents.get_incident(iid4)
+        self.assertNotEqual(d4['olt_reach'], 'unknown_service')
+        self.assertNotIn('Connection Service недоступен', d4['cause_note'])
+        self.assertIn('Connection Service (параметры)', d4['enrich_error'])
+
+        # 6) SNMP get_port_offline_info_snmp retries offline_cause walk on transient error
+        import asyncio
+        import snmp
+        class FakeSess:
+            calls = {'cause': 0}
+            def __init__(self, prefix_behavior):
+                self._b = prefix_behavior
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+            async def getbulk(self, base):
+                if base.startswith(snmp._ZTE_GPON_ONU_LAST_OFFLINE):
+                    yield f"{base}.1", "2026-12-17 01:00:00"
+                    return
+                FakeSess.calls['cause'] += 1
+                if FakeSess.calls['cause'] == 1:
+                    raise TimeoutError("transient timeout")
+                yield f"{base}.1", 9  # DyingGasp
+
+        async def _fake_profile(*_a):
+            return snmp._ZTE_PROFILES['c300']
+
+        with patch('snmp._profile', side_effect=_fake_profile), \
+             patch('snmp.zte_onu_iface_to_oid', return_value=268500992), \
+             patch('snmp._session', side_effect=lambda *a, **kw: FakeSess(a)):
+            res_snmp = asyncio.run(snmp.get_port_offline_info_snmp('192.0.2.10', 'pub', 'gpon-olt_1/1/1', 2.0))
+        self.assertEqual(res_snmp, {1: {'time': '2026-12-17 01:00:00', 'cause': 'DyingGasp'}})
+
+        # 7) UI badges show explanatory statuses for non-PON-mass cases
+        with open(os.path.join(_ROOT, 'static', 'js', 'main.js'), encoding='utf-8') as f:
+            js = f.read()
+        self.assertIn('OLT нет в настройках', js)
+        self.assertIn('SNMP: Unknown', js)
+        self.assertIn('нет офлайна ONU', js)
