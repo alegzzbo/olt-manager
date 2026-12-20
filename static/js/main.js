@@ -2069,24 +2069,30 @@ function _filterPortTimes(states) {
     groups.get(start).push(s);
   }
 
-  show('d-time-filter-wrap', groups.size > 0);
-  if(!groups.size) {
+  const prev = document.getElementById('btn-time-filter-prev');
+  const next = document.getElementById('btn-time-filter-next');
+  const label = document.getElementById('d-time-filter-label');
+  const canNavigate = groups.size > 0 && !!(prev && next && label);
+  show('d-time-filter-wrap', canNavigate);
+  if(!canNavigate) {
     PORT.timeFilter = null;
     return states;
   }
   const starts = [...groups.keys()].sort((a, b) => a - b);
-  const latest = starts[starts.length - 1];
-  const today = latest >= now.setHours(0, 0, 0, 0);
-  const dayBtn = document.getElementById('btn-time-filter-day');
-  dayBtn.textContent = today ? 'Сегодня' : 'По дням';
-  dayBtn.title = today ? 'Отключения за сегодня' : 'Последний день с отключениями';
+  // A cached template may have the day button without its ID, or no day button yet.
+  const dayBtn = document.getElementById('btn-time-filter-day') ||
+    document.querySelector('#d-time-filter-wrap button[onclick="portTimeFilterStep(0)"]');
+  if(dayBtn) {
+    const today = starts[starts.length - 1] >= now.setHours(0, 0, 0, 0);
+    dayBtn.textContent = today ? 'Сегодня' : 'По дням';
+    dayBtn.title = today ? 'Отключения за сегодня' : 'Последний день с отключениями';
+  }
 
   const index = filter ? starts.indexOf(filter.start) : -1;
   const selected = index < 0 ? starts.length - 1 : index;
-  document.getElementById('btn-time-filter-prev').disabled = !!filter && selected === 0;
-  document.getElementById('btn-time-filter-next').disabled = selected === starts.length - 1;
+  prev.disabled = !!filter && selected === 0;
+  next.disabled = selected === starts.length - 1;
   show('btn-time-filter-clear', !!filter);
-  const label = document.getElementById('d-time-filter-label');
   if(!filter) {
     label.textContent = 'все';
     return states;

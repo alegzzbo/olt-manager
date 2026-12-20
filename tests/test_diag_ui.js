@@ -5,10 +5,13 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 
 const script = fs.readFileSync(require.resolve('../static/js/main.js'), 'utf8');
+const template = fs.readFileSync(require.resolve('../templates/index.html'), 'utf8');
 
-function diagnostics() {
+function diagnostics(html = template) {
+  const ids = new Set(Array.from(html.matchAll(/\sid="([^"]+)"/g), m => m[1]));
   const elements = new Map();
   function element(id) {
+    if(!ids.has(id)) return null;
     if(!elements.has(id)) elements.set(id, {
       value: '', textContent: '', classList: {add() {}, remove() {}, toggle() {}},
     });
@@ -105,6 +108,41 @@ test('PORT offers the latest populated day when today is empty and adjusts to ph
   ui.diagPortStateFilter();
   assert.equal(ui.port.timeFilter, null);
   assert.deepEqual(Array.from(ui.port.filtered), [ui.port.states[2]]);
+});
+
+test('PORT renders the time response with older or incomplete filter markup', async () => {
+  for(const html of [
+    template.replace('id="btn-time-filter-day"', ''),
+    template.replace(/id="(?:btn-time-filter-[^"]+|d-time-filter-label)"/g, ''),
+  ]) {
+    const {context: ui, element} = diagnostics(html);
+    assert.equal(element('btn-time-filter-day'), null);
+    element('d-port-filter').value = 'all';
+    element('d-olt').value = 'OLT';
+    element('d-onu').value = '1/1/1';
+    ui.port.states = [{idx:'1/1/1:1', phase:'LOS'}, {idx:'1/1/1:2', phase:'working'}];
+    const requests = [], errors = [];
+    ui.toast = (msg, type) => { if(type === 'err') errors.push(msg); };
+    ui.fetch = async (path, opts) => {
+      requests.push([opts.method, path, JSON.parse(opts.body)]);
+      return {
+        ok:true, headers:{get: () => 'application/json'},
+        json: async () => ({times:{'1/1/1:1':{time:'2026-12-01 09:12:34', cause:'LOS'}}}),
+      };
+    };
+    ui.diagPortStateFilter();
+    await ui.diagPortStateTime();
+    assert.deepEqual(requests, [['POST', '/api/diag/port_state_time', {
+      olt:'OLT', onu_addr:'gpon-onu_1/1/1:1', idx_list:['1/1/1:1'],
+    }]]);
+    assert.deepEqual(errors, []);
+    assert.match(element('d-port-state-tbody').innerHTML, /2026-12-01 09:12:34/);
+    assert.equal(element('btn-port-time').disabled, false);
+    if(element('btn-time-filter-prev')) {
+      ui.portTimeFilterStep(-1);
+      assert.match(element('d-time-filter-label').textContent, /09:00–10:00/);
+    }
+  }
 });
 
 test('PORT combines the phase filter with SNMP and Telnet timestamps', async () => {
