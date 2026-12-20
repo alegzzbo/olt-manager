@@ -101,6 +101,28 @@ def _port_signals_sync(olt_name: str, olt_port: str) -> dict:
             "source": "telnet"}
 
 
+def read_port_admin(olt_name: str, olt_port: str) -> dict:
+    """Shared by the local owner and the Connection Service worker."""
+    from olt_driver import get_olt_config
+    from olt_service.singleflight import read_once
+    from snmp import get_c320_port_admin
+
+    cfg = get_olt_config(olt_name)
+    if cfg.get("vendor", "zte") != "zte":
+        return {"supported": False}
+    community = cfg.get("community")
+    if not community:
+        raise ValueError("SNMP community не настроен для этой OLT")
+    host = cfg["host"]
+    return read_once(("snmp", "port_admin", host, community, olt_port),
+                     lambda: asyncio.run(get_c320_port_admin(host, community, olt_port)))
+
+
+async def port_admin(params: dict) -> dict:
+    olt, port = _validate(params)
+    return await asyncio.to_thread(read_port_admin, olt, port)
+
+
 async def port_state(params: dict) -> dict:
     olt, port = _validate(params)
     return await asyncio.to_thread(_port_state_sync, olt, port)

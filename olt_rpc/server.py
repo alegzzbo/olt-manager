@@ -24,7 +24,7 @@ ALLOWED_METHODS = frozenset({
     "onu.migrate.start", "onu.migrate.status",
     "manager.status", "diagnostics.telnet_stats", "olt.pool.close",
     "events.poll",
-    "diagnostics.eth", "diagnostics.state_all", "diagnostics.port_state",
+    "diagnostics.eth", "diagnostics.state_all", "diagnostics.port_state", "diagnostics.port_admin",
     "diagnostics.port_signals", "diagnostics.olt_ports", "diagnostics.port_state_time",
     "diagnostics.olt_state_time", "diagnostics.onu_interface",
     "diagnostics.port_interface", "diagnostics.search_by_sn",

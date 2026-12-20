@@ -6,6 +6,7 @@ Key OLT OIDs (standard + ZTE-specific):
   sysUpTime       1.3.6.1.2.1.1.3.0
   sysName         1.3.6.1.2.1.1.5.0
   ifDescr         1.3.6.1.2.1.2.2.1.2.<ifIndex>
+  ifAdminStatus   1.3.6.1.2.1.2.2.1.7.<ifIndex>   1=no shutdown 2=shutdown
   ifOperStatus    1.3.6.1.2.1.2.2.1.8.<ifIndex>   1=up 2=down
   ifInOctets      1.3.6.1.2.1.2.2.1.10.<ifIndex>
   ifOutOctets     1.3.6.1.2.1.2.2.1.16.<ifIndex>
@@ -33,6 +34,7 @@ OID_SYS_LOCATION     = '1.3.6.1.2.1.1.6.0'
 
 OID_IF_TABLE         = '1.3.6.1.2.1.2.2.1'
 OID_IF_DESCR         = '1.3.6.1.2.1.2.2.1.2'
+OID_IF_ADMIN_STATUS  = '1.3.6.1.2.1.2.2.1.7'
 OID_IF_OPER_STATUS   = '1.3.6.1.2.1.2.2.1.8'
 OID_IF_IN_OCTETS     = '1.3.6.1.2.1.2.2.1.10'
 OID_IF_OUT_OCTETS    = '1.3.6.1.2.1.2.2.1.16'
@@ -115,6 +117,53 @@ async def get_gpon_ports(host: str, community: str, timeout: float = 8.0) -> lis
 def get_gpon_ports_sync(host: str, community: str, timeout: float = 8.0) -> list[dict]:
     """Synchronous wrapper for get_gpon_ports()."""
     return asyncio.run(get_gpon_ports(host, community, timeout=timeout))
+
+
+async def _c320_port_index(session, olt_port: str) -> int | None:
+    """Resolve the actual IF-MIB index, independently of private ONU tables."""
+    shelf, slot, port, _ = _parse_port(olt_port)
+    if min(shelf, slot, port) < 1:
+        return None
+    names = {f'{prefix}{shelf}/{slot}/{port}' for prefix in ('gpon-olt_', 'gpon_', 'gpon_olt-')}
+
+    def matches(value):
+        if isinstance(value, bytes):
+            value = value.decode('ascii', errors='replace')
+        return str(value).strip().lower() in names
+
+    # C320 IF-MIB can number slots and ports from zero. Never trust a
+    # calculated index unless the device confirms the physical port name.
+    candidates = (_encode_c300(shelf, slot - 1, port - 1), _encode_c300(shelf, slot, port),
+                  _encode_c600(shelf, slot, port))
+    columns = (OID_IF_DESCR, OID_IF_NAME)
+    probes = {f'{base}.{idx}': idx for idx in candidates for base in columns}
+    try:
+        values = await session.get_many(list(probes))
+    except Exception:
+        values = {}  # Some agents reject GETs containing nonexistent indices.
+    for oid, idx in probes.items():
+        if matches(values.get(oid)):
+            return idx
+    for base in columns:
+        async for oid, value in session.getbulk(base):
+            if oid.startswith(base + '.') and matches(value):
+                return int(oid.rsplit('.', 1)[1])
+    return None
+
+
+async def get_c320_port_admin(host: str, community: str, olt_port: str) -> dict:
+    """Read only the administrative state of a confirmed C320 GPON interface."""
+    async with asyncio.timeout(6), _session(host, community, timeout=2.0) as session:
+        descr = await session.get(OID_SYS_DESCR)
+        if isinstance(descr, bytes):
+            descr = descr.decode('ascii', errors='replace')
+        if not re.search(r'(?<![A-Z0-9])C320(?![A-Z0-9])', str(descr), re.I):
+            return {'supported': False}
+        idx = await _c320_port_index(session, olt_port)
+        if idx is None:
+            return {'if_admin_status': None, 'ifindex': None}
+        value = await session.get(f'{OID_IF_ADMIN_STATUS}.{idx}')
+        return {'if_admin_status': value if value in (1, 2) else None, 'ifindex': idx}
 
 
 async def get_interfaces_with_traffic(host: str, community: str,

@@ -122,6 +122,7 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
                                onu_interface as diagnostics_onu_interface,
                                port_interface as diagnostics_port_interface)
     from olt_rpc.port_reads import (port_state as diagnostics_port_state,
+                                    port_admin as diagnostics_port_admin,
                                     port_signals as diagnostics_port_signals,
                                     olt_ports as diagnostics_olt_ports)
     from olt_rpc.diag_search import search_by_sn, search_by_mac
@@ -423,6 +424,7 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         "diagnostics.eth": eth,
         "diagnostics.state_all": diagnostics_state_all,
         "diagnostics.port_state": diagnostics_port_state,
+        "diagnostics.port_admin": diagnostics_port_admin,
         "diagnostics.port_signals": diagnostics_port_signals,
         "diagnostics.olt_ports": diagnostics_olt_ports,
         "diagnostics.port_state_time": diagnostics_port_state_time,

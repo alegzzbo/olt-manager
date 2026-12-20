@@ -497,7 +497,8 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
                 else:
                     self.assertTrue(owner_gated, key)
         self.assertEqual(found & metadata_only, metadata_only)
-        self.assertEqual(len(found), 60)
+        self.assertIn(("routes/diag.py", "snmp_port_admin"), found)
+        self.assertEqual(len(found), 61)
 
     def test_registration_save_signal_uses_service_owned_signal_rpc(self):
         source = (ROOT / "routes/reg.py").read_text()

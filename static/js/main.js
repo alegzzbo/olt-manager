@@ -1043,6 +1043,50 @@ function _portSync() {                           // keep PORT tab input/label in
   const m = _portAddr().match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
   const lbl = document.getElementById('d-port-label');
   if (lbl) lbl.textContent = m ? `gpon-olt_${m[1]}` : '';
+  const btn = document.getElementById('d-port-admin');
+  const olt = gv('d-olt');
+  const port = _parsePort(gv('d-onu'));
+  const known = olt && _findKnownOlt(olt);
+  const key = port && known && (known.vendor || 'zte') === 'zte' ? `${olt}|${port}` : '';
+  if(btn.dataset.key !== key) {
+    btn.dataset.key = key;
+    btn.disabled = false;
+    btn.classList.toggle('h', !key);
+    btn.style.color = '';
+    btn.title = 'Обновить административное состояние порта по SNMP';
+    btn.textContent = '↻ Проверить статус порта';
+  }
+}
+
+let _portAdminRequest = 0;
+async function diagPortAdmin() {
+  _portSync();
+  const btn = document.getElementById('d-port-admin');
+  const key = btn.dataset.key;
+  if(!key || btn.disabled) return;
+  const seq = ++_portAdminRequest;
+  const current = () => seq === _portAdminRequest && key === btn.dataset.key && key === _portKeyNow();
+  btn.disabled = true;
+  btn.style.color = '';
+  btn.textContent = 'Статус порта…';
+  btn.title = 'IF-MIB · ifAdminStatus';
+  try {
+    const d = await POST('/diag/snmp/port_admin', {olt:gv('d-olt'), olt_port:'gpon-olt_' + _parsePort(gv('d-onu'))});
+    if(!current()) return;
+    if(d.supported === false) { hide('d-port-admin'); return; }
+    const status = d.if_admin_status;
+    btn.textContent = '↻ Порт · ' + (status === 1 ? 'no shutdown' : status === 2 ? 'shutdown' : 'нет данных');
+    btn.style.color = status === 1 ? 'var(--ok)' : status === 2 ? 'var(--err)' : 'var(--warn)';
+    btn.title = d.ifindex ? `Обновить ifAdminStatus.${d.ifindex} · административное состояние порта`
+                          : 'Не найден ifIndex порта. Нажмите для повторной проверки';
+  } catch(e) {
+    if(!current()) return;
+    btn.textContent = '↻ Порт · нет данных';
+    btn.style.color = 'var(--warn)';
+    btn.title = e.message || 'Ошибка SNMP';
+  } finally {
+    if(seq === _portAdminRequest) btn.disabled = false;
+  }
 }
 
 async function diagQuickPort(portArg, what) {   // deep-link: state | signals | stats
@@ -1071,7 +1115,7 @@ function diagTab(id, el) {
   document.getElementById('dsub-' + id).classList.remove('h');
   el.classList.add('act');
   // When switching to PORT tab, copy olt_port label
-  if (id === 'port') _portSync();
+  if (id === 'port') diagPortAdmin();
 }
 
 async function diagRun() {
@@ -2581,6 +2625,10 @@ async function diagAct(action) {
     if(d.result && d.result.trim()) termPrint(term, '\n' + d.result.trim());
     termPrint(term, `\n✅ ${labels[action]||action}: команды приняты OLT`);
     toast((labels[action]||action)+' OK','ok');
+    if(['shutdown','enable','reset'].includes(action) && _olt === _portOlt() && _addr === _portAddr()){
+      document.getElementById('d-port-admin').disabled = false;
+      diagPortAdmin();
+    }
     if(action==='delete'){ hide('d-act-card'); S.diagOnu=null; }
   } catch(e) {
     termPrint(term, `\n❌ ${labels[action]||action}: ${e.message}`);
@@ -4229,6 +4277,7 @@ function diagOltSelect(name, display) {
     gv2('d-onu', '');
     S.diagOnu = '';
   }
+  _portSync();
   // Also sync reg/copy selects
   ['r-olt','cp-s-olt','cp-d-olt'].forEach(id => {
     const el = document.getElementById(id);
@@ -4239,6 +4288,7 @@ function diagOltSelect(name, display) {
 function diagOltSearchClear() {
   gv2('d-olt-search','');
   document.getElementById('d-olt').value = '';
+  _portSync();
   document.getElementById('d-olt-dropdown').classList.add('h');
 }
 

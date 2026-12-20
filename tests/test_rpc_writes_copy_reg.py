@@ -1162,7 +1162,7 @@ class Delta4D5DD1UnconfiguredTests(unittest.TestCase):
 class Delta4D5DD1RegistrationTests(unittest.TestCase):
     def test_handlers_registered_and_allowlisted(self):
         handlers = build_handlers(object())
-        for method in ("diagnostics.port_state", "diagnostics.port_signals",
+        for method in ("diagnostics.port_state", "diagnostics.port_signals", "diagnostics.port_admin",
                        "reg.unconfigured"):
             self.assertIn(method, handlers)
             self.assertIn(method, ALLOWED_METHODS)
@@ -1178,6 +1178,71 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
         self.client = app.test_client()
         with self.client.session_transaction() as sess:
             sess["user"] = "operator"
+
+    def test_port_admin_resolves_verified_interface_and_reads_only_if_admin_status(self):
+        import snmp
+        cfg = {"vendor": "zte", "host": "192.0.2.10", "community": "test"}
+        params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
+        with patch.dict(os.environ, {"OLT_CONNECTION_OWNER": "flask", "OLT_RPC_STATE_DIAGNOSTICS": "0"}), \
+             patch("olt_driver.get_olt_config", return_value=cfg), patch("snmp._session") as session:
+            agent = session.return_value.__aenter__.return_value
+            agent.get = AsyncMock()
+            agent.get_many = AsyncMock(return_value={
+                f"{snmp.OID_IF_NAME}.268436736": b"gpon_1/1/6",
+                f"{snmp.OID_IF_DESCR}.268502528": b"gpon-olt_1/2/7",
+            })
+            for value, expected in ((2, 2), (1, 1), (3, None)):
+                agent.get.reset_mock()
+                agent.get.side_effect = [b"ZTE ZXA10 C320", value]
+                result = self.client.post("/api/diag/snmp/port_admin", json=params)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json, {"ifindex": 268436736, "if_admin_status": expected})
+                self.assertEqual(agent.get.await_args_list, [
+                    call(snmp.OID_SYS_DESCR), call("1.3.6.1.2.1.2.2.1.7.268436736")])
+            agent.get.side_effect = TimeoutError()
+            self.assertEqual(self.client.post("/api/diag/snmp/port_admin", json=params).status_code, 503)
+
+    def test_port_admin_discovery_and_model_guard(self):
+        import snmp
+        from olt_rpc.port_reads import port_admin
+        cfg = {"vendor": "zte_c620", "host": "192.0.2.10", "community": "test"}
+        params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
+
+        async def walk(base):
+            yield f"{base}.1", b"gpon-onu_1/1/6:1"
+            yield f"{base}.2", b"gpon-olt_1/1/60"
+            yield f"{base}.99", b"gpon-olt_1/1/6"
+
+        with patch("olt_driver.get_olt_config", return_value=cfg), patch("snmp._session") as session:
+            self.assertEqual(asyncio.run(port_admin(params)), {"supported": False})
+            session.assert_not_called()
+            cfg["vendor"] = "zte"
+            agent = session.return_value.__aenter__.return_value
+            agent.get = AsyncMock(side_effect=[b"ZTE C620", b"ZTE C300", b"ZTE C320", 1, b"ZTE C320"])
+            agent.get_many = AsyncMock(return_value={})
+            agent.getbulk = walk
+            for _ in range(2):
+                self.assertEqual(asyncio.run(port_admin(params)), {"supported": False})
+            agent.get_many.assert_not_awaited()
+            self.assertEqual(asyncio.run(port_admin(params)), {"ifindex": 99, "if_admin_status": 1})
+            self.assertEqual(agent.get.await_args, call(snmp.OID_IF_ADMIN_STATUS + ".99"))
+            params["olt_port"] = "gpon-olt_1/1/8"
+            self.assertIsNone(asyncio.run(port_admin(params))["if_admin_status"])
+            self.assertEqual(agent.get.await_args, call(snmp.OID_SYS_DESCR))
+
+    def test_port_admin_forces_rpc_in_service_mode(self):
+        url = "/api/diag/snmp/port_admin"
+        params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
+        with patch.dict(os.environ, {"OLT_CONNECTION_OWNER": "service", "OLT_RPC_TOKEN": "t" * 32}), \
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter._call", return_value={"if_admin_status": 2}) as rpc, \
+             patch("olt_rpc.port_reads.read_port_admin") as local:
+            self.assertEqual(self.client.post(url, json=dict(params, olt_port="bad")).status_code, 400)
+            rpc.assert_not_called()
+            self.assertEqual(self.client.post(url, json=params).json["if_admin_status"], 2)
+            rpc.assert_called_once_with("diagnostics.port_admin", params, timeout=10.0)
+            rpc.side_effect = TimeoutError()
+            self.assertEqual(self.client.post(url, json=params).status_code, 503)
+            local.assert_not_called()
 
     def test_port_state_uses_rpc_when_enabled(self):
         with patch.dict("os.environ", {

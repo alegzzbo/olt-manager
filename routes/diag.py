@@ -1528,6 +1528,24 @@ def card_info():
         return jsonify({'error': safe_error(e)}), 500
 
 
+@diag_bp.post('/snmp/port_admin')
+@login_required
+def snmp_port_admin():
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict) or not isinstance(d.get('olt'), str) or not d['olt'].strip():
+        return jsonify(error='Укажите OLT'), 400
+    olt_name = d['olt'].strip()
+    try:
+        olt_port = _safe_olt_port(d.get('olt_port'))
+        if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
+            return jsonify(OltReadOnlyRpcAdapter().port_admin(olt_name, olt_port))
+        from olt_rpc.port_reads import read_port_admin
+        return jsonify(read_port_admin(olt_name, olt_port))
+    except Exception as exc:
+        return _diag_rpc_error(exc, fallback_msg='Не удалось прочитать ifAdminStatus')
+
+
 @diag_bp.post('/snmp/sysinfo')
 @login_required
 def snmp_sysinfo():

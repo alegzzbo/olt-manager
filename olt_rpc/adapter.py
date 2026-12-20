@@ -118,6 +118,10 @@ class OltReadOnlyRpcAdapter:
     def state_all(self, olt: str) -> dict:
         return self._call("diagnostics.state_all", {"olt": olt}, timeout=90.0)
 
+    def port_admin(self, olt: str, olt_port: str) -> dict:
+        return self._call("diagnostics.port_admin",
+                          {"olt": olt, "olt_port": olt_port}, timeout=10.0)
+
     def port_state(self, olt: str, olt_port: str) -> dict:
         return self._call("diagnostics.port_state",
                           {"olt": olt, "olt_port": olt_port}, timeout=45.0)

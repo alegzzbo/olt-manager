@@ -177,7 +177,7 @@
         <div style="position:relative">
           <input class="fc" id="d-onu" placeholder="1/5/3:12, 5/3:12, 1/5/3, 5/3"
             oninput="_portSync()" onkeydown="if(event.key==='Enter')diagRun()" style="padding-right:24px">
-          <span onclick="gv2('d-onu','');S.diagOnu=null" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px" title="Очистить">✕</span>
+          <span onclick="gv2('d-onu','');S.diagOnu=null;_portSync()" style="position:absolute;right:7px;top:50%;transform:translateY(-50%);cursor:pointer;color:var(--txt3);font-size:13px" title="Очистить">✕</span>
         </div>
       </div>
       <!-- SN search -->
@@ -357,7 +357,10 @@
     <div class="g2">
       <div>
         <div class="card">
-          <div class="ct">📡 Порт OLT <span id="d-port-label" style="color:var(--acc);font-size:11px"></span></div>
+          <div class="ct" style="flex-wrap:wrap">📡 Порт OLT <span id="d-port-label" style="color:var(--acc);font-size:11px"></span>
+            <button type="button" class="btn bg bsm h" id="d-port-admin" onclick="diagPortAdmin()"
+              aria-live="polite" title="Обновить административное состояние порта по SNMP"></button>
+          </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px">
             <button class="btn bg bsm" onclick="diagPortState()">📊 Состояние ONU</button>
             <button class="btn bg bsm" onclick="diagPortSignals()">📶 Сигналы RX</button>
