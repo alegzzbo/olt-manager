@@ -52,7 +52,21 @@ def list_():
             raise ValueError()
     except ValueError:
         return jsonify({'error': 'Некорректный диапазон дат'}), 400
-    return jsonify({'incidents': inc.list_incidents(request.args.get('archive') == '1', date_from=start, date_to=end)})
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+        per_page = min(200, max(1, int(request.args.get('per_page', 200))))
+    except ValueError:
+        return jsonify({'error': 'Некорректный номер или размер страницы'}), 400
+    try:
+        result = inc.incident_page(
+            request.args.get('archive') == '1', date_from=start, date_to=end,
+            page=page, per_page=per_page, search=request.args.get('search', ''),
+            sort=request.args.get('sort', ''), order=request.args.get('order', 'desc'),
+            by_closure=request.args.get('date_field') == 'closed_at',
+        )
+    except inc.IncidentSortError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify(result)
 
 
 @incidents_bp.get('/api/incidents/<int:iid>')

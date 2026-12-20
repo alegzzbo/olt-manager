@@ -67,6 +67,8 @@ tr:hover td{background:var(--s2);color:var(--txt);cursor:pointer}
 tr.sel td{background:rgba(79,142,247,.1);color:var(--txt)}
 tr.inc-detail-row > td{padding:10px 12px;background:var(--bg);cursor:default}
 tr.inc-detail-row:hover > td{background:var(--bg);color:var(--txt2);cursor:default}
+.inc-sort{background:none;border:0;padding:0;cursor:pointer;font:inherit;letter-spacing:inherit;text-transform:inherit;color:inherit}
+.inc-sort:hover,.inc-sort:focus-visible,th[aria-sort] .inc-sort{color:var(--acc)}
 tr.inc-detail-row .card{margin-bottom:0}
 .mono{font-family:var(--mono)}
 /* BADGES */

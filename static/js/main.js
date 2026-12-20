@@ -6751,6 +6751,14 @@ function _esbCollectCfg(s) {
 // АВАРИИ
 // ════════════════════════════════════
 let _incArchive = 0;
+let _incPage = 1;
+let _incSearchTimer;
+const _incSort = [{key:'id', order:'desc'}, {key:'closed_at', order:'desc'}];
+const _incColumns = [
+  ['id', '#'], ['title', 'Объект'], ['started_at', 'Начало'], ['closed_at', 'Закрыта / восст.'],
+  ['peak_stops', 'Stop'], ['recovery_pct', 'Восст.'], ['cause_tag', 'Причина'],
+  ['close_reason', 'Причина закрытия'], ['status', 'Статус']
+];
 let _incList = [];
 let _incCurr = null;
 let _incOpenSeq = 0;
@@ -6793,10 +6801,15 @@ function _incMarkSeen(key) {
   return false;
 }
 
-async function _incOpenFromToast(id) {
+async function _incOpenFromToast(id, archive = false) {
   const navEl = document.querySelector(".ni[onclick*=\"nav('inc'\"]");
   if(navEl) nav('inc', navEl);
-  await incLoad();
+  if(archive) {
+    for(const key of ['inc-filter', 'inc-date-from', 'inc-date-to']) document.getElementById(key).value = '';
+    _incSort[1] = {key:'closed_at', order:'desc'};
+    await incTab(1);
+    if(!_incArchive) return;
+  } else await incLoad();
   if(id) await incOpen(id, {toggle: false, scrollToRow: true});
 }
 
@@ -6867,11 +6880,39 @@ function _incNotify(d){
 
 function incTab(a){
   _incArchive = a;
-  _incOpenSeq++;
-  _incCurr = null;
   document.getElementById('inc-tab-a').className = 'btn bsm ' + (a ? 'bg' : 'bw');
   document.getElementById('inc-tab-h').className = 'btn bsm ' + (a ? 'bw' : 'bg');
-  incLoad();
+  document.getElementById('inc-date-field').classList.toggle('h', !a);
+  return incLoad(1);
+}
+function incSearch(){
+  clearTimeout(_incSearchTimer);
+  _incRequest++;
+  _incPage = 1;
+  _incSearchTimer = setTimeout(() => incLoad(1), 300);
+}
+async function incGoPage(page){
+  await incLoad(page);
+  document.getElementById('inc-total').scrollIntoView({block:'nearest'});
+}
+function incSortBy(key){
+  const sort = _incSort[_incArchive];
+  const first = ['title', 'cause_tag', 'close_reason', 'status'].includes(key) ? 'asc' : 'desc';
+  sort.order = sort.key === key ? (sort.order === 'asc' ? 'desc' : 'asc') : first;
+  sort.key = key;
+  return incLoad(1);
+}
+function _incHeaders(){
+  const sort = _incSort[_incArchive];
+  return _incColumns.map(([key, label]) => {
+    if(!_incArchive && (key === 'closed_at' || key === 'close_reason')) return '';
+    const active = sort.key === key;
+    const asc = sort.order === 'asc';
+    const aria = active ? ` aria-sort="${asc ? 'ascending' : 'descending'}"` : '';
+    const arrow = active ? (asc ? '↑' : '↓') : '↕';
+    return `<th scope="col"${aria}><button type="button" class="inc-sort" data-sort="${key}"
+      onclick="incSortBy('${key}')" title="Сортировать по полю «${label}»">${label} <span aria-hidden="true">${arrow}</span></button></th>`;
+  }).join('');
 }
 function _incBadges(i){
   let h = '';
@@ -6909,42 +6950,46 @@ function _incRecovery(i){
 function incRender(){
   const el = document.getElementById('inc-out');
   if(!el) return;
+  const scrollLeft = el.querySelector('.tw')?.scrollLeft || 0;
+  const focusedSort = document.activeElement?.closest('.inc-sort')?.dataset.sort;
   const prevFilter = document.getElementById('inc-sess-filter')?.value || '';
-  const q = (document.getElementById('inc-filter')?.value || '').trim().toLowerCase();
-  const from = document.getElementById('inc-date-from')?.value || '';
-  const to = document.getElementById('inc-date-to')?.value || '';
-  const list = _incList.filter(i => {
-    const text = [i.id, i.title, i.olt, i.port, i.status, i.cause_tag, i.close_reason, i.closed_by, i.closed_at]
-      .join(' ').toLowerCase();
-    const day = String(i.started_at || '').slice(0, 10);
-    return (!q || text.includes(q)) && (!from || day >= from) && (!to || day <= to);
-  });
-  if(!list.length){
-    el.innerHTML = `<div class="empty"><div class="ei">${_incList.length ? '🔎' : '✅'}</div>${_incList.length ? 'По фильтру ничего не найдено' : 'Нет аварий'}</div>`;
+  if(!_incList.length){
+    const filtered = ['inc-filter','inc-date-from','inc-date-to'].some(id => document.getElementById(id).value.trim());
+    el.innerHTML = filtered ? '<div class="empty">По фильтру ничего не найдено</div>'
+                            : '<div class="empty"><div class="ei">✅</div>Нет аварий</div>';
     _incMountCard(prevFilter);
     return;
   }
-  const hdr = _incArchive
-    ? '<tr><th>#</th><th>Объект</th><th>Начало</th><th>Закрыта / восст.</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Причина закрытия</th><th>Статус</th><th></th></tr>'
-    : '<tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th><th></th></tr>';
   const closeCell = i => {
-    const reason = (i.close_reason || '').trim();
-    const by = (i.closed_by || '').trim();
+    const [reason, by] = [i.close_reason, i.closed_by].map(s => (s || '').trim());
     if(!reason && !by) return '—';
     return (reason ? E(reason) : '—') + (by ? ` <span style="font-size:10px;color:var(--txt3)">(${E(by)})</span>` : '');
   };
-  el.innerHTML = `<div class="tw"><table><thead>${hdr}</thead><tbody>` +
-    list.map(i => `<tr data-inc-id="${i.id}" class="${_incCurr && _incCurr.id === i.id ? 'sel' : ''}" style="cursor:pointer" onclick="incOpen(${i.id})">
+  el.innerHTML = `<div class="tw"><table><thead><tr>${_incHeaders()}<th></th></tr></thead><tbody>` +
+    _incList.map(i => `<tr data-inc-id="${i.id}" class="${_incCurr && _incCurr.id === i.id ? 'sel' : ''}" style="cursor:pointer" onclick="incOpen(${i.id})">
       <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
       <td>${E(i.started_at)}</td>${_incArchive ? `<td>${E(i.closed_at || '—')}</td>` : ''}<td>${i.peak_stops}</td>
       <td>${_incRecovery(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_INC_ST[i.status]||E(i.status)}</td>
       <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
+  el.querySelector('.tw').scrollLeft = scrollLeft;
+  if(focusedSort) el.querySelector(`.inc-sort[data-sort="${focusedSort}"]`)?.focus({preventScroll:true});
   _incMountCard(prevFilter);
 }
 let _incRequest = 0;
-async function incLoad(){
+async function incLoad(page){
+  if(page !== undefined){
+    _incPage = page;
+    _incOpenSeq++;
+    _incCurr = null;
+  }
+  clearTimeout(_incSearchTimer);
   const seq = ++_incRequest;
-  const params = new URLSearchParams({archive: _incArchive ? '1' : '0'});
+  const {key, order} = _incSort[_incArchive];
+  const params = new URLSearchParams({archive: _incArchive ? '1' : '0', sort:key, order,
+    page:_incPage, per_page:document.getElementById('inc-per-page').value});
+  const search = document.getElementById('inc-filter').value.trim();
+  if(search) params.set('search', search);
+  if(_incArchive) params.set('date_field', document.getElementById('inc-date-field').value);
   for (const [key,id] of [['from','inc-date-from'],['to','inc-date-to']]) {
     const v = document.getElementById(id)?.value;
     if(v) params.set(key,v);
@@ -6953,10 +6998,15 @@ async function incLoad(){
     const d = await GET('/incidents?' + params);
     if(seq !== _incRequest) return;
     _incList = d.incidents || [];
+    _incPage = d.page;
+    const pages = Math.ceil(d.total / d.per_page);
+    document.getElementById('inc-total').textContent =
+      `Всего: ${d.total}` + (pages > 1 ? ` · стр. ${d.page} из ${pages}` : '');
+    for(const id of ['inc-pag-top','inc-pag']) renderPag(id, d.page, pages, incGoPage);
     incRender();
-    if(!_incArchive && !params.has('from') && !params.has('to')) {
+    if(!_incArchive && !search && !params.has('from') && !params.has('to')) {
       const b = document.getElementById('inc-badge');
-      if(b){ b.textContent = _incList.length; b.classList.toggle('h', !_incList.length); }
+      if(b){ b.textContent = d.total; b.classList.toggle('h', !d.total); }
     }
   } catch(e) { if(seq === _incRequest) toast(e.message || 'Ошибка загрузки аварий','err'); }
 }
@@ -7092,7 +7142,14 @@ async function incRefresh(id){
 async function incClose(id){
   const reason = prompt('Причина закрытия (необязательно):');
   if(reason === null) return;
-  try{ await POST('/incidents/'+id+'/close', {reason}); toast('Авария закрыта','ok'); incCollapse(); incLoad(); }
+  try{
+    await POST('/incidents/'+id+'/close', {reason});
+    toast(`Авария #${id} закрыта · Открыть в архиве`, 'ok', 7000, '', {
+      onClick: () => _incOpenFromToast(id, true).catch(e => toast(e.message || 'Ошибка загрузки аварии', 'err'))
+    });
+    incCollapse();
+    incLoad();
+  }
   catch(e){ toast(e.message||'Ошибка','err'); }
 }
 

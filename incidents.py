@@ -1373,18 +1373,88 @@ def _notify_new(inc_id: int) -> None:
 
 # ─── API ─────────────────────────────────────────────────────────────────────
 
-def list_incidents(archive: bool = False, limit: int = 200, date_from='', date_to='') -> list[dict]:
+# Only these SQL expressions may appear in ORDER BY. Sort before LIMIT so an
+# old incident closed today is included even in a large archive.
+_SORT_FIELDS = {
+    'id': ('id',),
+    'title': ('olt', 'port'),
+    'started_at': ('started_at',),
+    'closed_at': ('closed_at',),
+    'peak_stops': ('peak_stops',),
+    'recovery_pct': ('recovery_pct',),
+    'cause_tag': ("COALESCE(NULLIF(cause_tag, ''), NULLIF(olt_reach, ''), cause_note)", 'cause_note'),
+    'close_reason': ('close_reason', 'closed_by'),
+    'status': ("CASE WHEN status IN ('active', 'recovered') THEN 0 ELSE 1 END",),
+}
+
+
+class IncidentSortError(ValueError):
+    pass
+
+
+def _incident_order(archive: bool, sort: str, order: str) -> str:
+    key = sort or ('closed_at' if archive else 'id')
+    if key not in _SORT_FIELDS or order not in ('asc', 'desc') or (
+            not archive and key in ('closed_at', 'close_reason')):
+        raise IncidentSortError('Некорректная сортировка аварий')
+    direction = 'ASC' if order == 'asc' else 'DESC'
+    parts = []
+    if key == 'recovery_pct':
+        parts.append('(recovery_pct < 0) ASC')  # Нет данных RADIUS — всегда в конце.
+    elif key == 'closed_at':
+        parts.append("(closed_at = '') ASC")
+    fields = _SORT_FIELDS[key]
+    if key in ('title', 'close_reason'):
+        lower = 'LOWER' if db_type() == 'mariadb' else 'inc_lower'
+        fields = tuple(f'{lower}({field})' for field in fields)
+    parts.extend(f'{field} {direction}' for field in fields)
+    if key != 'id':
+        parts.append('id DESC')
+    return ', '.join(parts)
+
+
+def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', date_to='',
+                  sort='', order='desc', by_closure=False, search='') -> dict:
+    ordering = _incident_order(archive, sort, order)
+    date_field = 'closed_at' if archive and by_closure else 'started_at'
     where = 'status NOT IN (?,?,?)' if archive else 'status IN (?,?) AND parent_id=0'
     args = list(DEDUP if archive else ACTIVE)
     if date_from:
-        where += ' AND started_at >= ?'
+        where += f' AND {date_field} >= ?'
         args.append(date_from + ' 00:00:00')
     if date_to:
-        where += ' AND started_at < ?'
-        args.append((datetime.date.fromisoformat(date_to) + datetime.timedelta(days=1)).isoformat())
+        where += f' AND {date_field} <= ?'
+        args.append(date_to + ' 23:59:59')
+    search = search.strip()
+    if re.fullmatch(r'#[0-9]+', search):
+        where += ' AND id = ?'
+        args.append(search[1:])
+    elif search:
+        # Literal substring search, including underscores in GPON interface names.
+        fields = ('id', "CASE WHEN scope = 'switch' THEN 'Коммутатор' ELSE '' END",
+                  'olt', 'port', 'status', 'cause_tag', 'cause_note', 'close_reason',
+                  'closed_by', 'started_at', 'closed_at')
+        if db_type() == 'mariadb':
+            text = "LOWER(CONCAT_WS(' ', " + ', '.join(fields) + '))'
+        else:
+            text = "inc_lower(" + " || ' ' || ".join(fields) + ')'
+        where += f' AND INSTR({text}, ?) > 0'
+        args.append(search.lower())
     with db_conn() as c:
-        rows = fetchall(c, 'SELECT * FROM incidents WHERE ' + where + ' ORDER BY id DESC LIMIT ?', (*args, limit))
-    return [_row(r) for r in rows]
+        if db_type() != 'mariadb' and (search or sort in ('title', 'close_reason')):
+            # SQLite's built-in LOWER only handles ASCII.
+            c.create_function('inc_lower', 1, str.lower)
+        total = fetchone(c, f'SELECT COUNT(*) AS n FROM incidents WHERE {where}', tuple(args))['n']
+        page = min(page, max(1, (total + per_page - 1) // per_page))
+        rows = fetchall(c, f'SELECT * FROM incidents WHERE {where} ORDER BY {ordering} LIMIT ? OFFSET ?',
+                        (*args, per_page, (page - 1) * per_page))
+    return {'incidents': [_row(r) for r in rows], 'total': total, 'page': page, 'per_page': per_page}
+
+
+def list_incidents(archive: bool = False, limit: int = 200, date_from='', date_to='', **kwargs) -> list[dict]:
+    if limit <= 0:
+        return []
+    return incident_page(archive, per_page=limit, date_from=date_from, date_to=date_to, **kwargs)['incidents']
 
 
 def _descendants(c, iid: int) -> list[int]:

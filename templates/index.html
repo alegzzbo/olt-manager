@@ -875,11 +875,23 @@
     <button class="btn bg bsm" onclick="incLoad()">🔄</button>
   </div></div>
   <div class="card"><div class="fr" style="align-items:center;gap:8px;flex-wrap:wrap">
-    <input class="fc" id="inc-filter" placeholder="Фильтр по аварии, OLT или порту" oninput="incRender()" style="min-width:220px;flex:1">
-    <label style="font-size:11px">с <input class="fc" type="date" id="inc-date-from" onchange="incLoad()"></label>
-    <label style="font-size:11px">по <input class="fc" type="date" id="inc-date-to" onchange="incLoad()"></label>
+    <input class="fc" id="inc-filter" type="search" placeholder="Поиск по #номеру, OLT, порту или причине" oninput="incSearch()" style="min-width:220px;flex:1">
+    <select class="fc h" id="inc-date-field" aria-label="Фильтровать архив по дате" onchange="incLoad(1)" style="width:auto">
+      <option value="closed_at">По дате закрытия</option>
+      <option value="started_at">По дате начала</option>
+    </select>
+    <label style="font-size:11px">с <input class="fc" type="date" id="inc-date-from" onchange="incLoad(1)"></label>
+    <label style="font-size:11px">по <input class="fc" type="date" id="inc-date-to" onchange="incLoad(1)"></label>
+    <label style="font-size:11px">На странице
+      <select class="fc" id="inc-per-page" onchange="incLoad(1)" style="width:auto">
+        <option>25</option><option selected>50</option><option>100</option><option>200</option>
+      </select>
+    </label>
+    <div id="inc-total" aria-live="polite"></div>
+    <div class="pag" id="inc-pag-top" style="margin-top:0"></div>
   </div></div>
   <div id="inc-out"></div>
+  <div class="pag" id="inc-pag"></div>
   <div id="inc-card"></div>
 </div>
 

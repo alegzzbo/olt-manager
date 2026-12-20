@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import incident_vlogs as vl
 import incidents
-from db import db_conn, execute, fetchone, init_db
+from db import db_conn, execute, executemany, fetchone, init_db
 
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -163,6 +163,78 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertIn('function _brasLink(', js)
         self.assertIn('addrGoToBras(', js)
         self.assertIn('?module=bras&q=', js)
+
+    def test_recently_closed_old_incident_is_first_before_archive_limit(self):
+        started = '2026-01-01 10:00:00'
+        with db_conn() as c:
+            execute(c, 'INSERT INTO incidents (dedup_key, olt, started_at, last_signal_at) '
+                       'VALUES (?,?,?,?)', ('old', 'OLT1', started, started))
+            iid = fetchone(c, 'SELECT id FROM incidents')['id']
+            executemany(c, 'INSERT INTO incidents (dedup_key, olt, started_at, last_signal_at, status, closed_at) '
+                           'VALUES (?,?,?,?,?,?)', [
+                (str(n), 'OLT2', started, started, 'recovered', '2026-02-01 12:00:00') for n in range(201)
+            ])
+        with patch('incidents._now', return_value='2026-03-01 23:59:59'), patch('incidents._emit'):
+            self.assertTrue(incidents.close_incident(iid, 'operator'))
+        rows = incidents.list_incidents(archive=True)
+        self.assertEqual(len(rows), 200)
+        self.assertEqual(rows[0]['id'], iid)
+        self.assertGreater(rows[1]['id'], rows[2]['id'])
+        last = incidents.incident_page(True, page=99, per_page=50)
+        self.assertEqual((last['page'], last['total'], len(last['incidents'])), (5, 202, 2))
+        self.assertEqual(last['incidents'][0]['id'], iid + 2)
+        self.assertNotIn(iid, [r['id'] for r in incidents.list_incidents(True, sort='id')])
+        self.assertEqual(incidents.list_incidents(True, sort='id', order='asc')[0]['id'], iid)
+        dates = dict(archive=True, date_from='2026-03-01', date_to='2026-03-01')
+        self.assertFalse(incidents.list_incidents(**dates))
+        self.assertEqual([r['id'] for r in incidents.list_incidents(**dates, by_closure=True)], [iid])
+
+    def test_incident_sort_api(self):
+        from flask import Flask
+        from routes.incidents import incidents_bp
+
+        app = Flask(__name__)
+        app.secret_key = 'test'
+        app.register_blueprint(incidents_bp)
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess['user'] = 'operator'
+        with db_conn() as c:
+            executemany(c, 'INSERT INTO incidents (dedup_key, olt, started_at, last_signal_at, '
+                           'peak_stops, recovery_pct, status, closed_at, cause_tag, close_reason) '
+                           "VALUES (?,?,'2026-01-01 00:00:00','2026-01-01 00:00:00',?,?,?,?,?,?)", [
+                ('a', 'OLT3', 2, 9, 'active', '', 'mass_los', ''),
+                ('b', 'OLT1', 10, 100, 'partial', '', 'mass_dying_gasp', ''),
+                ('c', 'OLT2', 4, -1, 'active', '', '', ''),
+                ('d', 'OLT4', 5, 0, 'closed', '2026-03-01 10:00:00', '', 'Ручное закрытие'),
+                ('e', 'OLT5', 1, 100, 'recovered', '2026-02-01 10:00:00', '', 'auto'),
+            ])
+
+        def objects(query):
+            res = client.get('/api/incidents?' + query)
+            self.assertEqual(res.status_code, 200)
+            return [r['olt'] for r in res.get_json()['incidents']]
+
+        self.assertEqual(objects(''), ['OLT2', 'OLT1', 'OLT3'])
+        self.assertEqual(objects('sort=title&order=asc'), ['OLT1', 'OLT2', 'OLT3'])
+        self.assertEqual(objects('sort=peak_stops&order=desc'), ['OLT1', 'OLT2', 'OLT3'])
+        self.assertEqual(objects('sort=recovery_pct&order=asc'), ['OLT3', 'OLT1', 'OLT2'])
+        self.assertEqual(objects('sort=recovery_pct&order=desc'), ['OLT1', 'OLT3', 'OLT2'])
+        self.assertEqual(objects('sort=cause_tag&order=desc')[0], 'OLT3')
+        self.assertEqual(objects('archive=1&sort=status&order=asc'), ['OLT5', 'OLT4'])
+        self.assertEqual(objects('archive=1&sort=close_reason&order=asc'), ['OLT5', 'OLT4'])
+        self.assertEqual(objects('archive=1&sort=closed_at&order=asc'), ['OLT5', 'OLT4'])
+        self.assertEqual(objects('archive=1&date_field=closed_at&from=2026-03-01'), ['OLT4'])
+        self.assertEqual(objects('archive=1&per_page=1&page=2'), ['OLT5'])
+        self.assertEqual(objects('archive=1&search=ручное'), ['OLT4'])
+        self.assertEqual(objects('search=olt1&per_page=1'), ['OLT1'])
+        self.assertEqual(objects('search=OLT_'), [])
+        first = client.get('/api/incidents?per_page=1').get_json()
+        self.assertEqual((first['page'], first['per_page'], first['total']), (1, 1, 3))
+        self.assertEqual(objects('search=%23' + str(first['incidents'][0]['id'])), ['OLT2'])
+        for invalid in ('sort=other', 'sort=closed_at', 'sort=id,olt', 'order=asc%20LIMIT%201',
+                        'page=foo', 'per_page=bar'):
+            self.assertEqual(client.get('/api/incidents?' + invalid).status_code, 400)
 
     def test_authenticated_api_rate_limit_allows_bursts_beyond_anon_quota(self):
         import app as appmod
