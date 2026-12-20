@@ -1039,6 +1039,11 @@ function _portKeyNow() {
   const m = (_portAddr() || '').match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
   return m ? `${_portOlt()}|${m[1]}` : '';
 }
+function _supportsGponAdmin(olt) {
+  const known = olt && _findKnownOlt(olt);
+  return !!known && ['zte','zte_c620'].includes(known.vendor || 'zte');
+}
+
 function _portSync() {                           // keep PORT tab input/label in sync
   const m = _portAddr().match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
   const lbl = document.getElementById('d-port-label');
@@ -1046,8 +1051,7 @@ function _portSync() {                           // keep PORT tab input/label in
   const btn = document.getElementById('d-port-admin');
   const olt = gv('d-olt');
   const port = _parsePort(gv('d-onu'));
-  const known = olt && _findKnownOlt(olt);
-  const key = port && known && (known.vendor || 'zte') === 'zte' ? `${olt}|${port}` : '';
+  const key = port && _supportsGponAdmin(olt) ? `${olt}|${port}` : '';
   if(btn.dataset.key !== key) {
     btn.dataset.key = key;
     btn.disabled = false;
@@ -1056,6 +1060,10 @@ function _portSync() {                           // keep PORT tab input/label in
     btn.title = 'Обновить административное состояние порта по SNMP';
     btn.textContent = '↻ Проверить статус порта';
   }
+}
+
+function _adminLabel(status) {
+  return status === 1 ? 'no shutdown' : status === 2 ? 'shutdown' : 'нет данных';
 }
 
 let _portAdminRequest = 0;
@@ -1075,7 +1083,7 @@ async function diagPortAdmin() {
     if(!current()) return;
     if(d.supported === false) { hide('d-port-admin'); return; }
     const status = d.if_admin_status;
-    btn.textContent = '↻ Порт · ' + (status === 1 ? 'no shutdown' : status === 2 ? 'shutdown' : 'нет данных');
+    btn.textContent = '↻ Порт · ' + _adminLabel(status);
     btn.style.color = status === 1 ? 'var(--ok)' : status === 2 ? 'var(--err)' : 'var(--warn)';
     btn.title = d.ifindex ? `Обновить ifAdminStatus.${d.ifindex} · административное состояние порта`
                           : 'Не найден ifIndex порта. Нажмите для повторной проверки';
@@ -1116,6 +1124,7 @@ function diagTab(id, el) {
   el.classList.add('act');
   // When switching to PORT tab, copy olt_port label
   if (id === 'port') diagPortAdmin();
+  if (id === 'olt') _syncOltAdmin();
 }
 
 async function diagRun() {
@@ -2183,6 +2192,60 @@ async function diagPortInterface() {
 
 // ── OLT tab — global state ─────────────────────────────────────────────────
 
+const _oltAdmin = {olt:'', ports:[], request:0};
+const _oltAdminLabel = '📡 Состояние GPON';
+
+function _syncOltAdmin(reset = false) {
+  const olt = gv('d-olt');
+  const supported = _supportsGponAdmin(olt);
+  show('btn-olt-admin', supported);
+  if(reset || _oltAdmin.olt !== olt || !supported) {
+    _oltAdmin.request++;
+    _oltAdmin.olt = olt;
+    _oltAdmin.ports = [];
+    hide('d-olt-admin-card');
+    setBtnLoad('btn-olt-admin', false, _oltAdminLabel);
+  }
+}
+
+async function diagOltAdmin() {
+  const olt = gv('d-olt');
+  if(!_supportsGponAdmin(olt)) return;
+  _syncOltAdmin(true);
+  const seq = _oltAdmin.request;
+  setBtnLoad('btn-olt-admin', true, _oltAdminLabel);
+  try {
+    const data = await POST('/diag/snmp/port_admin', {olt, all_ports:true});
+    if(seq !== _oltAdmin.request || olt !== gv('d-olt')) return;
+    if(data.supported === false) return toast('Проверка GPON доступна для ZTE C320 и C620', 'warn');
+    if(!data.ports?.length) return toast('SNMP не вернул GPON-порты для ' + olt, 'warn');
+    _oltAdmin.ports = data.ports;
+    document.getElementById('d-olt-admin-name').textContent = olt;
+    renderOltAdmin();
+    show('d-olt-admin-card');
+  } catch(e) {
+    if(seq === _oltAdmin.request && olt === gv('d-olt')) toast('Ошибка проверки GPON: ' + e.message, 'err');
+  } finally {
+    if(seq === _oltAdmin.request) setBtnLoad('btn-olt-admin', false, _oltAdminLabel);
+  }
+}
+
+function renderOltAdmin() {
+  const ports = _oltAdmin.ports;
+  const off = ports.filter(p => p.if_admin_status === 2);
+  const on = ports.filter(p => p.if_admin_status === 1);
+  const unknown = ports.filter(p => ![1,2].includes(p.if_admin_status));
+  document.getElementById('d-olt-admin-summary').textContent =
+    `Всего: ${ports.length} · shutdown: ${off.length} · no shutdown: ${on.length} · нет данных: ${unknown.length}`;
+  const rows = document.getElementById('d-olt-admin-only').checked ? off : [...off, ...unknown, ...on];
+  document.getElementById('d-olt-admin-body').innerHTML = rows.map(p => {
+    const cls = p.if_admin_status === 2 ? 'berr2' : p.if_admin_status === 1 ? 'bok2' : 'bwarn2';
+    return `<tr><td><button class="btn bg bsm" title="Открыть диагностику порта"
+      onclick="diagQuickPort('${EA(p.olt_port)}','state')">${E(p.olt_port)}</button></td>
+      <td>${E(p.ifindex)}</td><td><span class="badge ${cls}">${_adminLabel(p.if_admin_status)}</span></td></tr>`;
+  }).join('') || `<tr><td colspan="3">${unknown.length ? 'Портов с подтверждённым shutdown нет. По части портов нет данных.' : 'Портов в shutdown нет'}</td></tr>`;
+}
+
 async function diagOltStateAll() {
   const olt = gv('d-olt');
   if(!olt){ toast('Выберите OLT','warn'); return; }
@@ -2626,6 +2689,7 @@ async function diagAct(action) {
     termPrint(term, `\n✅ ${labels[action]||action}: команды приняты OLT`);
     toast((labels[action]||action)+' OK','ok');
     if(['shutdown','enable','reset'].includes(action) && _olt === _portOlt() && _addr === _portAddr()){
+      _syncOltAdmin(true);
       document.getElementById('d-port-admin').disabled = false;
       diagPortAdmin();
     }
@@ -4278,6 +4342,7 @@ function diagOltSelect(name, display) {
     S.diagOnu = '';
   }
   _portSync();
+  _syncOltAdmin();
   // Also sync reg/copy selects
   ['r-olt','cp-s-olt','cp-d-olt'].forEach(id => {
     const el = document.getElementById(id);
@@ -4289,6 +4354,7 @@ function diagOltSearchClear() {
   gv2('d-olt-search','');
   document.getElementById('d-olt').value = '';
   _portSync();
+  _syncOltAdmin();
   document.getElementById('d-olt-dropdown').classList.add('h');
 }
 

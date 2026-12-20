@@ -119,47 +119,96 @@ def get_gpon_ports_sync(host: str, community: str, timeout: float = 8.0) -> list
     return asyncio.run(get_gpon_ports(host, community, timeout=timeout))
 
 
-async def _c320_port_index(session, olt_port: str) -> int | None:
+def _gpon_coordinates(*values) -> tuple[int, int, int] | None:
+    """Accept only physical GPON names, never ONU, subinterfaces or XGEI."""
+    result = None
+    for value in values:
+        if isinstance(value, bytes):
+            value = value.decode('ascii', errors='replace')
+        name = str(value or '').strip().lower()
+        if name.startswith(('xgei', 'gei', 'gpon_onu-', 'gpon-onu_', 'vport')):
+            return None
+        match = re.fullmatch(r'(?:gpon-olt_|gpon_|gpon_olt-)(\d+)/(\d+)/(\d+)', name)
+        if match:
+            coords = tuple(map(int, match.groups()))
+            if min(coords) < 1 or (result and coords != result):
+                return None
+            result = coords
+    return result
+
+
+async def _walk_gpon_indices(session) -> dict:
+    labels = {}
+    for base in (OID_IF_NAME, OID_IF_DESCR):
+        async for oid, value in session.getbulk(base):
+            if not oid.startswith(base + '.'):
+                continue
+            idx = int(oid.rsplit('.', 1)[1])
+            labels.setdefault(idx, []).append(value)
+    return {idx: coords for idx, names in labels.items() if (coords := _gpon_coordinates(*names))}
+
+
+async def _gpon_admin_ports(session) -> list[dict]:
+    """Discover physical ports first, then request ifAdminStatus only for those indices."""
+    ports = await _walk_gpon_indices(session)
+    rows = []
+    indices = sorted(ports, key=ports.get)
+    for offset in range(0, len(indices), 16):
+        batch = indices[offset:offset + 16]
+        oids = [f'{OID_IF_ADMIN_STATUS}.{idx}' for idx in batch]
+        try:
+            values = await session.get_many(oids)
+        except TimeoutError:
+            # A lost response must not erase the other batches or imply shutdown.
+            values = {}
+        for idx, oid in zip(batch, oids):
+            shelf, slot, port = ports[idx]
+            value = values.get(oid)
+            rows.append({'olt_port': f'gpon-olt_{shelf}/{slot}/{port}', 'ifindex': idx,
+                         'if_admin_status': value if value in (1, 2) else None})
+    return rows
+
+
+async def _gpon_port_index(session, olt_port: str, c620: bool) -> int | None:
     """Resolve the actual IF-MIB index, independently of private ONU tables."""
     shelf, slot, port, _ = _parse_port(olt_port)
     if min(shelf, slot, port) < 1:
         return None
-    names = {f'{prefix}{shelf}/{slot}/{port}' for prefix in ('gpon-olt_', 'gpon_', 'gpon_olt-')}
-
-    def matches(value):
-        if isinstance(value, bytes):
-            value = value.decode('ascii', errors='replace')
-        return str(value).strip().lower() in names
+    target = (shelf, slot, port)
 
     # C320 IF-MIB can number slots and ports from zero. Never trust a
     # calculated index unless the device confirms the physical port name.
-    candidates = (_encode_c300(shelf, slot - 1, port - 1), _encode_c300(shelf, slot, port),
-                  _encode_c600(shelf, slot, port))
-    columns = (OID_IF_DESCR, OID_IF_NAME)
-    probes = {f'{base}.{idx}': idx for idx in candidates for base in columns}
+    candidates = [_encode_c600(shelf, slot, port)]
+    if not c620:
+        candidates[:0] = [_encode_c300(shelf, slot - 1, port - 1), _encode_c300(shelf, slot, port)]
+    columns = (OID_IF_NAME, OID_IF_DESCR)
+    probes = [f'{base}.{idx}' for idx in candidates for base in columns]
     try:
-        values = await session.get_many(list(probes))
+        values = await session.get_many(probes)
     except Exception:
         values = {}  # Some agents reject GETs containing nonexistent indices.
-    for oid, idx in probes.items():
-        if matches(values.get(oid)):
+    for idx in candidates:
+        if _gpon_coordinates(*(values.get(f'{base}.{idx}') for base in columns)) == target:
             return idx
-    for base in columns:
-        async for oid, value in session.getbulk(base):
-            if oid.startswith(base + '.') and matches(value):
-                return int(oid.rsplit('.', 1)[1])
-    return None
+    ports = await _walk_gpon_indices(session)
+    return next((idx for idx, coords in ports.items() if coords == target), None)
 
 
-async def get_c320_port_admin(host: str, community: str, olt_port: str) -> dict:
-    """Read only the administrative state of a confirmed C320 GPON interface."""
-    async with asyncio.timeout(6), _session(host, community, timeout=2.0) as session:
-        descr = await session.get(OID_SYS_DESCR)
-        if isinstance(descr, bytes):
-            descr = descr.decode('ascii', errors='replace')
-        if not re.search(r'(?<![A-Z0-9])C320(?![A-Z0-9])', str(descr), re.I):
-            return {'supported': False}
-        idx = await _c320_port_index(session, olt_port)
+async def get_gpon_admin(host: str, community: str, olt_port: str | None, vendor: str) -> dict:
+    """Read one port or the entire GPON inventory for C320/C620."""
+    async with asyncio.timeout(25 if olt_port is None else 6), _session(host, community, timeout=2.0) as session:
+        c620 = vendor == 'zte_c620'
+        if not c620:
+            descr = await session.get(OID_SYS_DESCR)
+            if isinstance(descr, bytes):
+                descr = descr.decode('ascii', errors='replace')
+            model = re.search(r'(?<![A-Z0-9])C(320|620)(?![A-Z0-9])', str(descr), re.I)
+            if not model:
+                return {'supported': False}
+            c620 = model[1] == '620'
+        if olt_port is None:
+            return {'ports': await _gpon_admin_ports(session)}
+        idx = await _gpon_port_index(session, olt_port, c620)
         if idx is None:
             return {'if_admin_status': None, 'ifindex': None}
         value = await session.get(f'{OID_IF_ADMIN_STATUS}.{idx}')

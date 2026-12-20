@@ -1536,7 +1536,12 @@ def snmp_port_admin():
         return jsonify(error='Укажите OLT'), 400
     olt_name = d['olt'].strip()
     try:
-        olt_port = _safe_olt_port(d.get('olt_port'))
+        if d.get('all_ports') is True:
+            if 'olt_port' in d:
+                return jsonify(error='Укажите один порт или все порты'), 400
+            olt_port = None
+        else:
+            olt_port = _safe_olt_port(d.get('olt_port'))
         if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter().port_admin(olt_name, olt_port))

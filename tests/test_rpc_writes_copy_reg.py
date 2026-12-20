@@ -1205,7 +1205,7 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
     def test_port_admin_discovery_and_model_guard(self):
         import snmp
         from olt_rpc.port_reads import port_admin
-        cfg = {"vendor": "zte_c620", "host": "192.0.2.10", "community": "test"}
+        cfg = {"vendor": "huawei", "host": "192.0.2.10", "community": "test"}
         params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
 
         async def walk(base):
@@ -1218,7 +1218,7 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
             session.assert_not_called()
             cfg["vendor"] = "zte"
             agent = session.return_value.__aenter__.return_value
-            agent.get = AsyncMock(side_effect=[b"ZTE C620", b"ZTE C300", b"ZTE C320", 1, b"ZTE C320"])
+            agent.get = AsyncMock(side_effect=[b"ZTE C600", b"ZTE C300", b"ZTE C320", 1, b"ZTE C320"])
             agent.get_many = AsyncMock(return_value={})
             agent.getbulk = walk
             for _ in range(2):
@@ -1230,6 +1230,75 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
             self.assertIsNone(asyncio.run(port_admin(params))["if_admin_status"])
             self.assertEqual(agent.get.await_args, call(snmp.OID_SYS_DESCR))
 
+    def test_c620_admin_excludes_uplinks_and_onu_from_single_and_all_reads(self):
+        import snmp
+        from olt_rpc.port_reads import port_admin
+        cfg = {"vendor": "zte_c620", "host": "192.0.2.10", "community": "test"}
+        gpon = {base + port: f"gpon_olt-1/{slot}/{port}" for slot, base in
+                [(1, 285278464), (2, 285278720)] for port in range(1, 17)}
+        uplinks = {base + port: f"xgei-1/{slot}/{port}" for slot, base in
+                   [(4, 285279232), (5, 285279488)] for port in range(1, 5)}
+        labels = {**gpon, **uplinks, 100: "gpon_onu-1/2/13:1", 101: "gpon_olt-1/2/13.2",
+                  102: "vport-1/2/13.1:1"}
+        values = {f"{snmp.OID_IF_NAME}.{idx}": name.encode() for idx, name in labels.items()}
+        values[f"{snmp.OID_IF_DESCR}.285279234"] = b"gpon-olt_1/4/2"  # conflicting XGEI name wins
+        stopped = {285278733, 285278734, 285278735}
+        for idx in gpon:
+            values[f"{snmp.OID_IF_ADMIN_STATUS}.{idx}"] = 2 if idx in stopped else 1
+
+        async def walk(base):
+            for oid, value in values.items():
+                if oid.startswith(base + "."):
+                    yield oid, value
+
+        def batch(oids):
+            return {oid: values[oid] for oid in oids if oid in values}
+
+        with patch("olt_driver.get_olt_config", return_value=cfg), patch("snmp._session") as session:
+            agent = session.return_value.__aenter__.return_value
+            agent.getbulk = walk
+            agent.get_many = AsyncMock(side_effect=batch)
+            agent.get = AsyncMock(side_effect=values.__getitem__)
+            rows = asyncio.run(port_admin({"olt": "OLT-A", "all_ports": True}))["ports"]
+            self.assertEqual([p["ifindex"] for p in rows], sorted(gpon))
+            self.assertEqual([p["olt_port"] for p in rows if p["if_admin_status"] == 2],
+                             ["gpon-olt_1/2/13", "gpon-olt_1/2/14", "gpon-olt_1/2/15"])
+            self.assertEqual(sum(p["if_admin_status"] == 1 for p in rows), 29)
+            self.assertEqual([oid for req in agent.get_many.await_args_list for oid in req.args[0]],
+                             [f"{snmp.OID_IF_ADMIN_STATUS}.{idx}" for idx in sorted(gpon)])
+            for port, expected in [("1/2/13", 2), ("1/2/16", 1), ("1/4/2", None)]:
+                data = asyncio.run(port_admin({"olt": "OLT-A", "olt_port": "gpon-olt_" + port}))
+                self.assertEqual(data["if_admin_status"], expected)
+            self.assertEqual(agent.get.await_args_list, [call(f"{snmp.OID_IF_ADMIN_STATUS}.{idx}")
+                                                         for idx in (285278733, 285278736)])
+            agent.get_many.side_effect = [TimeoutError(), values]
+            rows = asyncio.run(port_admin({"olt": "OLT-A", "all_ports": True}))["ports"]
+            self.assertTrue(all(p["if_admin_status"] is None for p in rows[:16]))
+            self.assertEqual(sum(p["if_admin_status"] == 2 for p in rows), 3)
+            with self.assertRaises(ValueError):
+                asyncio.run(port_admin({"olt": "OLT-A", "all_ports": True, "olt_port": "gpon-olt_1/1/1"}))
+
+    def test_c320_all_ports_keeps_missing_and_unknown_status_separate(self):
+        import snmp
+        cfg = {"vendor": "zte", "host": "192.0.2.10", "community": "test"}
+
+        async def walk(base):
+            if base == snmp.OID_IF_DESCR:
+                yield f"{base}.268436736", b"gpon_1/1/6"
+                yield f"{base}.268436480", b"gpon-olt_1/1/5"
+                yield f"{base}.268436224", b"gpon-olt_1/1/4"
+
+        with patch.dict(os.environ, {"OLT_CONNECTION_OWNER": "flask", "OLT_RPC_STATE_DIAGNOSTICS": "0"}), \
+             patch("olt_driver.get_olt_config", return_value=cfg), patch("snmp._session") as session:
+            agent = session.return_value.__aenter__.return_value
+            agent.get = AsyncMock(return_value=b"ZXA10 C320")
+            agent.getbulk = walk
+            agent.get_many = AsyncMock(return_value={f"{snmp.OID_IF_ADMIN_STATUS}.268436736": 2,
+                                                     f"{snmp.OID_IF_ADMIN_STATUS}.268436480": 3})
+            r = self.client.post("/api/diag/snmp/port_admin", json={"olt": "OLT-A", "all_ports": True})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual([p["if_admin_status"] for p in r.json["ports"]], [None, None, 2])
+
     def test_port_admin_forces_rpc_in_service_mode(self):
         url = "/api/diag/snmp/port_admin"
         params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
@@ -1237,11 +1306,18 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
              patch("olt_rpc.adapter.OltReadOnlyRpcAdapter._call", return_value={"if_admin_status": 2}) as rpc, \
              patch("olt_rpc.port_reads.read_port_admin") as local:
             self.assertEqual(self.client.post(url, json=dict(params, olt_port="bad")).status_code, 400)
+            self.assertEqual(self.client.post(url, json=dict(params, all_ports=True)).status_code, 400)
+            self.assertEqual(self.client.post(url, json={"olt": "OLT-A"}).status_code, 400)
             rpc.assert_not_called()
             self.assertEqual(self.client.post(url, json=params).json["if_admin_status"], 2)
             rpc.assert_called_once_with("diagnostics.port_admin", params, timeout=10.0)
+            all_ports = {"olt": "OLT-A", "all_ports": True}
+            rpc.return_value = {"ports": []}
+            self.assertEqual(self.client.post(url, json=all_ports).json, {"ports": []})
+            rpc.assert_called_with("diagnostics.port_admin", all_ports, timeout=30.0)
             rpc.side_effect = TimeoutError()
             self.assertEqual(self.client.post(url, json=params).status_code, 503)
+            self.assertEqual(self.client.post(url, json=all_ports).status_code, 503)
             local.assert_not_called()
 
     def test_port_state_uses_rpc_when_enabled(self):

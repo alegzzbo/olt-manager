@@ -468,7 +468,21 @@
             <button class="btn bg bsm" onclick="diagOltClock('set')">🕐 Set Clock</button>
             <button class="btn bg bsm" onclick="diagOltUptime()">⏱️ Uptime</button>
             <button class="btn bg bsm" id="btn-olt-signals" onclick="diagOltSignals()">📶 OLT TX Signals</button>
+            <button class="btn bg bsm h" id="btn-olt-admin" onclick="diagOltAdmin()">📡 Состояние GPON</button>
             <button class="btn bok bsm" onclick="diagAct('save')">💾 Write all</button>
+          </div>
+        </div>
+
+        <div class="card h" id="d-olt-admin-card">
+          <div class="ct" style="flex-wrap:wrap">
+            GPON · <span id="d-olt-admin-name"></span>
+            <label style="margin-left:auto;font-size:11px"><input type="checkbox" id="d-olt-admin-only"
+              onchange="renderOltAdmin()"> Только shutdown</label>
+          </div>
+          <div id="d-olt-admin-summary" style="font-size:11px;margin-bottom:6px" aria-live="polite"></div>
+          <div class="tw" style="max-height:300px;overflow-y:auto">
+            <table><thead><tr><th>Порт</th><th>ifIndex</th><th>Админ. состояние</th></tr></thead>
+              <tbody id="d-olt-admin-body"></tbody></table>
           </div>
         </div>
 
