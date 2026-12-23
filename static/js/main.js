@@ -2,7 +2,7 @@
 // THEME
 // ════════════════════════════════════
 
-const THEMES = ['dark', 'marine', 'light'];
+const THEMES = ['dark', 'marine', 'light', 'amber'];
 
 // ════════════════════════════════════
 // STATE
@@ -29,7 +29,7 @@ function themeApply(t) {
   const el = document.getElementById('btn-theme');
   if(el) {
     if(el.tagName === 'SELECT') el.value = theme;
-    else el.textContent = theme === 'light' ? '☀️' : theme === 'marine' ? '🌊' : '🌙';
+    else el.textContent = theme === 'light' ? '☀️' : theme === 'marine' ? '🌊' : theme === 'amber' ? '🍂' : '🌙';
   }
 }
 

@@ -444,7 +444,7 @@ def prefs_set():
     allowed = {'theme'}
     if key not in allowed:
         return jsonify({'error': f'Unknown pref key: {key}'}), 400
-    if key == 'theme' and (not isinstance(val, str) or val not in ('dark', 'marine', 'light')):
+    if key == 'theme' and (not isinstance(val, str) or val not in ('dark', 'marine', 'light', 'amber')):
         return jsonify({'error': 'Invalid theme value'}), 400
     set_user_pref(session['user'], key, val)
     return jsonify({'ok': True})
