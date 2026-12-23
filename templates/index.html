@@ -908,7 +908,7 @@
   </div></div>
   <div class="card"><div class="fr" style="align-items:center;gap:8px;flex-wrap:wrap">
     <input class="fc" id="inc-filter" type="search" placeholder="Поиск по #номеру, OLT, порту или причине" oninput="incSearch()" style="min-width:220px;flex:1">
-    <input class="fc" id="inc-login" type="search" placeholder="Логин абонента" aria-label="Логин абонента" title="Полный логин RADIUS без учёта регистра" oninput="incSearch()" style="width:185px">
+    <input class="fc" id="inc-login" type="search" placeholder="Логин, MAC, ONU или порт" aria-label="Поиск абонента" title="Частичный поиск по логину, MAC, ONU или порту (без учёта регистра)" oninput="incSearch()" style="width:185px">
     <select class="fc h" id="inc-date-field" aria-label="Фильтровать архив по дате" onchange="incLoad(1)" style="width:auto">
       <option value="closed_at">По дате закрытия</option>
       <option value="started_at">По дате начала</option>

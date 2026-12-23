@@ -33,6 +33,7 @@ ACTIVE = ('active', 'partial')
 DEDUP = ACTIVE + ('merged',)        # merged = дочерняя авария внутри мастера (Этап 4)
 RECOVERY_LOCAL = 'Восстановлено OLT Manager'
 RECOVERY_ONU = 'Восстановлено OLT Manager по RADIUS и состоянию ONU (SNMP)'
+RECOVERY_ONU_SNMP = 'Восстановлено OLT Manager по состоянию ONU (SNMP)'
 RECOVERY_ALERT = 'Восстановлено по алерту VictoriaLogs'
 _STOP_CATCHUP_SEC = 300
 _lock = threading.RLock()           # дополняется cluster_state.dist_lock при нескольких воркерах
@@ -554,7 +555,8 @@ def _pending_onus(c, iid: int, lock: str = '') -> dict[int, str]:
 
 
 def _mark_recovered(iid: int, *, by_alert: bool = False,
-                    checked_onus: dict[int, str] | None = None) -> bool:
+                    checked_onus: dict[int, str] | None = None,
+                    has_radius_start: bool = False) -> bool:
     """Revalidate the evidence under lock before moving the incident to the archive."""
     def _tx(c):
         ids = _descendants(c, iid)
@@ -573,25 +575,35 @@ def _mark_recovered(iid: int, *, by_alert: bool = False,
                 return False
             if any(r['close_reason'] == RECOVERY_ONU for r in children):
                 reason = RECOVERY_ONU
+            elif any(r['close_reason'] == RECOVERY_ONU_SNMP for r in children):
+                reason = RECOVERY_ONU_SNMP
             elif any(r['close_reason'] == RECOVERY_ALERT for r in children):
                 reason = RECOVERY_ALERT
         elif checked_onus is not None:
-            if (root['scope'] not in ('olt', 'port') or not root['sessions_recovered']
+            if (root['scope'] not in ('olt', 'port')
                     or root['last_signal_at'] > _ago(_STOP_CATCHUP_SEC)
                     or any(r['status'] != 'recovered' for r in children)
                     or _pending_onus(c, iid, lock) != checked_onus):
                 return False
-            if not checked_onus and not any(r['close_reason'] == RECOVERY_ONU for r in children):
-                return False
-            reason = RECOVERY_ONU
+            # Choose reason based on whether we had any RADIUS Start sessions
+            reason = RECOVERY_ONU if has_radius_start else RECOVERY_ONU_SNMP
         if reason == RECOVERY_LOCAL:
             if any(r['sessions_recovered'] < r['sessions_total'] for r in rows):
                 return False
             if fetchone(c, f'SELECT id FROM incident_sessions WHERE incident_id IN ({ph}) '
                            'AND recovered=0 LIMIT 1', tuple(ids)):
                 return False
+        now = _now()
         execute(c, "UPDATE incidents SET status='recovered', closed_at=?, closed_by='auto', "
-                   "close_reason=?, needs_attention=0 WHERE id=?", (_now(), reason, iid))
+                   "close_reason=?, needs_attention=0 WHERE id=?", (now, reason, iid))
+        # For SNMP-based recovery (checked_onus), mark all pending sessions as recovered
+        # with the recovery timestamp so it shows in the UI
+        if checked_onus is not None:
+            session_ids = list(checked_onus.keys())
+            if session_ids:
+                ph_sess = ','.join('?' * len(session_ids))
+                execute(c, f'UPDATE incident_sessions SET recovered=1, started_at=? '
+                           f'WHERE id IN ({ph_sess})', (now, *session_ids))
         _close_children(c, iid, 'recovered', 'auto', reason)
         return reason
     reason = _run_tx(_tx)
@@ -1119,7 +1131,7 @@ def _check_onu_recovery(inc: dict) -> bool:
     """After the Stop catch-up window, check the remaining subscribers on the OLT."""
     iid = inc['id']
     if (inc['scope'] not in ('olt', 'port') or inc['status'] not in DEDUP
-            or not inc['sessions_recovered'] or inc['last_signal_at'] > _ago(_STOP_CATCHUP_SEC)):
+            or inc['last_signal_at'] > _ago(_STOP_CATCHUP_SEC)):
         return False
     with db_conn() as cn:
         if fetchone(cn, "SELECT id FROM incidents WHERE parent_id=? AND status!='recovered' LIMIT 1", (iid,)):
@@ -1144,7 +1156,9 @@ def _check_onu_recovery(inc: dict) -> bool:
         except Exception as exc:
             log.warning('incident #%s ONU recovery check failed: %s', iid, exc)
             return False
-    return _mark_recovered(iid, checked_onus=pending)
+    # has_radius_start = True если была хотя бы одна RADIUS Start сессия
+    has_radius_start = bool(inc.get('sessions_recovered'))
+    return _mark_recovered(iid, checked_onus=pending, has_radius_start=has_radius_start)
 
 
 def check_recovery(iid: int, allow_recovered: bool = False) -> None:
@@ -1240,12 +1254,20 @@ def _apply_recovery_status(iid: int, pct: int, *, check_onus: bool = False) -> N
 
 
 def _close_children(cn, pid: int, status: str, who: str, reason: str) -> None:
+    now = _now()
     for k in fetchall(cn, 'SELECT id,sessions_total,sessions_recovered FROM incidents WHERE parent_id=? AND status IN (?,?,?)',
                       (pid, *DEDUP)):
         full = k['sessions_total'] > 0 and k['sessions_recovered'] == k['sessions_total']
         values = ('recovered', 'auto', RECOVERY_LOCAL) if full and status == 'closed' else (status, who, reason)
         execute(cn, 'UPDATE incidents SET status=?, closed_by=?, close_reason=?, closed_at=?, needs_attention=0 '
-                    'WHERE id=?', (*values, _now(), k['id']))
+                    'WHERE id=?', (*values, now, k['id']))
+        # If closing via SNMP recovery, mark child's pending sessions as recovered with timestamp
+        if reason in (RECOVERY_ONU, RECOVERY_ONU_SNMP):
+            session_rows = fetchall(cn, 'SELECT id FROM incident_sessions WHERE incident_id=? AND recovered=0', (k['id'],))
+            if session_rows:
+                sess_ids = [r['id'] for r in session_rows]
+                ph = ','.join('?' * len(sess_ids))
+                execute(cn, f'UPDATE incident_sessions SET recovered=1, started_at=? WHERE id IN ({ph})', (now, *sess_ids))
         _close_children(cn, k['id'], status, who, reason)
 
 
@@ -1540,14 +1562,38 @@ def _incident_order(archive: bool, sort: str, order: str) -> str:
 
 
 def _login_filter(c, login):
-    """Exact RADIUS username, including literal underscores and percent signs."""
+    """Partial search by login, MAC, ONU or port (case-insensitive).
+    MAC is matched ignoring separators (:, -, .) in both stored value and query."""
+    # Escape LIKE wildcards in user input
+    escaped = login.replace('%', r'\%').replace('_', r'\_')
+    like_pattern = f'%{escaped}%'
+    # Normalized MAC pattern: remove non-hex chars from user input
+    mac_clean = re.sub(r'[^0-9a-fA-F]', '', login)
+    mac_like = f'%{mac_clean}%' if mac_clean else like_pattern
+
     if db_type() == 'mariadb':
         # Compare folded bytes too: the default collation can ignore accents.
-        return 'login = ? AND BINARY LOWER(login) = BINARY ?', (login, login.lower())
+        # Normalize stored MAC: REPLACE(REPLACE(REPLACE(LOWER(mac),':',''),'-',''),'.','')
+        norm_mac = 'REPLACE(REPLACE(REPLACE(LOWER(mac),":",""),"-",""),".","")'
+        return (f'(LOWER(login) LIKE LOWER(?) ESCAPE "\\" '
+                f'OR {norm_mac} LIKE LOWER(?) ESCAPE "\\" '
+                f'OR LOWER(onu) LIKE LOWER(?) ESCAPE "\\" '
+                f'OR LOWER(port) LIKE LOWER(?) ESCAPE "\\")',
+                (like_pattern, mac_like, like_pattern, like_pattern))
     if login.isascii():
-        return 'login = ? COLLATE NOCASE', (login,)
+        norm_mac = 'REPLACE(REPLACE(REPLACE(LOWER(mac),":",""),"-",""),".","")'
+        return (f'(login LIKE ? COLLATE NOCASE '
+                f'OR {norm_mac} LIKE ? COLLATE NOCASE '
+                f'OR onu LIKE ? COLLATE NOCASE '
+                f'OR port LIKE ? COLLATE NOCASE)',
+                (like_pattern, mac_like, like_pattern, like_pattern))
     c.create_function('inc_lower', 1, str.lower)
-    return 'inc_lower(login) = ?', (login.lower(),)
+    norm_mac = 'REPLACE(REPLACE(REPLACE(inc_lower(mac),":",""),"-",""),".","")'
+    return (f'(inc_lower(login) LIKE ? '
+            f'OR {norm_mac} LIKE ? '
+            f'OR inc_lower(onu) LIKE ? '
+            f'OR inc_lower(port) LIKE ?)',
+            (like_pattern, mac_like, like_pattern, like_pattern))
 
 
 def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', date_to='',
