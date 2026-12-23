@@ -45,6 +45,22 @@ def _olt_port_cmd(cfg: dict, olt_port: str) -> str:
         else f'sh run interface {olt_port}'
 
 
+def _normalize_copy_port(port: str) -> str:
+    """Normalize target port to canonical 'gpon-olt_X/Y/Z' form.
+    Accepts: 'gpon-olt_1/1/1', '1/1/1', '1/1' (expands to 1/1/1)."""
+    p = (port or '').strip()
+    if p.startswith('gpon-olt_'):
+        return p
+    # Numeric form: '1/1/1' or '1/1'
+    if re.fullmatch(r'\d+/\d+(?:/\d+)?', p):
+        parts = p.split('/')
+        if len(parts) == 2:
+            # Assume rack/shelf = 1 if only shelf/slot given
+            return f'gpon-olt_1/{parts[0]}/{parts[1]}'
+        return f'gpon-olt_{p}'
+    return p  # Return as-is, will fail validation later
+
+
 def _port_blocks(text: str, olt_port: str, *, fallback=True) -> str:
     """
     Concatenate all 'interface <olt_port>' blocks of a full OLT config
@@ -682,6 +698,9 @@ def write(data):
     except Exception as e:
         return jsonify({'error': f'Не удалось получить настройки OLT: {e}'}), 502
 
+    # Normalize target port to canonical form
+    data['target_port'] = _normalize_copy_port(data.get('target_port', ''))
+
     # Reserve the physical port before discovery. OLT aliases share this key.
     slot = tuple(map(int, data['target_port'].removeprefix('gpon-olt_').split('/')))
     port_key = (cfg['host'].strip().lower(), slot)
@@ -939,7 +958,7 @@ def _build_write_cmds_per_onu(tgt_port, assigned):
 @login_required
 def generate():
     d          = request.json or {}
-    tgt_port   = d.get('target_port', '')
+    tgt_port   = _normalize_copy_port(d.get('target_port', ''))
     onus       = d.get('onus', [])
     vlan_rules = d.get('vlan_rules', [])
     port_num   = tgt_port.replace('gpon-olt_', '')
@@ -1137,7 +1156,7 @@ def read_port_oxidized():
     """
     d = request.json or {}
     olt_name     = d.get('olt', '')
-    olt_port     = d.get('olt_port', '')
+    olt_port     = _normalize_copy_port(d.get('olt_port', ''))
     phase_filter = d.get('phase_filter', 'all')
 
     if not olt_name or not olt_port:
