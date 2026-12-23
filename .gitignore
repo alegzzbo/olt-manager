@@ -1,53 +1,24 @@
-# Databases & dumps
-*.db
-*.db-wal
-*.db-shm
-*.sqlite
-*.sqlite3
-*.sql
-*.sql.gz
-db/
+# Local debug / docs not for commit
+DEBUG_INCIDENT_RECOVERY.md
 
-# Sensitive files & runtime sockets
-*.pem
-*.key
+# Config & secrets
+config.py
 .env
-.env.*
-!.env.example
-*.env
-rotation-*.json
-*.sock
+*.service
 
-# Backups and temp files
-*.bak
-*.swp
-*.swo
-*~
+# Local notes
+*.local.md
+NOTES.md
+
+# Archives
+archives/
 
 # Python
 __pycache__/
 *.pyc
 *.pyo
-venv/
-.venv/
 
 # IDE
 .vscode/
 .idea/
-
-# OS
-Thumbs.db
-.DS_Store
-
-config.py
-olt-man.service
-olt-connection.service
-olt-event-bridge.service
-settings.json
-users.json
-deploy.sh
-commit.cmd
-patch/
-patches/
-/archives/
-connection.env
+*.swp

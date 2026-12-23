@@ -31,3 +31,10 @@ def index():
 def installer():
     """Mobile-friendly unconfigured ONU registration page for field installers."""
     return render_template('installer.html')
+
+
+@pages_bp.get('/myip')
+@login_required
+def myip():
+    """Display user's external IP address and basic geo info."""
+    return render_template('myip.html')

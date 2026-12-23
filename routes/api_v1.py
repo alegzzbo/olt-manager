@@ -331,6 +331,42 @@ def v1_health():
     })
 
 
+@api_v1.get('/myip')
+def v1_myip():
+    """Return the client's IP address and basic geo info — no auth required."""
+    # Get client IP from headers (respects proxies/load balancers)
+    xff = request.headers.get('X-Forwarded-For', '').strip()
+    xri = request.headers.get('X-Real-IP', '').strip()
+    client_ip = (xff.split(',')[0].strip() if xff else xri) or request.remote_addr or ''
+
+    # Basic IP type detection
+    is_ipv6 = ':' in client_ip
+
+    # Geo lookup using free ip-api.com (rate limited to 45 req/min from same IP)
+    geo = {}
+    try:
+        import urllib.request
+        import json as _json
+        # Use http (not https) to avoid cert issues in containers
+        url = f'http://ip-api.com/json/{client_ip}?fields=status,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,query'
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            geo = _json.loads(resp.read().decode())
+    except Exception:
+        pass  # Silently ignore geo lookup failures
+
+    return ok(data={
+        'ip': client_ip,
+        'is_ipv6': is_ipv6,
+        'country': geo.get('country', ''),
+        'country_code': geo.get('countryCode', ''),
+        'region': geo.get('regionName', ''),
+        'city': geo.get('city', ''),
+        'asn': geo.get('as', ''),
+        'isp': geo.get('isp', ''),
+        'org': geo.get('org', ''),
+    })
+
+
 # ─── BRAS ─────────────────────────────────────────────────────────────────────
 
 @api_v1.get('/bras/sessions')

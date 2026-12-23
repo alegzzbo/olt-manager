@@ -261,8 +261,8 @@ def create_app() -> Flask:
         refresh_session()           # удалённый пользователь / смена роли действуют сразу
         if session.get('role') != 'installer':
             return
-        allowed_exact = {'/installer', '/login', '/api/auth/login', '/api/auth/logout', '/api/auth/me',
-                         '/api/auth/activity', '/api/v1/olt/unconfigured'}
+        allowed_exact = {'/installer', '/myip', '/login', '/api/auth/login', '/api/auth/logout', '/api/auth/me',
+                         '/api/auth/activity', '/api/v1/olt/unconfigured', '/api/v1/myip'}
         if path in allowed_exact:
             return
         if path.startswith('/api/v1/onu/') and (path.endswith('/register-auto') or path.endswith('/signal')):
