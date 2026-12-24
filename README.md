@@ -11,6 +11,7 @@
 | Установить, настроить, обновить, обезопасить | [docs/ADMIN_GUIDE.md](docs/ADMIN_GUIDE.md) |
 | Подключиться из своего скрипта (REST API) | [API.md](API.md) |
 | Настроить аварии из Alertmanager | [docs/incidents.md](docs/incidents.md) |
+| Посмотреть историю изменений | [docs/CHANGELOG.md](docs/CHANGELOG.md) |
 
 ## Что умеет
 
