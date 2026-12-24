@@ -19,7 +19,18 @@ log = logging.getLogger(__name__)
 
 _PREFIX = "oltman:state:"
 _CONTROL_CHANNEL = "oltman:state:ctrl"
-_SENDER_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
+_SENDER_PID: int | None = None
+_SENDER_UID: str = ""
+
+
+def _sender_id() -> str:
+    """PID-safe sender token (regenerated after fork / gunicorn --preload)."""
+    global _SENDER_PID, _SENDER_UID
+    pid = os.getpid()
+    if _SENDER_PID != pid or not _SENDER_UID:
+        _SENDER_PID = pid
+        _SENDER_UID = f"{pid}-{uuid.uuid4().hex[:8]}"
+    return _SENDER_UID
 
 _client_lock = threading.Lock()
 _client_url: str | None = None
@@ -145,7 +156,7 @@ def try_dist_lock(name: str, *, ttl_sec: int = 300) -> tuple[bool, str | None]:
     r = get_redis()
     if r is None:
         return True, None
-    token = f"{_SENDER_ID}:{uuid.uuid4().hex}"
+    token = f"{_sender_id()}:{uuid.uuid4().hex}"
     try:
         acquired = r.set(f"{_PREFIX}lock:{name}", token, nx=True, ex=max(1, int(ttl_sec)))
         return (True, token) if acquired else (False, None)
@@ -174,7 +185,7 @@ def dist_lock(name: str, *, ttl_sec: int = 30, wait_sec: float = 10.0):
     if r is None:
         yield False
         return
-    token = f"{_SENDER_ID}:{uuid.uuid4().hex}"
+    token = f"{_sender_id()}:{uuid.uuid4().hex}"
     key = f"{_PREFIX}lock:{name}"
     deadline = time.monotonic() + max(0.0, wait_sec)
     acquired = False
@@ -263,13 +274,28 @@ def publish_control(event: str, payload: dict) -> bool:
     if r is None:
         return False
     try:
-        msg = json.dumps({"event": event, "payload": payload, "sender": _SENDER_ID},
+        msg = json.dumps({"event": event, "payload": payload, "sender": _sender_id()},
                          ensure_ascii=False)
         r.publish(_CONTROL_CHANNEL, msg)
         return True
     except Exception as exc:
         log.debug("cluster_state.publish_control(%s) failed: %s", event, exc)
         return False
+
+
+def _new_pubsub_redis(url: str):
+    """Dedicated Redis client for blocking Pub/Sub without a short socket_timeout."""
+    try:
+        import redis
+    except ImportError:
+        return None
+    return redis.Redis.from_url(
+        url,
+        decode_responses=True,
+        socket_connect_timeout=2.0,
+        socket_timeout=None,
+        health_check_interval=30,
+    )
 
 
 def start_control_subscriber(handlers: dict[str, Callable[[dict], None]]) -> bool:
@@ -285,12 +311,16 @@ def start_control_subscriber(handlers: dict[str, Callable[[dict], None]]) -> boo
 
         def _loop():
             while True:
-                client = get_redis()
-                if client is None:
+                sub_url = _state_redis_url()
+                if not sub_url:
                     return
+                sub_client = None
                 ps = None
                 try:
-                    ps = client.pubsub(ignore_subscribe_messages=True)
+                    sub_client = _new_pubsub_redis(sub_url)
+                    if sub_client is None:
+                        return
+                    ps = sub_client.pubsub(ignore_subscribe_messages=True)
                     ps.subscribe(_CONTROL_CHANNEL)
                     for raw in ps.listen():
                         if not isinstance(raw, dict) or raw.get("type") != "message":
@@ -299,7 +329,7 @@ def start_control_subscriber(handlers: dict[str, Callable[[dict], None]]) -> boo
                             data = json.loads(raw.get("data") or "{}")
                         except ValueError:
                             continue
-                        if data.get("sender") == _SENDER_ID:
+                        if data.get("sender") == _sender_id():
                             continue
                         fn = handlers.get(data.get("event"))
                         if fn:
@@ -314,6 +344,11 @@ def start_control_subscriber(handlers: dict[str, Callable[[dict], None]]) -> boo
                     if ps is not None:
                         try:
                             ps.close()
+                        except Exception:
+                            pass
+                    if sub_client is not None:
+                        try:
+                            sub_client.close()
                         except Exception:
                             pass
 

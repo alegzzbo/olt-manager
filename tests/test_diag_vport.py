@@ -105,7 +105,7 @@ class DiagVportEditTests(unittest.TestCase):
     def test_apply_cfg_c620_all_sections_order(self):
         with (
             patch('olt_driver.get_olt_config', return_value=self.c620_cfg),
-            patch('olt_driver.olt_run', return_value=['ok']) as run_mock,
+            patch('olt_driver.olt_run_write', return_value=['ok']) as run_mock,
         ):
             resp = self.client.post('/api/diag/apply_cfg', json={
                 'olt': 'OLT_C620',
@@ -116,6 +116,7 @@ class DiagVportEditTests(unittest.TestCase):
                 'do_write': False,
             })
         self.assertEqual(resp.status_code, 200)
+        self.assertTrue(run_mock.call_args.kwargs.get('checked'))
         sent_cmds = run_mock.call_args[0][1]
         self.assertEqual(sent_cmds, [
             ('conf t', '#'),

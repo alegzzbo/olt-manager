@@ -1,2 +1,1 @@
 -r requirements.txt
-gunicorn>=21.2,<28

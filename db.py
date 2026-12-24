@@ -28,7 +28,9 @@ log = logging.getLogger(__name__)
 # ─── CONNECTION ───────────────────────────────────────────────────────────────
 
 def _connect_sqlite():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    parent = os.path.dirname(DB_PATH)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA journal_mode=WAL')
@@ -50,6 +52,9 @@ def _connect_mariadb():
         charset='utf8mb4',
         cursorclass=pymysql.cursors.DictCursor,
         autocommit=False,
+        connect_timeout=5,
+        read_timeout=30,
+        write_timeout=30,
     )
 
 
@@ -156,7 +161,10 @@ def db_conn():
         yield conn
         conn.commit()
     except Exception:
-        conn.rollback()
+        try:
+            conn.rollback()
+        except Exception:
+            pass
         raise
     finally:
         conn.close()
@@ -262,6 +270,10 @@ _SCHEMA_SQLITE = '''
         operator    TEXT    DEFAULT '',
         notes       TEXT    DEFAULT ''
     );
+    CREATE INDEX IF NOT EXISTS idx_mig_sn      ON migrations(sn);
+    CREATE INDEX IF NOT EXISTS idx_mig_ts      ON migrations(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_mig_src_olt ON migrations(source_olt);
+    CREATE INDEX IF NOT EXISTS idx_mig_tgt_olt ON migrations(target_olt);
     CREATE TABLE IF NOT EXISTS audit_log (
         id        INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp TEXT NOT NULL,
@@ -292,6 +304,7 @@ _SCHEMA_SQLITE = '''
     CREATE INDEX IF NOT EXISTS idx_reg_olt      ON registrations(olt);
     CREATE INDEX IF NOT EXISTS idx_reg_ts       ON registrations(timestamp);
     CREATE INDEX IF NOT EXISTS idx_reg_operator ON registrations(operator);
+    CREATE INDEX IF NOT EXISTS idx_reg_olt_iface_ts ON registrations(olt, onu_iface, timestamp);
     CREATE TABLE IF NOT EXISTS oxidized_cache (
         id         INTEGER PRIMARY KEY AUTOINCREMENT,
         olt_name   TEXT NOT NULL,
@@ -340,6 +353,15 @@ _SCHEMA_SQLITE = '''
         olt_name  TEXT PRIMARY KEY,
         marker    TEXT,
         synced_at TEXT
+    );
+    CREATE TABLE IF NOT EXISTS uncfg_cache (
+        olt_name  TEXT NOT NULL,
+        sn        TEXT NOT NULL,
+        port      TEXT NOT NULL DEFAULT '',
+        seen_at   TEXT NOT NULL,
+        model     TEXT DEFAULT '',
+        version   TEXT DEFAULT '',
+        PRIMARY KEY (olt_name, sn)
     );
     CREATE TABLE IF NOT EXISTS olt_operation_journal (
         operation_id TEXT PRIMARY KEY,
@@ -445,6 +467,14 @@ _SCHEMA_MARIADB = '''
 
     CREATE INDEX IF NOT EXISTS idx_addr_login ON address_book(login);
 
+    CREATE TABLE IF NOT EXISTS esb_cache (
+        login       VARCHAR(128) PRIMARY KEY,
+        sn          VARCHAR(64),
+        result_json MEDIUMTEXT NOT NULL,
+        cached_at   DATETIME NOT NULL,
+        INDEX idx_esb_cache_sn (sn)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
     CREATE TABLE IF NOT EXISTS esb_cache_list (
         q          VARCHAR(256) PRIMARY KEY,
         list_json  MEDIUMTEXT   NOT NULL,
@@ -474,6 +504,11 @@ _SCHEMA_MARIADB = '''
     CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
     CREATE INDEX IF NOT EXISTS idx_reg_ts       ON registrations(timestamp);
     CREATE INDEX IF NOT EXISTS idx_reg_operator ON registrations(operator);
+    CREATE INDEX IF NOT EXISTS idx_reg_olt_iface_ts ON registrations(olt, onu_iface, timestamp);
+    CREATE INDEX IF NOT EXISTS idx_mig_sn       ON migrations(sn);
+    CREATE INDEX IF NOT EXISTS idx_mig_ts       ON migrations(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_mig_src_olt  ON migrations(source_olt);
+    CREATE INDEX IF NOT EXISTS idx_mig_tgt_olt  ON migrations(target_olt);
     CREATE INDEX IF NOT EXISTS idx_oxcache_iface ON oxidized_cache(onu_iface);
 
     CREATE TABLE IF NOT EXISTS olt_operation_journal (
@@ -549,9 +584,11 @@ def init_db() -> None:
                 conn.close()
         else:
             conn = _connect_sqlite()
-            conn.executescript(_SCHEMA_SQLITE)
-            conn.commit()
-            conn.close()
+            try:
+                conn.executescript(_SCHEMA_SQLITE)
+                conn.commit()
+            finally:
+                conn.close()
         log.info(f'DB init OK ({t})')
     except Exception as e:
         log.error(f'DB init failed ({t}): {e}')
@@ -566,6 +603,7 @@ def migrate_db() -> None:
     3. Import users.json   → app_users   if table is empty    (SQLite only)
     """
     if db_type() == 'mariadb':
+        conn = None
         try:
             conn = _connect_mariadb()
             with conn.cursor() as cur:
@@ -669,6 +707,11 @@ def migrate_db() -> None:
                     'CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action)',
                     'CREATE INDEX IF NOT EXISTS idx_reg_ts ON registrations(timestamp)',
                     'CREATE INDEX IF NOT EXISTS idx_reg_operator ON registrations(operator)',
+                    'CREATE INDEX IF NOT EXISTS idx_reg_olt_iface_ts ON registrations(olt, onu_iface, timestamp)',
+                    'CREATE INDEX IF NOT EXISTS idx_mig_sn ON migrations(sn)',
+                    'CREATE INDEX IF NOT EXISTS idx_mig_ts ON migrations(timestamp)',
+                    'CREATE INDEX IF NOT EXISTS idx_mig_src_olt ON migrations(source_olt)',
+                    'CREATE INDEX IF NOT EXISTS idx_mig_tgt_olt ON migrations(target_olt)',
                     'CREATE INDEX IF NOT EXISTS idx_oxcache_iface ON oxidized_cache(onu_iface)',
                 ]:
                     try:
@@ -676,11 +719,17 @@ def migrate_db() -> None:
                     except Exception:
                         pass  # index already exists
             conn.commit()
-            conn.close()
         except Exception as e:
             log.warning(f'MariaDB migration warning: {e}')
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
         return
 
+    conn = None
     try:
         conn = _connect_sqlite()
 
@@ -853,6 +902,11 @@ def migrate_db() -> None:
         conn.execute('CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_reg_ts       ON registrations(timestamp)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_reg_operator ON registrations(operator)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_reg_olt_iface_ts ON registrations(olt, onu_iface, timestamp)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_mig_sn       ON migrations(sn)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_mig_ts       ON migrations(timestamp)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_mig_src_olt  ON migrations(source_olt)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_mig_tgt_olt  ON migrations(target_olt)')
         conn.commit()
 
         # ── 3. Import settings.json → app_settings ────────────────────────────
@@ -892,14 +946,20 @@ def migrate_db() -> None:
                 conn.commit()
                 log.info(f'migrate_db: imported {len(users)} users from {USERS_FILE}')
 
-        conn.close()
         log.info('DB migrations OK')
     except Exception as e:
         log.warning(f'DB migration warning: {e}')
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def test_db_connection() -> tuple[bool, str]:
     t = db_type()
+    conn = None
     try:
         conn = get_db()
         if t == 'mariadb':
@@ -907,10 +967,15 @@ def test_db_connection() -> tuple[bool, str]:
                 cur.execute('SELECT 1')
         else:
             conn.execute('SELECT 1')
-        conn.close()
         return True, f'{t} connection OK'
     except Exception:
         return False, 'Connection failed'
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 # ─── SETTINGS (key/value in app_settings table) ───────────────────────────────
@@ -964,9 +1029,9 @@ def _load_settings_from_db(status: dict | None = None) -> dict:
             rows = fetchall(conn, "SELECT `key`, `value` FROM app_settings")
         db_ok = True
         if rows:
-            # Check if still in legacy format (single 'main' key)
-            keys = {r['key'] for r in rows}
-            if keys == {'main'} or (len(keys) == 1 and 'main' in keys):
+            # Check if still in legacy format (single 'main' key, ignoring internal keys)
+            keys = {r['key'] for r in rows} - {'_enc_key', '_enc_key_sha256', '_secret_key'}
+            if keys == {'main'}:
                 # Migrate from blob to key/value
                 blob_row = next(r for r in rows if r['key'] == 'main')
                 blob = json.loads(blob_row['value'])
@@ -978,8 +1043,8 @@ def _load_settings_from_db(status: dict | None = None) -> dict:
                 for r in rows:
                     if r['key'] == 'main':
                         continue  # skip legacy blob if mixed
-                    if r['key'] == '_enc_key':
-                        continue  # skip encryption key (handled by crypto module)
+                    if r['key'] in ('_enc_key', '_enc_key_sha256'):
+                        continue  # skip encryption key / rotation marker
                     try:
                         raw[r['key']] = json.loads(r['value'] or '{}')
                     except Exception:
@@ -1023,21 +1088,14 @@ def _save_settings_kv(s: dict) -> None:
         execute(conn, "DELETE FROM app_settings WHERE `key`='main'")
         sql = upsert_sql('app_settings', ['key', 'value'], 'key')
         for key, val in s.items():
-            if key == 'db':
+            if key in ('db', 'main', '_enc_key', '_enc_key_sha256'):
                 continue
             encoded = json.dumps(val, ensure_ascii=False)
             execute(conn, sql, (key, encoded))
 
 
-SETTINGS_LOAD_FAILED = -1
-
-
 def load_settings_with_version() -> tuple[dict, int]:
-    """Return a settings snapshot and the version captured under the same lock.
-
-    If the DB read failed, the snapshot is a non-cached fallback and the
-    version is SETTINGS_LOAD_FAILED: callers must not cache derived data.
-    """
+    """Return a settings snapshot and the version captured under the same lock."""
     global _settings_cache, _settings_version, _settings_epoch_seen
     with _settings_lock:
         _sync_settings_epoch()
@@ -1046,7 +1104,7 @@ def load_settings_with_version() -> tuple[dict, int]:
             snapshot = _load_settings_from_db(status=st)
             if not st.get('db_ok'):
                 # Не закрепляем DEFAULT_SETTINGS в кэше при сбое БД: следующий вызов перечитает БД.
-                version = SETTINGS_LOAD_FAILED
+                version = _settings_version
             else:
                 _settings_cache = snapshot
                 _settings_version += 1
@@ -1091,9 +1149,11 @@ def save_settings(s: dict) -> None:
 def save_setting_key(key: str, value) -> None:
     """Атомарно обновить один ключ настроек, не затрагивая остальные ключи."""
     global _settings_version, _settings_epoch_seen
-    if key in ('db', 'main', '_enc_key'):
+    if key in ('db', 'main', '_enc_key', '_enc_key_sha256'):
         raise ValueError(f'Forbidden setting key: {key!r}')
-    encoded = json.dumps(value, ensure_ascii=False)
+    from crypto import encrypt_settings
+    stored_val = encrypt_settings({key: value}, strict=True)[key]
+    encoded = json.dumps(stored_val, ensure_ascii=False)
     with _settings_lock:
         with db_conn() as conn:
             execute(conn, upsert_sql('app_settings', ['key', 'value'], 'key'),

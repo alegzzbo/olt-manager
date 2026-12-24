@@ -6,7 +6,11 @@ OLT name taken from System_name item if available, else host technical name.
 """
 from flask import Blueprint, jsonify, request
 from auth import login_required, admin_required
-from db import load_settings, save_settings
+from db import load_settings, save_settings, settings_write_lock
+try:
+    from app import safe_error
+except ImportError:
+    def safe_error(e): return str(e)
 import re as _re
 
 zabbix_bp = Blueprint('zabbix', __name__, url_prefix='/api/zabbix')
@@ -32,12 +36,14 @@ def _match_model(desc: str, models: list) -> tuple:
 @login_required
 @admin_required
 def preview():
-    d = request.json or {}
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify({'error': 'Некорректный запрос'}), 400
     s = load_settings()
     zbx_cfg = s.get('zabbix', {})
 
-    url    = d.get('url', '').strip()    or zbx_cfg.get('url', '')
-    token  = d.get('token', '').strip()  or zbx_cfg.get('token', '')
+    url    = str(d.get('url', '')).strip()    or zbx_cfg.get('url', '')
+    token  = str(d.get('token', '')).strip()  or zbx_cfg.get('token', '')
     models = d.get('models', [])         or zbx_cfg.get('models', ['C320'])
 
     if not url:
@@ -46,6 +52,11 @@ def preview():
         return jsonify({'error': 'Укажите Zabbix API Token в настройках'}), 400
     if not models:
         return jsonify({'error': 'Укажите хотя бы одну модель (например: C320)'}), 400
+    try:
+        from urlguard import validate_url
+        validate_url(url)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
 
     try:
         from zabbix_utils import ZabbixAPI
@@ -118,68 +129,76 @@ def preview():
     except ImportError:
         return jsonify({'error': 'pip install zabbix-utils'}), 500
     except Exception as e:
-        return jsonify({'error': str(e)}), 500
+        return jsonify({'error': safe_error(e)}), 500
 
 
 @zabbix_bp.post('/import')
 @login_required
 @admin_required
 def do_import():
-    d = request.json or {}
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify({'error': 'Некорректный запрос'}), 400
     candidates = d.get('candidates', [])
+    if not isinstance(candidates, list):
+        return jsonify({'error': 'candidates must be a list'}), 400
     mode       = d.get('mode', 'add_or_update')
 
-    s    = load_settings()
-    olts = s.get('olts', [])
-    name_map = {o['name']: i for i, o in enumerate(olts)}
-    ip_map   = {o['host'].strip(): i for i, o in enumerate(olts) if o.get('host')}
+    with settings_write_lock():
+        s    = load_settings()
+        olts = s.get('olts', [])
+        name_map = {o['name']: i for i, o in enumerate(olts)}
+        ip_map   = {o['host'].strip(): i for i, o in enumerate(olts) if o.get('host')}
 
-    added = updated = skipped = 0
-    dup_ip_skipped = 0
+        added = updated = skipped = 0
+        dup_ip_skipped = 0
 
-    for c in candidates:
-        name = c.get('name', '').strip()
-        ip   = c.get('host', '').strip()
-        if not name or not ip:
-            skipped += 1
-            continue
-
-        # Skip if this IP already belongs to a *different* OLT entry
-        if ip in ip_map and olts[ip_map[ip]]['name'] != name:
-            dup_ip_skipped += 1
-            continue
-
-        if name in name_map:
-            if mode in ('update_ip', 'add_or_update'):
-                old_ip = olts[name_map[name]]['host']
-                olts[name_map[name]]['host'] = ip
-                # Keep ip_map consistent
-                if old_ip in ip_map:
-                    del ip_map[old_ip]
-                ip_map[ip] = name_map[name]
-                updated += 1
-            else:
+        for c in candidates:
+            if not isinstance(c, dict):
                 skipped += 1
-        else:
-            if mode in ('add_new', 'add_or_update'):
-                olts.append({
-                    'name':      name,
-                    'host':      ip,
-                    'vendor':    c.get('vendor', 'zte'),
-                    'aliases':   [],
-                    'username':  '',
-                    'password':  '',
-                    'community': '',
-                })
-                idx = len(olts) - 1
-                name_map[name] = idx
-                ip_map[ip]     = idx
-                added += 1
-            else:
+                continue
+            name = str(c.get('name', '')).strip()
+            ip   = str(c.get('host', '')).strip()
+            if not name or not ip:
                 skipped += 1
+                continue
 
-    s['olts'] = olts
-    save_settings(s)
+            # Skip if this IP already belongs to a *different* OLT entry
+            if ip in ip_map and olts[ip_map[ip]]['name'] != name:
+                dup_ip_skipped += 1
+                continue
+
+            if name in name_map:
+                if mode in ('update_ip', 'add_or_update'):
+                    old_ip = olts[name_map[name]]['host']
+                    olts[name_map[name]]['host'] = ip
+                    # Keep ip_map consistent
+                    if old_ip in ip_map:
+                        del ip_map[old_ip]
+                    ip_map[ip] = name_map[name]
+                    updated += 1
+                else:
+                    skipped += 1
+            else:
+                if mode in ('add_new', 'add_or_update'):
+                    olts.append({
+                        'name':      name,
+                        'host':      ip,
+                        'vendor':    c.get('vendor', 'zte'),
+                        'aliases':   [],
+                        'username':  '',
+                        'password':  '',
+                        'community': '',
+                    })
+                    idx = len(olts) - 1
+                    name_map[name] = idx
+                    ip_map[ip]     = idx
+                    added += 1
+                else:
+                    skipped += 1
+
+        s['olts'] = olts
+        save_settings(s)
 
     return jsonify({
         'ok': True, 'added': added, 'updated': updated,

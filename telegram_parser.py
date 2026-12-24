@@ -23,8 +23,6 @@ def _fix_sn(sn: str) -> str:
         s = 'GPON' + s[4:]
     elif s[:4] == 'GP0N':
         s = 'GPON' + s[4:]
-    elif s[:5] == 'ZTEGС':  # кириллическая С
-        s = 'ZTEGC' + s[5:]
     # Fix O→0 in hex part (after prefix: GPON=4, ZTEGC=5, HWTC=4, ZXHN=4)
     prefixes = [('GPON', 4), ('ZTEGC', 5), ('HWTC', 4), ('ZXHN', 4)]
     for pfx, plen in prefixes:
@@ -46,6 +44,14 @@ _STOP_PATTERNS = [
     r'\bпароль\b', r'\bлогин\b', r'\butm\b', r'\bмб\b',
     r'\bап\b', r'\bмо\s+чс\b', r'\bплатная\s+точка\b',
 ]
+_RE_PHONE = re.compile(r'(\+7|8)[\s-]?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}')
+_RE_MONTH = re.compile(rf'\d+\s+(?:{_MONTHS})', re.I)
+_RE_STOP_LIST = [re.compile(p, re.I) for p in _STOP_PATTERNS]
+_RE_DAY = re.compile(rf'(?<=[\s,.\-\u2013\u2014])({_DAYS}).*$', re.I)
+_RE_MARKED_DATE = re.compile(r'[\s,;]+дата(?:\s*:\s*|\s+)\d{1,2}(?:\s*[-–—]\s*\d{1,2})?\s*$', re.I)
+_RE_RECONNECT = re.compile(r'\b(переоформление|переоформить|подкл|подключение)\b(?!\s+на\b).*', re.I)
+_RE_SPACES = re.compile(r'\s+')
+_RE_COMMAS = re.compile(r',\s*,')
 
 
 def _normalize(text) -> str:
@@ -66,19 +72,16 @@ def _clean_address(text: str) -> str:
     if not text:
         return ''
     text = text.replace('""', '"')
-    text = re.sub(r'(\+7|8)[\s-]?\(?\d{3}\)?[\s-]?\d{3}[\s-]?\d{2}[\s-]?\d{2}', '', text)
-    text = re.split(rf'\d+\s+(?:{_MONTHS})', text, flags=re.I)[0]
-    for pat in _STOP_PATTERNS:
-        text = re.split(pat, text, flags=re.I)[0]
-    text = re.sub(rf'(?<=[\s,.\-\u2013\u2014])({_DAYS}).*$', '', text, flags=re.I)
+    text = _RE_PHONE.sub('', text)
+    text = _RE_MONTH.split(text, maxsplit=1)[0]
+    for pat in _RE_STOP_LIST:
+        text = pat.split(text, maxsplit=1)[0]
+    text = _RE_DAY.sub('', text)
     # A bare number may be a house or flat number. Strip only marked dates.
-    text = re.sub(r'[\s,;]+дата(?:\s*:\s*|\s+)\d{1,2}(?:\s*[-–—]\s*\d{1,2})?\s*$',
-                  '', text, flags=re.I)
-    text = re.split(
-        r'\b(переоформление|переоформить|подкл|подключение)\b(?!\s+на\b).*',
-        text, flags=re.I)[0]
-    text = re.sub(r'\s+', ' ', text)
-    text = re.sub(r',\s*,', ',', text)
+    text = _RE_MARKED_DATE.sub('', text)
+    text = _RE_RECONNECT.split(text, maxsplit=1)[0]
+    text = _RE_SPACES.sub(' ', text)
+    text = _RE_COMMAS.sub(',', text)
     return text.strip(' ,.\n-')
 
 

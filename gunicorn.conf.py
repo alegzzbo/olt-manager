@@ -10,9 +10,11 @@
 # Set GUNICORN_WORKERS>1 only with OLT_CONNECTION_OWNER=service, MariaDB, and Redis.
 import os as _os
 worker_class   = 'gthread'
-workers        = max(1, int(_os.environ.get('GUNICORN_WORKERS', '1') or '1'))
+try:
+    workers    = max(1, int((_os.environ.get('GUNICORN_WORKERS', '1') or '1').strip()))
+except ValueError:
+    workers    = 1
 threads        = 32         # more concurrent HTTP requests — multiple browser tabs
-worker_connections = 1000
 
 # ── Binding ───────────────────────────────────────────────────────────────────
 # When behind a trusted reverse proxy (OLT_TRUSTED_PROXIES>0), default to loopback

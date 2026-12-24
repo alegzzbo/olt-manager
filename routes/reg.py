@@ -284,11 +284,16 @@ def get_profiles():
 @login_required
 def vlan_from_profile():
     """Get default VLAN from a service profile config. Uses Oxidized cache first."""
-    d = request.json or {}
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify({'error': 'bad json'}), 400
     olt_name = d.get('olt')
-    profile  = d.get('profile', '').strip()
+    profile  = str(d.get('profile', '')).strip()
     if not profile:
         return jsonify({'vlan': ''})
+    from cli_safe import RE_ONU_TYPE
+    if not RE_ONU_TYPE.fullmatch(profile):
+        return jsonify({'error': 'Некорректное имя профиля'}), 400
     if olt_rpc_route_enabled("OLT_RPC_REG_READS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
@@ -451,11 +456,11 @@ def _start_signal_poll_bg(olt_name: str, onu_iface: str, cfg: dict, sn: str = ''
         for attempt in range(1, 25):  # 24 × 10s = 4 minutes
             try:
                 await asyncio.sleep(10)
-                sigs = await asyncio.get_event_loop().run_in_executor(
+                sigs = await asyncio.get_running_loop().run_in_executor(
                     None, lambda: _poll_onu_signals(olt_name, cfg, onu_iface)
                 )
-                rx   = sigs.get('onu_rx') or sigs.get('olt_rx')
-                tx   = sigs.get('onu_tx') or sigs.get('olt_tx')
+                rx   = sigs['onu_rx'] if sigs.get('onu_rx') is not None else sigs.get('olt_rx')
+                tx   = sigs['onu_tx'] if sigs.get('onu_tx') is not None else sigs.get('olt_tx')
                 if rx is not None:
                     # ONU is online — write to DB and stop
                     try:
@@ -590,9 +595,15 @@ def _do_register(data: dict, user: str):
                                   pon_mng_cmds_edited=pon_mng_cmds_edited)
         write_cmd = vcmd(cfg, 'write')
         cmds_no_write = [c for c in cmds if c[0] != write_cmd]
-        outs = olt_run_write(olt_name, cmds_no_write, 30)
+        outs = olt_run_write(olt_name, cmds_no_write, 30, checked=True)
+        for out in outs or []:
+            if isinstance(out, str) and out.startswith('ERROR:'):
+                raise RuntimeError(out)
         # write separately with larger timeout — saves config to flash
-        olt_run_write(olt_name, [(write_cmd, p)], 90)
+        write_outs = olt_run_write(olt_name, [(write_cmd, p)], 90, checked=True)
+        for out in write_outs or []:
+            if isinstance(out, str) and out.startswith('ERROR:'):
+                raise RuntimeError(out)
         now = __import__('datetime').datetime.now().isoformat(sep=' ', timespec='seconds')
         # Log to registrations table
         try:
@@ -987,8 +998,9 @@ def check_replace():
             return jsonify({'found': [], 'config_vlans': [], 'vlan_match': True})
 
         # Filter to same port if selected_port given
-        same_port = [o for o in found if f'gpon-onu_{selected_port.replace("gpon-olt_","").replace("gpon-onu_","")}' in o] \
-                    if selected_port else []
+        port_prefix = selected_port.replace('gpon-olt_', '').replace('gpon-onu_', '').split(':')[0]
+        same_port = [o for o in found if o.startswith(f'gpon-onu_{port_prefix}:')] \
+                    if port_prefix else []
         candidates = same_port if same_port else found
 
         # 2. Read config of first candidate (target_onu from our own regex — already safe)
@@ -1004,7 +1016,7 @@ def check_replace():
 
         # 3. Extract VLANs from config
         config_vlans = list(dict.fromkeys(
-            re.findall(r'vlan\s+\S+\s+gemport\s+\d+\s+(?:cos\s+\d+\s+)?vlan\s+(\d+)', cfg_raw) +
+            re.findall(r'(?:service|vlan)\s+\S+\s+gemport\s+\d+\s+(?:cos\s+\d+\s+)?vlan\s+(\d+)', cfg_raw) +
             re.findall(r'vlan-filter\s+ethuni\s+\S+\s+pri\s+\d+\s+vlan\s+(\d+)', cfg_raw) +
             re.findall(r'onu-vlan\s+ethuni\s+\S+\s+up-mode\s+add\s+up-pri\s+\d+\s+up-vlan\s+(\d+)', cfg_raw) +
             re.findall(r'service-port\s+\d+\s+vport\s+\d+\s+user-vlan\s+(\d+)', cfg_raw) +
@@ -1114,7 +1126,9 @@ def save_signal():
     Updates the registrations row with signal levels.
     Body: {olt, onu_iface, sn}
     """
-    d = request.json or {}
+    d = request.get_json(silent=True) or {}
+    if not isinstance(d, dict):
+        return jsonify({'error': 'bad json'}), 400
     olt_name  = d.get('olt', '')
     onu_iface = d.get('onu_iface', '')
     # 'sn' field accepted in request body for API compatibility but not used internally
@@ -1122,6 +1136,11 @@ def save_signal():
 
     if not olt_name or not onu_iface:
         return jsonify({'error': 'olt and onu_iface required'}), 400
+    try:
+        from validators import safe_onu_iface
+        onu_iface = safe_onu_iface(onu_iface)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
 
     try:
         if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
@@ -1132,8 +1151,8 @@ def save_signal():
             cfg = get_olt_config(olt_name)
             sigs = _poll_onu_signals(olt_name, cfg, onu_iface)
 
-        rx = sigs.get('onu_rx') or sigs.get('olt_rx')
-        tx = sigs.get('onu_tx') or sigs.get('olt_tx')
+        rx = sigs['onu_rx'] if sigs.get('onu_rx') is not None else sigs.get('olt_rx')
+        tx = sigs['onu_tx'] if sigs.get('onu_tx') is not None else sigs.get('olt_tx')
 
         if rx is not None or tx is not None:
             from db import db_conn, execute as db_exec

@@ -32,25 +32,43 @@ logging.basicConfig(
 log = logging.getLogger('migrate')
 
 # ── Tables and their INSERT strategy ─────────────────────────────────────────
-# (table, [columns], unique_key_for_skip_check)
+# (table, [columns], ignore_duplicates)
 TABLES = [
-    ('app_settings',   ['key', 'value'],                                           'key'),
-    ('app_users',      ['username', 'password', 'role'],                           'username'),
-    ('migrations',     ['timestamp', 'sn', 'source_olt', 'source_port',
-                        'target_olt', 'target_port', 'operator', 'notes'],         None),
-    ('audit_log',      ['timestamp', 'username', 'action', 'olt', 'detail',
-                        'result'],                                                  None),
-    ('registrations',  ['timestamp', 'sn', 'olt', 'onu_iface', 'onu_type',
-                        'vlan', 'operator', 'description', 'signal_rx',
-                        'signal_tx'],                                               None),
-    ('oxidized_cache', ['olt_name', 'olt_ip', 'onu_iface', 'sn', 'onu_type',
-                        'updated_at'],                                              None),
-    ('oxidized_sync',  ['olt_name', 'marker', 'synced_at'],                        'olt_name'),
-    ('address_book',   ['sn', 'login', 'address', 'updated_at'],                   'sn'),
-    ('esb_cache',      ['login', 'sn', 'result_json', 'cached_at'],                'login'),
-    ('esb_cache_list', ['q', 'list_json', 'cached_at'],                            'q'),
-    ('uncfg_cache',    ['olt_name', 'sn', 'port', 'model', 'version', 'seen_at'],  None),
-    ('olt_profiles',   ['olt_name', 'name', 'vlan', 'updated_at'],                 None),
+    ('app_settings',        ['key', 'value'],                                           True),
+    ('app_users',           ['username', 'password', 'role', 'prefs'],                  True),
+    ('migrations',          ['timestamp', 'sn', 'source_olt', 'source_port',
+                             'target_olt', 'target_port', 'operator', 'notes'],         False),
+    ('audit_log',           ['timestamp', 'username', 'action', 'olt', 'detail',
+                             'result'],                                                  False),
+    ('registrations',       ['timestamp', 'sn', 'olt', 'onu_iface', 'onu_type',
+                             'vlan', 'operator', 'description', 'signal_rx',
+                             'signal_tx'],                                               False),
+    ('oxidized_cache',      ['olt_name', 'olt_ip', 'onu_iface', 'sn', 'onu_type',
+                             'updated_at'],                                              False),
+    ('oxidized_sync',       ['olt_name', 'marker', 'synced_at'],                        True),
+    ('oxidized_node_names', ['oxd_name', 'hostname', 'ip', 'updated_at'],               True),
+    ('address_book',        ['sn', 'login', 'address', 'updated_at'],                   True),
+    ('esb_cache',           ['login', 'sn', 'result_json', 'cached_at'],                True),
+    ('esb_cache_list',      ['q', 'list_json', 'cached_at'],                            True),
+    ('uncfg_cache',         ['olt_name', 'sn', 'port', 'model', 'version', 'seen_at'],  True),
+    ('olt_profiles',        ['olt_name', 'name', 'vlan', 'updated_at'],                 True),
+    ('olt_operation_journal', ['operation_id', 'fingerprint', 'operation_type', 'state',
+                               'olt', 'target', 'actor', 'result_json', 'created_at',
+                               'updated_at'],                                            True),
+    ('incidents',           ['id', 'dedup_key', 'scope', 'olt', 'port', 'status',
+                             'severity', 'cause_tag', 'cause_note', 'cause_json',
+                             'affected_ports', 'peak_stops', 'last_stops',
+                             'alerts_count', 'started_at', 'last_signal_at',
+                             'timeout_sec', 'analyzed_at', 'closed_at', 'closed_by',
+                             'close_reason', 'parent_id', 'olt_reach', 'term_json',
+                             'rca_json', 'enrich_error', 'sessions_total',
+                             'sessions_recovered', 'recovery_pct'],                      True),
+    ('incident_alerts',     ['id', 'incident_id', 'fingerprint', 'am_status',
+                             'alertname', 'starts_at', 'stops', 'labels',
+                             'annotations', 'received_at'],                              True),
+    ('incident_sessions',   ['id', 'incident_id', 'skey', 'login', 'mac', 'onu',
+                             'port', 'cause', 'stopped_at', 'started_at', 'recovered'],  True),
+    ('incident_logs',       ['id', 'incident_id', 'ts', 'host', 'msg'],                 True),
 ]
 
 def connect_sqlite(path: str):
@@ -78,10 +96,11 @@ def check_or_create_schema(maria_conn) -> bool:
     log.warning(f'Missing tables: {sorted(missing)}')
     log.info('Attempting to create schema via init_db()...')
     try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import db as _db
+        import incidents as _inc
         _db.init_db()
         _db.migrate_db()
+        _inc.ensure_tables()
         log.info('Schema created successfully')
         return True
     except Exception as e:
@@ -95,20 +114,7 @@ def table_exists_in_sqlite(sqlite_conn, table: str) -> bool:
         "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
     ).fetchone()
     return row is not None
-    try:
-        import pymysql
-        import pymysql.cursors
-    except ImportError:
-        log.error('pymysql not installed: pip install pymysql')
-        sys.exit(1)
 
-    # Import config — works when run from project root
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from config import DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD, DB_TYPE
-    if DB_TYPE.lower() != 'mariadb':
-        log.warning(f'OLT_DB_TYPE={DB_TYPE!r} — expected "mariadb". Continue anyway? [y/N] ', end='')
-        if input().strip().lower() != 'y':
-            sys.exit(0)
 
 def connect_mariadb(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME):
     conn = pymysql.connect(
@@ -124,7 +130,7 @@ def connect_mariadb(DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME):
 
 
 def migrate_table(sqlite_conn, maria_conn, table: str, cols: list[str],
-                  unique_key: str | None, truncate: bool, dry_run: bool) -> tuple[int, int]:
+                  ignore_dups: bool, truncate: bool, dry_run: bool) -> tuple[int, int]:
     """Returns (inserted, skipped)."""
     # Skip if table doesn't exist in SQLite (new tables added after migration)
     if not table_exists_in_sqlite(sqlite_conn, table):
@@ -139,22 +145,23 @@ def migrate_table(sqlite_conn, maria_conn, table: str, cols: list[str],
     if missing_cols:
         log.warning(f'  {table}: SQLite missing columns {missing_cols} — using NULL for them')
 
-    if effective_cols:
-        cur_sq = sqlite_conn.execute(f'SELECT {", ".join(effective_cols)} FROM {table}')
-    else:
+    if not effective_cols:
         log.info(f'  {table}: no matching columns — skip')
         return 0, 0
 
-    rows = cur_sq.fetchall()
-    if not rows:
+    total_rows = sqlite_conn.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
+    if not total_rows:
         log.info(f'  {table}: empty — skip')
         return 0, 0
 
-    log.info(f'  {table}: {len(rows)} rows from SQLite')
+    log.info(f'  {table}: {total_rows} rows from SQLite')
 
     if dry_run:
-        log.info(f'  {table}: [dry-run] would insert {len(rows)} rows')
-        return len(rows), 0
+        log.info(f'  {table}: [dry-run] would insert {total_rows} rows')
+        return total_rows, 0
+
+    col_index = {c: i for i, c in enumerate(effective_cols)}
+    col_map = [col_index.get(c) for c in cols]
 
     with maria_conn.cursor() as cur:
         if truncate:
@@ -165,33 +172,25 @@ def migrate_table(sqlite_conn, maria_conn, table: str, cols: list[str],
 
         placeholders = ', '.join(['%s'] * len(cols))
         col_list     = ', '.join(f'`{c}`' for c in cols)
-
-        if unique_key:
-            sql = (f'INSERT IGNORE INTO `{table}` ({col_list}) VALUES ({placeholders})')
-        else:
-            sql = (f'INSERT INTO `{table}` ({col_list}) VALUES ({placeholders})')
+        verb = 'INSERT IGNORE INTO' if ignore_dups else 'INSERT INTO'
+        sql = f'{verb} `{table}` ({col_list}) VALUES ({placeholders})'
 
         inserted = skipped = 0
-        batch = []
         BATCH_SIZE = 500
-
-        for row in rows:
-            # Build full row with NULLs for columns missing from SQLite
-            values = tuple(
-                row[effective_cols.index(c)] if c in effective_cols else None
-                for c in cols
-            )
-            batch.append(values)
-            if len(batch) >= BATCH_SIZE:
-                affected = sum(cur.execute(sql, v) or 1 for v in batch)
-                inserted += affected
-                skipped  += len(batch) - affected
-                batch = []
-
-        if batch:
-            affected = sum(cur.execute(sql, v) or 1 for v in batch)
+        cur_sq = sqlite_conn.execute(f'SELECT {", ".join(effective_cols)} FROM {table}')
+        while True:
+            chunk = cur_sq.fetchmany(BATCH_SIZE)
+            if not chunk:
+                break
+            batch = [
+                tuple(row[idx] if idx is not None else None for idx in col_map)
+                for row in chunk
+            ]
+            affected = cur.executemany(sql, batch)
+            if affected is None or affected < 0:
+                affected = len(batch)
             inserted += affected
-            skipped  += len(batch) - affected
+            skipped  += max(0, len(batch) - affected)
 
     maria_conn.commit()
     log.info(f'  {table}: inserted={inserted} skipped={skipped}')
@@ -206,7 +205,6 @@ def main():
     parser.add_argument('--sqlite',   default=None,        help='Path to SQLite file')
     args = parser.parse_args()
 
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from config import DB_PATH, DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME
     sqlite_path = args.sqlite or DB_PATH
 
@@ -226,15 +224,17 @@ def main():
             sys.exit(1)
 
     total_inserted = total_skipped = 0
-    for table, cols, unique_key in TABLES:
+    failed_tables = []
+    for table, cols, ignore_dups in TABLES:
         try:
             ins, skp = migrate_table(
                 sqlite_conn, maria_conn, table, cols,
-                unique_key, args.truncate, args.dry_run,
+                ignore_dups, args.truncate, args.dry_run,
             )
             total_inserted += ins
             total_skipped  += skp
         except Exception as e:
+            failed_tables.append(table)
             log.error(f'  {table}: FAILED — {e}')
             if not args.dry_run and maria_conn:
                 try:
@@ -250,6 +250,9 @@ def main():
     log.info(f'Done. Inserted: {total_inserted}, Skipped: {total_skipped}')
     if args.dry_run:
         log.info('[dry-run] Nothing was written to MariaDB')
+    if failed_tables:
+        log.error(f'Migration failed for tables: {failed_tables}')
+        sys.exit(1)
 
 
 if __name__ == '__main__':

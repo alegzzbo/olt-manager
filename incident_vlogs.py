@@ -50,16 +50,20 @@ def enabled(cfg: dict) -> bool:
 
 def run_query(cfg: dict, query: str, start: str, end: str, limit: int = 5000) -> list[dict]:
     import requests
+    from urlguard import validate_url
     url = (cfg.get('vlogs_url') or '').strip().rstrip('/')
     if not url.lower().startswith(('http://', 'https://')):
         raise ValueError('VictoriaLogs URL must start with http:// or https://')
+    validate_url(url)
     user = (cfg.get('vlogs_user') or '').strip()
     auth = (user, cfg.get('vlogs_password', '') or '') if user else None
     timeout = max(1, int(cfg.get('vlogs_timeout') or 20))
     r = requests.post(url + '/select/logsql/query',
                       data={'query': query, 'start': to_utc_iso(start), 'end': to_utc_iso(end),
                             'limit': limit},
-                      auth=auth, timeout=timeout)
+                      auth=auth, timeout=timeout, allow_redirects=False)
+    if 300 <= r.status_code < 400:
+        raise ValueError(f'VictoriaLogs: redirect ({r.status_code}) blocked')
     r.raise_for_status()
     out = []
     for line in r.text.splitlines():

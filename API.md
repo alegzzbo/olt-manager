@@ -841,7 +841,7 @@ import json
 import urllib.parse
 import urllib.request
 
-API = 'http://10.21.250.22:5000'
+API = 'http://192.0.2.22:5000'
 KEY = 'ВАШ_КЛЮЧ'
 
 
