@@ -1,13 +1,13 @@
 """HTML page routes."""
 from flask import Blueprint, render_template, redirect, url_for, session, request
-from auth import login_required
+from auth import login_required, refresh_session
 
 pages_bp = Blueprint('pages', __name__)
 
 
 @pages_bp.get('/login')
 def login_page():
-    if 'user' in session:
+    if refresh_session() is not None:
         if session.get('role') == 'installer':
             return redirect(url_for('pages.installer'))
         nxt = request.args.get('next', '')
@@ -31,3 +31,10 @@ def index():
 def installer():
     """Mobile-friendly unconfigured ONU registration page for field installers."""
     return render_template('installer.html')
+
+
+@pages_bp.get('/myip')
+@login_required
+def myip():
+    """Display user's external IP address and basic geo info."""
+    return render_template('myip.html')

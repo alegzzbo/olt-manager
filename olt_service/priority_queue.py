@@ -31,10 +31,13 @@ class _Job:
 
 
 class OltPriorityQueue:
-    def __init__(self, *, concurrency=1, max_pending=64, aging_seconds=5.0):
+    def __init__(self, *, concurrency=1, max_pending=64, aging_seconds=5.0,
+                 clock=None):
         if concurrency < 1 or max_pending < 1 or aging_seconds <= 0:
             raise ValueError('invalid queue limits')
         self._loop = asyncio.get_running_loop()
+        # Injectable clock (tests): used for aging/ordering only; timeouts use the loop.
+        self._now = clock or self._loop.time
         self._concurrency = concurrency
         self._max_pending = max_pending
         self._aging = aging_seconds
@@ -65,7 +68,7 @@ class OltPriorityQueue:
             if self._closed:
                 raise QueueClosed('queue closed')
             raise QueueFull('queue full')
-        job = _Job(priority, self._loop.time(), factory, self._loop.create_future())
+        job = _Job(priority, self._now(), factory, self._loop.create_future())
         self._stats['submitted'] += 1
         self._pending.append(job)
         self._idle.clear()
@@ -99,7 +102,7 @@ class OltPriorityQueue:
 
     def _dispatch(self):
         while not self._closed and self._pending and len(self._active) < self._concurrency:
-            now = self._loop.time()
+            now = self._now()
             job = min(self._pending, key=lambda j: (max(0, int(j.priority) - int((now-j.submitted)/self._aging)), j.submitted))
             self._pending.remove(job)
             job.timer.cancel()

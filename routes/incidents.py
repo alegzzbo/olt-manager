@@ -52,20 +52,42 @@ def list_():
             raise ValueError()
     except ValueError:
         return jsonify({'error': 'Некорректный диапазон дат'}), 400
-    return jsonify({'incidents': inc.list_incidents(request.args.get('archive') == '1', date_from=start, date_to=end)})
+    try:
+        page = max(1, int(request.args.get('page', 1)))
+        per_page = min(200, max(1, int(request.args.get('per_page', 200))))
+    except ValueError:
+        return jsonify({'error': 'Некорректный номер или размер страницы'}), 400
+    try:
+        result = inc.incident_page(
+            request.args.get('archive') == '1', date_from=start, date_to=end,
+            page=page, per_page=per_page, search=request.args.get('search', ''),
+            login=request.args.get('login', ''),
+            sort=request.args.get('sort', ''), order=request.args.get('order', 'desc'),
+            by_closure=request.args.get('date_field') == 'closed_at',
+        )
+    except inc.IncidentSortError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify(result)
 
 
 @incidents_bp.get('/api/incidents/<int:iid>')
 @login_required
 def get_(iid):
-    d = inc.get_incident(iid)
+    try:
+        page = max(1, int(request.args['pending_page'])) if 'pending_page' in request.args else 0
+    except ValueError:
+        return jsonify({'error': 'Некорректная страница абонентов'}), 400
+    d = inc.get_incident(iid, pending_page=page, login=request.args.get('login', ''))
     return (jsonify(d), 200) if d else (jsonify({'error': 'Не найдено'}), 404)
 
 
 @incidents_bp.post('/api/incidents/<int:iid>/close')
 @login_required
 def close_(iid):
-    reason = str((request.json or {}).get('reason') or '').strip()
+    body = request.get_json(silent=True)
+    reason = str((body if isinstance(body, dict) else {}).get('reason') or '').strip()
+    if not reason:
+        return jsonify({'error': 'Укажите причину закрытия аварии'}), 400
     if not inc.close_incident(iid, get_current_user() or '', reason):
         return jsonify({'error': 'Авария не найдена или уже закрыта'}), 404
     try:

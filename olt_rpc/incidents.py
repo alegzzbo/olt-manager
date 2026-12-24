@@ -10,6 +10,7 @@ from typing import Any
 
 _OLT_RE = re.compile(r"^[^;|\x00-\x1f\x7f-\x9f]{1,128}$")
 _PORT_RE = re.compile(r"^gpon-olt_\d+/\d+/\d+$")
+_ONU_RE = re.compile(r"gpon-onu_([0-9]{1,3})/([0-9]{1,3})/([0-9]{1,3}):([0-9]{1,4})")
 _IFACE_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,64}$")
 _HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,252}$")
 
@@ -156,6 +157,54 @@ def _enrich_sync(olt: str, ports: list[str], window_min: int,
             snmp_error = str(exc)[:250]
     return {"configured": True, "reach": reach, "snmp": summary,
             "snmp_error": snmp_error}
+
+
+def onus_working_sync(olt: str, ifaces: list[str]) -> bool:
+    """Require a fresh working phase for every requested ONU on this OLT."""
+    from olt_driver import get_olt_config
+    from snmp import snmp_onu_states_get
+
+    if not isinstance(ifaces, list) or not 1 <= len(ifaces) <= 2048:
+        raise ValueError("ifaces must contain 1..2048 ONU interfaces")
+    for iface in ifaces:
+        match = _ONU_RE.fullmatch(iface) if isinstance(iface, str) else None
+        if not match or not all(1 <= int(n) <= 255 for n in match.groups()[:3]) or not int(match[4]):
+            raise ValueError("invalid GPON ONU interface")
+    cfg = get_olt_config(_olt(olt))
+    if not cfg.get("community") or cfg.get("vendor", "zte") not in ("zte", "zte_c620"):
+        return False
+    states = snmp_onu_states_get(cfg["host"], cfg["community"], ifaces, timeout=10.0, phase_only=True)
+    return ({s["onu_iface"] for s in states} == set(ifaces)
+            and all(s["status"] == "working" for s in states))
+
+
+def onu_states_sync(olt: str, port: str) -> dict:
+    """Фазы ONU порта и время их последнего отключения (SNMP)."""
+    from olt_driver import get_olt_config
+    from snmp import get_port_states_snmp_sync, get_port_offline_info_snmp_sync
+
+    if not isinstance(port, str) or not _PORT_RE.fullmatch(port):
+        raise ValueError("valid GPON OLT port is required")
+    cfg = get_olt_config(_olt(olt))
+    if not cfg.get("community") or not str(cfg.get("vendor", "zte")).startswith("zte"):
+        return {"states": [], "offline": {}}
+    states = get_port_states_snmp_sync(cfg["host"], cfg["community"], port)
+    offline = get_port_offline_info_snmp_sync(cfg["host"], cfg["community"], port)
+    return {"states": states,
+            "offline": {str(lead): v.get("time", "") for lead, v in offline.items()}}
+
+
+async def onu_states(params: dict) -> dict:
+    if not isinstance(params, dict):
+        raise ValueError("invalid parameters")
+    return await asyncio.to_thread(onu_states_sync, params.get("olt"), params.get("port"))
+
+
+async def onus_working(params: dict) -> dict:
+    if not isinstance(params, dict):
+        raise ValueError("invalid parameters")
+    result = await asyncio.to_thread(onus_working_sync, params.get("olt"), params.get("ifaces"))
+    return {"working": result}
 
 
 async def olt_enrichment(params: dict) -> dict:

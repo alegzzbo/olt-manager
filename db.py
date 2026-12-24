@@ -1029,8 +1029,15 @@ def _save_settings_kv(s: dict) -> None:
             execute(conn, sql, (key, encoded))
 
 
+SETTINGS_LOAD_FAILED = -1
+
+
 def load_settings_with_version() -> tuple[dict, int]:
-    """Return a settings snapshot and the version captured under the same lock."""
+    """Return a settings snapshot and the version captured under the same lock.
+
+    If the DB read failed, the snapshot is a non-cached fallback and the
+    version is SETTINGS_LOAD_FAILED: callers must not cache derived data.
+    """
     global _settings_cache, _settings_version, _settings_epoch_seen
     with _settings_lock:
         _sync_settings_epoch()
@@ -1039,10 +1046,15 @@ def load_settings_with_version() -> tuple[dict, int]:
             snapshot = _load_settings_from_db(status=st)
             if not st.get('db_ok'):
                 # Не закрепляем DEFAULT_SETTINGS в кэше при сбое БД: следующий вызов перечитает БД.
-                return copy.deepcopy(snapshot), _settings_version
-            _settings_cache = snapshot
-            _settings_version += 1
-        return copy.deepcopy(_settings_cache), _settings_version
+                version = SETTINGS_LOAD_FAILED
+            else:
+                _settings_cache = snapshot
+                _settings_version += 1
+                version = _settings_version
+        else:
+            snapshot = _settings_cache
+            version = _settings_version
+    return copy.deepcopy(snapshot), version
 
 
 def settings_version() -> int:

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import incident_vlogs as vl
 import incidents
-from db import db_conn, execute, fetchone, init_db
+from db import db_conn, execute, executemany, fetchone, init_db
 
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -74,6 +74,61 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         q_leg = vl.radius_query(c2, ['OLT1'], 'gpon-olt_1/5/3', 'Stop')
         self.assertIn('"Custom-CID":~', q_leg)
 
+    def test_snmp_close_marks_onu_not_session(self):
+        with db_conn() as c:
+            iid = execute(c, 'INSERT INTO incidents (dedup_key, olt, scope, status, started_at, last_signal_at) '
+                             "VALUES ('k','O','port','active','2026-01-01 00:00:00','2026-01-01 00:00:00')")
+            sid = execute(c, 'INSERT INTO incident_sessions (incident_id,skey,login,onu) VALUES (?,?,?,?)',
+                          (iid, 'u', 'u', 'gpon-onu_1/1/1:1'))
+        with patch('incidents._emit_update'), patch('incidents.threading.Thread'):
+            self.assertTrue(incidents._mark_recovered(iid, checked_onus={sid: 'gpon-onu_1/1/1:1'}))
+        row = incidents.get_incident(iid)
+        session = row['sessions'][0]
+        self.assertEqual((session['recovered'], session['started_at'], session['onu_up']), (0, '', 1))
+        self.assertEqual((row['onu_recovered'], row['sessions_recovered'], row['recovery_pct']), (1, 0, 100))
+
+    def test_onu_only_close_waits_for_stop_catchup(self):
+        now = incidents._now()
+        with db_conn() as c:
+            iid = execute(c, 'INSERT INTO incidents (dedup_key, olt, scope, status, started_at, last_signal_at, '
+                             "sessions_total, sessions_restored) VALUES ('k','O','port','active',?,?,1,1)", (now, now))
+            execute(c, 'INSERT INTO incident_sessions (incident_id,skey,login,onu_up) VALUES (?,?,?,1)',
+                    (iid, 'u', 'u'))
+        self.assertFalse(incidents._mark_recovered(iid))
+
+    def test_onu_states_use_rpc_when_service_owns_olt(self):
+        env = {'OLT_CONNECTION_OWNER': 'service', 'OLT_CONNECTION_PROCESS': 'flask'}
+        with patch.dict('os.environ', env), \
+             patch('olt_rpc.adapter.OltReadOnlyRpcAdapter') as adapter, \
+             patch('snmp.get_port_states_snmp_sync') as direct:
+            incidents._onu_states('O', 'gpon-olt_1/1/1')
+        adapter.return_value.incidents_onu_states.assert_called_once_with('O', 'gpon-olt_1/1/1')
+        direct.assert_not_called()
+
+    def test_onu_up_counts_only_after_real_drop(self):
+        from db import fetchone
+        ocfg = {'host': '192.0.2.1', 'community': 'x', 'vendor': 'zte'}
+        with db_conn() as c:
+            for sn in ('SN1', 'SN2'):
+                execute(c, 'INSERT INTO incident_sessions (incident_id,skey,login,sn,port,stopped_at) '
+                           'VALUES (?,?,?,?,?,?)', (1, sn, sn, sn, 'gpon-olt_1/1/1', '2026-12-22 10:00:00'))
+        states = [{'lead': i, 'sn': f'SN{i}', 'phase': 'working'} for i in (1, 2)]
+        with patch('snmp.get_port_states_snmp_sync', return_value=states), \
+             patch('olt_driver.get_olt_config', return_value=ocfg), \
+             patch('snmp.get_port_offline_info_snmp_sync',
+                   return_value={1: {'time': '2026-12-22 10:00:05'}}):
+            incidents._check_onu(1, 'O', ocfg)
+        with db_conn() as c:
+            row = fetchone(c, 'SELECT SUM(onu_up) AS n, MIN(sn) AS s FROM incident_sessions WHERE onu_up=1')
+        self.assertEqual((row['n'], row['s']), (1, 'SN1'))
+
+    def test_stop_ids_distinguish_new_session_from_stopped_one(self):
+        cfg = dict(incidents.DEFAULTS)
+        rec = {'radius_user': 'u1', 'session_id': 'old', 'circuit_port': '1/1/14'}
+        with patch('incident_vlogs.run_query', return_value=[rec]):
+            ids = vl.fetch_stop_ids(cfg, ['OLT1'], '', '2026-12-22 10:00:00', '2026-12-22 11:00:00')
+        self.assertEqual(ids, {('u1', 'old')})
+
     def test_auto_enrichment_populates_logins_and_recovery_from_vlogs(self):
         cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.svc.ccs.ru', vlogs_user='oltman',
                    vlogs_password='pw', notify_delay_sec=0)
@@ -128,6 +183,60 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertEqual([s['login'] for s in detail['sessions']], ['sub_beta', 'sub_alpha'])
         self.assertEqual(detail['logs'][0]['host'], '10.21.108.2')
 
+    def test_start_received_before_stop_counts_as_recovered(self):
+        cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.svc.ccs.ru', vlogs_user='oltman',
+                   vlogs_password='pw', notify_delay_sec=0)
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('incidents.threading.Thread'):
+            res = incidents.process_webhook({
+                'alerts': [{
+                    'status': 'firing',
+                    'labels': {
+                        'alertname': 'RadiusMassDisconnects',
+                        'severity': 'warning',
+                        'instance': 'OLT_Pokrov-1/2/7',
+                        'service': 'radius',
+                        'timeout': '172800',
+                        'description': 'За 90 секунд: 2 уникальных абонентов.',
+                    },
+                    'annotations': {},
+                    'fingerprint': 'fp-vl-early',
+                }]
+            })
+        iid = res['created'][0]
+
+        stop_rows = [
+            {'_time': '2026-12-16T12:00:01Z', 'circuit_node': 'OLT_Pokrov', 'circuit_port': '1/2/7',
+             'circuit_llid': '5', 'radius_user': 'sub_alpha', 'session_id': 'old', 'client_mac': '00:11:22:33:44:55'},
+            {'_time': '2026-12-16T12:00:02Z', 'circuit_node': 'OLT_Pokrov', 'circuit_port': '1/2/7',
+             'circuit_llid': '8', 'radius_user': 'sub_beta', 'client_mac': '00:11:22:33:44:66'},
+        ]
+        log_rows = [
+            {'_time': '2026-12-16T12:00:00Z', 'host': '10.21.108.2', 'olt': 'OLT_Pokrov',
+             'gpon_status': 'alarm', 'gpon_port': '1/2/7', 'gpon_key': 'ZTEG1'},
+        ]
+
+        def fake_run_query(_cfg, query, _start, _end, limit=5000):
+            if '"status":="Stop"' in query:
+                return stop_rows
+            if '"status":="Start"' in query:
+                return [stop_rows[0] | {'_time': '2026-12-16T11:59:30Z', 'status': 'Start', 'session_id': 'new'}]
+            return log_rows
+
+        with patch('incidents.cfg', return_value=cfg), \
+             patch('incidents.load_settings', return_value={'olts': [{'name': 'OLT_Pokrov', 'host': '10.21.108.2', 'vendor': 'zte'}]}), \
+             patch('incidents.host_alive', return_value=True), \
+             patch('incident_vlogs.run_query', side_effect=fake_run_query):
+            incidents.enrich(iid, force=True)
+            incidents.check_recovery(iid)
+
+        detail = incidents.get_incident(iid)
+        self.assertEqual(detail['sessions_total'], 2)
+        self.assertEqual(detail['sessions_recovered'], 1)
+        self.assertEqual(detail['status'], 'partial')
+        self.assertEqual([s['login'] for s in detail['sessions']], ['sub_beta', 'sub_alpha'])
+        self.assertEqual(detail['logs'][0]['host'], '10.21.108.2')
+
     def test_manual_close_persists_reason_and_ui_renders_it(self):
         cfg = dict(incidents.DEFAULTS)
         with patch('incidents.cfg', return_value=cfg), \
@@ -163,6 +272,109 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertIn('function _brasLink(', js)
         self.assertIn('addrGoToBras(', js)
         self.assertIn('?module=bras&q=', js)
+
+    def test_recently_closed_old_incident_is_first_before_archive_limit(self):
+        started = '2026-01-01 10:00:00'
+        with db_conn() as c:
+            execute(c, 'INSERT INTO incidents (dedup_key, olt, started_at, last_signal_at) '
+                       'VALUES (?,?,?,?)', ('old', 'OLT1', started, started))
+            iid = fetchone(c, 'SELECT id FROM incidents')['id']
+            executemany(c, 'INSERT INTO incidents (dedup_key, olt, started_at, last_signal_at, status, closed_at) '
+                           'VALUES (?,?,?,?,?,?)', [
+                (str(n), 'OLT2', started, started, 'recovered', '2026-02-01 12:00:00') for n in range(201)
+            ])
+        with patch('incidents._now', return_value='2026-03-01 23:59:59'), patch('incidents._emit'):
+            self.assertTrue(incidents.close_incident(iid, 'operator', 'проверено'))
+        rows = incidents.list_incidents(archive=True)
+        self.assertEqual(len(rows), 200)
+        self.assertEqual(rows[0]['id'], iid)
+        self.assertGreater(rows[1]['id'], rows[2]['id'])
+        last = incidents.incident_page(True, page=99, per_page=50)
+        self.assertEqual((last['page'], last['total'], len(last['incidents'])), (5, 202, 2))
+        self.assertEqual(last['incidents'][0]['id'], iid + 2)
+        self.assertNotIn(iid, [r['id'] for r in incidents.list_incidents(True, sort='id')])
+        self.assertEqual(incidents.list_incidents(True, sort='id', order='asc')[0]['id'], iid)
+        dates = dict(archive=True, date_from='2026-03-01', date_to='2026-03-01')
+        self.assertFalse(incidents.list_incidents(**dates))
+        self.assertEqual([r['id'] for r in incidents.list_incidents(**dates, by_closure=True)], [iid])
+
+    def test_incident_login_api_uses_exact_radius_login_in_archive(self):
+        from flask import Flask
+        from routes.incidents import incidents_bp
+
+        app = Flask(__name__)
+        app.secret_key = 'test'
+        app.register_blueprint(incidents_bp)
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess['user'] = 'operator'
+        with db_conn() as c:
+            iid = execute(c, "INSERT INTO incidents (dedup_key, olt, status, started_at, last_signal_at) "
+                             "VALUES ('old','OLT1','closed','2026-03-01 10:00:00','2026-03-01 10:01:00')")
+            executemany(c, 'INSERT INTO incident_sessions (incident_id,skey,login,recovered) VALUES (?,?,?,?)',
+                        [(iid, 'аб_%+1', 'Аб_%+1', 0), (iid, 'other', 'other', 1), (iid, 'no-login', '', 0)])
+        query = {'login': 'АБ_%+1'}
+        self.assertEqual(client.get('/api/incidents', query_string=query).json['total'], 0)
+        result = client.get('/api/incidents', query_string=dict(query, archive=1, search='olt1')).json
+        row, = result['incidents']
+        self.assertEqual((row['id'], row['login_recovered']), (iid, 0))
+        for value in ('Аб_', 'Аб_%', 'no-login', 'other1', "' OR 1=1 --"):
+            res = client.get('/api/incidents', query_string={'archive': 1, 'login': value})
+            self.assertEqual(res.json['total'], 0)
+        detail = client.get(f'/api/incidents/{iid}', query_string=query).json
+        self.assertEqual(detail['session_login'], query['login'])
+        self.assertEqual([s['login'] for s in detail['sessions']], ['Аб_%+1'])
+
+    def test_incident_sort_api(self):
+        from flask import Flask
+        from routes.incidents import incidents_bp
+
+        app = Flask(__name__)
+        app.secret_key = 'test'
+        app.register_blueprint(incidents_bp)
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess['user'] = 'operator'
+        with db_conn() as c:
+            executemany(c, 'INSERT INTO incidents (dedup_key, olt, started_at, last_signal_at, '
+                           'peak_stops, recovery_pct, status, closed_at, cause_tag, close_reason) '
+                           "VALUES (?,?,'2026-01-01 00:00:00','2026-01-01 00:00:00',?,?,?,?,?,?)", [
+                ('a', 'OLT3', 2, 9, 'active', '', 'mass_los', ''),
+                ('b', 'OLT1', 10, 100, 'partial', '', 'mass_dying_gasp', ''),
+                ('c', 'OLT2', 4, -1, 'active', '', '', ''),
+                ('d', 'OLT4', 5, 0, 'closed', '2026-03-01 10:00:00', '', 'Ручное закрытие'),
+                ('e', 'OLT5', 1, 100, 'recovered', '2026-02-01 10:00:00', '', 'auto'),
+            ])
+
+        def objects(query):
+            res = client.get('/api/incidents?' + query)
+            self.assertEqual(res.status_code, 200)
+            return [r['olt'] for r in res.get_json()['incidents']]
+
+        self.assertEqual(objects(''), ['OLT2', 'OLT1', 'OLT3'])
+        self.assertEqual(objects('sort=title&order=asc'), ['OLT1', 'OLT2', 'OLT3'])
+        self.assertEqual(objects('sort=peak_stops&order=desc'), ['OLT1', 'OLT2', 'OLT3'])
+        self.assertEqual(objects('sort=recovery_pct&order=asc'), ['OLT3', 'OLT1', 'OLT2'])
+        self.assertEqual(objects('sort=recovery_pct&order=desc'), ['OLT1', 'OLT3', 'OLT2'])
+        self.assertEqual(objects('sort=cause_tag&order=desc')[0], 'OLT3')
+        self.assertEqual(objects('archive=1&sort=status&order=asc'), ['OLT5', 'OLT4'])
+        self.assertEqual(objects('archive=1&sort=close_reason&order=asc'), ['OLT5', 'OLT4'])
+        self.assertEqual(objects('archive=1&sort=closed_at&order=asc'), ['OLT5', 'OLT4'])
+        self.assertEqual(objects('archive=1&date_field=closed_at&from=2026-03-01'), ['OLT4'])
+        self.assertEqual(objects('archive=1&per_page=1&page=2'), ['OLT5'])
+        self.assertEqual(objects('archive=1&search=ручное'), ['OLT4'])
+        self.assertEqual(objects('search=olt1&per_page=1'), ['OLT1'])
+        self.assertEqual(objects('search=OLT_'), [])
+        first = client.get('/api/incidents?per_page=1').get_json()
+        self.assertEqual((first['page'], first['per_page'], first['total']), (1, 1, 3))
+        self.assertEqual(objects('search=%23' + str(first['incidents'][0]['id'])), ['OLT2'])
+        url = '/api/incidents/' + str(first['incidents'][0]['id'])
+        self.assertEqual(client.post(url + '/close', json={'reason': '  '}).status_code, 400)
+        self.assertEqual(client.get(url + '?pending_page=abc').status_code, 400)
+        self.assertEqual(client.get(url + '?pending_page=1').get_json()['pending_total'], 0)
+        for invalid in ('sort=other', 'sort=closed_at', 'sort=id,olt', 'order=asc%20LIMIT%201',
+                        'page=foo', 'per_page=bar'):
+            self.assertEqual(client.get('/api/incidents?' + invalid).status_code, 400)
 
     def test_authenticated_api_rate_limit_allows_bursts_beyond_anon_quota(self):
         import app as appmod
@@ -262,7 +474,7 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         with patch('incidents._emit', side_effect=lambda ev, data: emitted.append((ev, dict(data)))), \
              patch('incidents._send'):
             incidents._notify_new(iid)
-            incidents._mark_recovered(iid, 'Alertmanager recovery')
+            incidents._mark_recovered(iid, by_alert=True)
 
         ev_new, data_new = emitted[0]
         self.assertEqual(ev_new, 'incident_new')
@@ -273,6 +485,7 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         ev_upd, data_upd = emitted[1]
         self.assertEqual(ev_upd, 'incident_update')
         self.assertEqual(data_upd['status'], 'recovered')
+        self.assertEqual(data_upd['close_reason'], 'Восстановлено по алерту VictoriaLogs')
         self.assertEqual(data_upd['olt'], 'OLT_Pokrov')
         self.assertEqual(data_upd['port'], 'gpon-olt_1/2/7')
         self.assertEqual(data_upd['title'], 'OLT_Pokrov gpon-olt_1/2/7')
@@ -342,7 +555,8 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         mid = incidents.get_incident(iid)
         self.assertEqual(mid['status'], 'recovered')
         self.assertEqual(mid['olt_reach'], 'down')
-        self.assertEqual(mid['close_reason'], 'Alertmanager recovery')
+        self.assertEqual(mid['close_reason'], 'Восстановлено по алерту VictoriaLogs')
+        self.assertEqual(mid['pending'], 1)
         orig_closed_at = mid['closed_at']
         self.assertTrue(orig_closed_at)
         self.assertEqual(mid['sessions'][0]['started_at'], '')
@@ -359,7 +573,8 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertEqual(after['status'], 'recovered')
         self.assertEqual(after['closed_at'], orig_closed_at)
         self.assertEqual(after['closed_by'], 'auto')
-        self.assertEqual(after['close_reason'], 'Alertmanager recovery')
+        self.assertEqual(after['close_reason'], mid['close_reason'])
+        self.assertEqual(after['pending'], 0)
         self.assertEqual(after['sessions_recovered'], 1)
         self.assertEqual(after['recovery_pct'], 100)
         self.assertEqual(after['olt_reach'], 'down')

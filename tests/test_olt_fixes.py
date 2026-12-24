@@ -310,6 +310,67 @@ class DiagAndApiActionTests(unittest.TestCase):
             })
         self.assertEqual(resp_unreach.status_code, 503)
 
+    def test_flap_lock_and_unlock_modes_legacy(self):
+        with (
+            patch('time.sleep') as sleep,
+            patch('routes.diag.olt_run_write', return_value=['locked']) as wr,
+        ):
+            resp = self.client.post('/api/diag/port_action', json={
+                'olt': 'OLT1', 'action': 'flap',
+                'onu_addr': 'gpon-onu_1/1/1:2', 'ports': ['1', '2'],
+                'mode': 'lock',
+            })
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(wr.call_count, 1)
+        cmds_text = ' '.join(c[0] for c in wr.call_args.args[1])
+        self.assertIn('state lock', cmds_text)
+        self.assertNotIn('state unlock', cmds_text)
+        sleep.assert_not_called()
+        self.assertEqual(self.diag_audit.call_args.args[1], 'port_action:eth_lock')
+
+        with (
+            patch('time.sleep') as sleep,
+            patch('routes.diag.olt_run_write', side_effect=OltOutputError('%Error lock failed')) as wr,
+        ):
+            resp_fail = self.client.post('/api/diag/port_action', json={
+                'olt': 'OLT1', 'action': 'flap',
+                'onu_addr': 'gpon-onu_1/1/1:2', 'ports': ['1'],
+                'mode': 'lock',
+            })
+        self.assertEqual(resp_fail.status_code, 502)
+        self.assertEqual(wr.call_count, 1)
+        sleep.assert_not_called()
+
+        with (
+            patch('time.sleep') as sleep,
+            patch('routes.diag.olt_run_write', return_value=['unlocked']) as wr,
+        ):
+            resp_up = self.client.post('/api/diag/port_action', json={
+                'olt': 'OLT1', 'action': 'flap',
+                'onu_addr': 'gpon-onu_1/1/1:2', 'ports': ['2'],
+                'mode': 'unlock',
+            })
+        self.assertEqual(resp_up.status_code, 200)
+        self.assertEqual(wr.call_count, 1)
+        cmds_text = ' '.join(c[0] for c in wr.call_args.args[1])
+        self.assertIn('state unlock', cmds_text)
+        self.assertNotIn('state lock', cmds_text)
+        sleep.assert_not_called()
+        self.assertEqual(self.diag_audit.call_args.args[1], 'port_action:eth_unlock')
+
+        with (
+            patch('time.sleep') as sleep,
+            patch('routes.diag.olt_run_write', side_effect=OltOutputError('%Error unlock failed')) as wr,
+        ):
+            resp_up_fail = self.client.post('/api/diag/port_action', json={
+                'olt': 'OLT1', 'action': 'flap',
+                'onu_addr': 'gpon-onu_1/1/1:2', 'ports': ['2'],
+                'mode': 'unlock',
+            })
+        self.assertEqual(resp_up_fail.status_code, 502)
+        self.assertEqual(wr.call_count, 1)
+        sleep.assert_not_called()
+
     def test_v1_onu_and_port_actions_checked_and_preserve_503(self):
         for url, payload in (
             ('/api/v1/onu/OLT1/gpon-onu_1%2F1%2F1:1/action', {'action': 'reboot'}),

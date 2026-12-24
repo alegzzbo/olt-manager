@@ -69,7 +69,7 @@ def onu_macs(cfg: dict, onu_addr: str, timeout: float = 10.0):
     return [{'mac': r['mac'], 'vlan': str(r['vlan'])} for r in rows]
 
 
-def port_states(cfg: dict, olt_port: str, timeout: float = 10.0):
+def port_states(cfg: dict, olt_port: str, timeout: float = 10.0, *, for_copy: bool = False):
     """States of one PON port in parse_onu_state() format, or None (→ Telnet)."""
     comm = community_of(cfg)
     if not comm:
@@ -83,7 +83,13 @@ def port_states(cfg: dict, olt_port: str, timeout: float = 10.0):
         return None
     if not rows:
         return None
-    return [{k: r[k] for k in ('idx', 'admin', 'omcc', 'phase', 'channel', 'sn')} for r in rows]
+    result = []
+    for row in rows:
+        item = {k: row[k] for k in ('idx', 'admin', 'omcc', 'channel', 'sn')}
+        item['phase'] = ('unknown' if for_copy and not row.get('phase_known', True)
+                         else row.get('phase') or 'unknown')
+        result.append(item)
+    return result
 
 
 def olt_states(cfg: dict, timeout: float = 20.0):

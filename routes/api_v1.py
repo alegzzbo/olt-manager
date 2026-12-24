@@ -331,6 +331,42 @@ def v1_health():
     })
 
 
+@api_v1.get('/myip')
+def v1_myip():
+    """Return the client's IP address and basic geo info — no auth required."""
+    # Get client IP from headers (respects proxies/load balancers)
+    xff = request.headers.get('X-Forwarded-For', '').strip()
+    xri = request.headers.get('X-Real-IP', '').strip()
+    client_ip = (xff.split(',')[0].strip() if xff else xri) or request.remote_addr or ''
+
+    # Basic IP type detection
+    is_ipv6 = ':' in client_ip
+
+    # Geo lookup using free ip-api.com (rate limited to 45 req/min from same IP)
+    geo = {}
+    try:
+        import urllib.request
+        import json as _json
+        # Use http (not https) to avoid cert issues in containers
+        url = f'http://ip-api.com/json/{client_ip}?fields=status,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,query'
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            geo = _json.loads(resp.read().decode())
+    except Exception:
+        pass  # Silently ignore geo lookup failures
+
+    return ok(data={
+        'ip': client_ip,
+        'is_ipv6': is_ipv6,
+        'country': geo.get('country', ''),
+        'country_code': geo.get('countryCode', ''),
+        'region': geo.get('regionName', ''),
+        'city': geo.get('city', ''),
+        'asn': geo.get('as', ''),
+        'isp': geo.get('isp', ''),
+        'org': geo.get('org', ''),
+    })
+
+
 # ─── BRAS ─────────────────────────────────────────────────────────────────────
 
 @api_v1.get('/bras/sessions')
@@ -536,7 +572,7 @@ def v1_onu_action(olt_name, onu_addr):
     ports  = [p.strip() for p in _param('ports').split(',') if p.strip()]
     if not action:
         return err('action query parameter required')
-    from routes.diag import _onu_parts
+    from routes.diag import _onu_parts, _parse_eth_mode
     onu_addr = canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr):
         return err(f'Invalid onu_addr: {onu_addr}')
@@ -548,10 +584,15 @@ def v1_onu_action(olt_name, onu_addr):
                     any(p not in {'1', '2', '3', '4'} for p in selected_ports) or
                     len(set(selected_ports)) != len(selected_ports)):
                 return err('ports must be a unique selection from 1, 2, 3, 4', 400)
+            try:
+                mode = _parse_eth_mode(_param('mode'), _param('no_unlock'))
+            except ValueError as e:
+                return err(str(e), 400)
             operation_id = _param('operation_id').strip() or uuid.uuid4().hex
             if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{7,95}', operation_id):
                 return err('Invalid operation_id', 400)
             params = {'olt': olt_name, 'onu_addr': onu_addr, 'ports': selected_ports,
+                      'mode': mode,
                       'user': getattr(g, 'api_user', 'api') or 'api',
                       'operation_id': operation_id}
             try:
@@ -591,9 +632,24 @@ def v1_onu_action(olt_name, onu_addr):
         return ok(result=result.get('result', ''),
                   operation_id=operation_id)
     from olt_driver import get_olt_config, olt_run_write
-    from routes.diag import _build_action_cmds, _raise_if_error
+    from routes.diag import _build_action_cmds, _flap_ports, _parse_eth_mode, _raise_if_error, _validate_flap_ports
     try:
         cfg  = get_olt_config(olt_name)
+        if action == 'flap':
+            try:
+                clean_ports = _validate_flap_ports(ports)
+                mode = _parse_eth_mode(_param('mode'), _param('no_unlock'))
+            except ValueError as e:
+                return err(str(e), 400)
+            result = _flap_ports(olt_name, cfg, onu_addr, clean_ports, mode=mode)
+            try:
+                from logger import audit
+                action_label = {'flap': 'flap', 'lock': 'eth_lock', 'unlock': 'eth_unlock'}[mode]
+                audit(getattr(g, 'api_user', 'api'), 'v1_onu_action', olt_name,
+                      f'{onu_addr} {action_label} ports={clean_ports}')
+            except Exception:
+                pass
+            return ok(result=result)
         cmds = _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports)
         if cmds is None:
             return err(f'Unknown action: {action}')
@@ -1121,24 +1177,23 @@ def v1_onu_search_global():
             if '%' in pattern:
                 rows = fetchall(db,
                     'SELECT olt_name, onu_iface, sn, olt_ip FROM oxidized_cache '
-                    'WHERE UPPER(sn) LIKE ? ORDER BY olt_name, onu_iface',
+                    'WHERE sn LIKE ? ORDER BY olt_name, onu_iface',
                     (pattern,))
             else:
                 rows = fetchall(db,
                     'SELECT olt_name, onu_iface, sn, olt_ip FROM oxidized_cache '
-                    'WHERE UPPER(sn)=? ORDER BY olt_name, onu_iface',
+                    'WHERE sn=? ORDER BY olt_name, onu_iface',
                     (sn,))
+        from olt_driver import _get_olt_cfg_cache, norm_olt_name
+        cfg_cache = _get_olt_cfg_cache()
         found = []
         for r in rows:
             oxd_name = r['olt_name']
-            # Resolve real OLT name from settings (search by name/alias)
-            real_name = oxd_name
-            try:
-                from olt_driver import get_olt_config
-                cfg = get_olt_config(oxd_name)
-                real_name = cfg['name']
-            except Exception:
-                pass
+            # Resolve real OLT name from settings (O(1) snapshot lookup, no per-row Redis RTT)
+            cfg = (cfg_cache.get(oxd_name)
+                   or cfg_cache.get(oxd_name.lower())
+                   or cfg_cache.get('\0' + norm_olt_name(oxd_name)))
+            real_name = cfg['name'] if cfg else oxd_name
             found.append({'olt': real_name, 'onu_addr': r['onu_iface'],
                           'sn': r['sn'], 'olt_ip': r.get('olt_ip', '')})
         return ok(data={'sn': sn, 'found': found, 'count': len(found)})

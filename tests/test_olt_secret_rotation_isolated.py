@@ -1,5 +1,6 @@
 import gzip
 import importlib.util
+import os
 import sys
 import tempfile
 import types
@@ -52,6 +53,7 @@ class IsolatedConfigTests(unittest.TestCase):
         with self.assertRaises(rotation.RotationError):
             rotation.validate_test_env_file(Path("/tmp/attacker.env"), make_test_env())
 
+    @unittest.skipIf(os.name == "nt", "POSIX chmod(0600) permissions check requires POSIX")
     def test_critical_duplicate_env_assignment_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / ".env"

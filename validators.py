@@ -198,8 +198,21 @@ def parse_reg_register(d: dict) -> dict:
     except ValueError as e:
         errors['lead'] = str(e)
 
-    out['line_profile']      = _opt_line(d.get('line_profile'),    128, name='line_profile')
-    out['service_profile']   = _opt_line(d.get('service_profile'), 128, name='service_profile')
+    for tok_key, max_len in (
+        ('line_profile', 128),
+        ('service_profile', 128),
+        ('type', 64),
+        ('onu_type', 64),
+    ):
+        raw_tok = d.get(tok_key)
+        if raw_tok in (None, ''):
+            out[tok_key] = ''
+        else:
+            tok = str(raw_tok).strip()
+            if len(tok) > max_len or not RE_ONU_TYPE.fullmatch(tok):
+                errors[tok_key] = f'{tok_key}: недопустимый формат'
+            else:
+                out[tok_key] = tok
     out['replace']           = bool(d.get('replace', False))
     for key, fn in (('eth_vlans', _clean_eth_vlans), ('gem_services', _clean_gem_services)):
         try:
@@ -208,8 +221,6 @@ def parse_reg_register(d: dict) -> dict:
             errors[key] = str(e)
 
     # Pass-through fields read by routes/reg.py:register()
-    out['type']              = _opt_line(d.get('type'),            32,   name='type')
-    out['onu_type']          = _opt_line(d.get('onu_type'),        32,   name='onu_type')
     out['description']       = _opt_line(d.get('description'),     256,  name='description')
     out['replace_sn']        = _opt_line(d.get('replace_sn'),      64,   name='replace_sn')
     for key, limit in (('pon_mng_extra', 2048), ('interface_extra', 2048),
@@ -267,6 +278,21 @@ def _clean_copy_onus(val: Any) -> list[dict]:
                 o['profile'] = check_cli_line(o['profile'], f'onus[{i}].profile')
             except UnsafeCommand as e:
                 raise ValueError(str(e))
+        if o.get('bind') not in (None, ''):
+            bind = o['bind']
+            if not isinstance(bind, dict):
+                raise ValueError(f'onus[{i}].bind: ожидается объект')
+            clean_bind = {}
+            for bk in ('line', 'service'):
+                bv = bind.get(bk)
+                if bv in (None, ''):
+                    clean_bind[bk] = ''
+                else:
+                    s_bv = str(bv).strip()
+                    if not RE_ONU_TYPE.fullmatch(s_bv):
+                        raise ValueError(f'onus[{i}].bind.{bk}: неверный формат')
+                    clean_bind[bk] = s_bv
+            o['bind'] = clean_bind
         for sec in _COPY_LINE_SECTIONS:
             lines = o.get(sec)
             if lines in (None, ''):
@@ -362,6 +388,11 @@ def validated(parser):
 
 
 # ── Public helpers for inline validation in routes ──────────────────────────
+
+def safe_vlan_id(value: Any) -> int:
+    """Canonical numeric ID for a single VLAN lookup."""
+    return int(_vlan_id(value, 'vlan'))
+
 
 def safe_sn(value: str) -> str:
     """Validate SN or raise ValueError. Use before inserting into telnet commands."""

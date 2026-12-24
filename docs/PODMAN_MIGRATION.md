@@ -49,13 +49,14 @@ build_dir=$(mktemp -d)
 unzip -q "$archive" -d "$build_dir" && cd "$build_dir"
 ```
 
-Убедитесь, что в новом каталоге есть `app.py`, `config.py.example` и `requirements-deploy.txt`. Используйте чистую распаковку релиза: рабочие секреты и БД передаются отдельно. Создайте `Containerfile` в этом каталоге (для контейнера используется Python 3.14):
+Убедитесь, что в новом каталоге есть `app.py`, `config.py.example`, `requirements-deploy.txt`, а также каталоги `routes/`, `olt_service/`, `olt_rpc/`, `templates/` и `static/`. Используйте чистую распаковку релиза: рабочие секреты и БД передаются отдельно. Создайте `Containerfile` в этом каталоге (для контейнера используется Python 3.14):
 
 ```bash
 cat > Containerfile <<'EOF'
 FROM docker.io/library/python:3.14-slim
 WORKDIR /app
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/oltman
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/home/oltman \
+    GUNICORN_BIND=0.0.0.0:5000 GUNICORN_WORKERS=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends iputils-ping \
     && rm -rf /var/lib/apt/lists/* \
@@ -66,6 +67,8 @@ RUN python -m pip install --no-cache-dir -r requirements-deploy.txt
 COPY *.py ./
 COPY config.py.example ./config.py
 COPY routes/ ./routes/
+COPY olt_service/ ./olt_service/
+COPY olt_rpc/ ./olt_rpc/
 COPY templates/ ./templates/
 COPY static/ ./static/
 
@@ -79,13 +82,15 @@ sudo podman build -t localhost/olt-man:59e2a1d .
 
 ## 3. Проверить образ до переноса данных
 
-Пробный экземпляр создаёт временную SQLite внутри контейнера, без списка рабочих OLT. Порт 15000 доступен с самого сервера. Для чистой установки приложение создаёт пользователя `admin` с начальным паролем `admin`; этот пробный экземпляр оставьте на loopback.
+Пробный экземпляр создаёт временную SQLite внутри контейнера, без списка рабочих OLT. Порт 15000 доступен с самого сервера. Для чистой установки задайте начальный пароль администратора через `OLT_INITIAL_ADMIN_PASSWORD` (12–1024 символа, не `admin`), а сам пробный экземпляр оставьте на loopback.
 
 ```bash
 sudo podman run -d --name olt-man-smoke \
   -p 127.0.0.1:15000:5000 \
   -e OLT_DB_TYPE=sqlite -e OLT_DB_PATH=/tmp/olt-smoke/olt_manager.db \
+  -e OLT_INITIAL_ADMIN_PASSWORD='change-this-smoke-password' \
   -e OLT_WARMUP=0 -e OLT_HEALTH=0 \
+  -e GUNICORN_BIND=0.0.0.0:5000 -e GUNICORN_WORKERS=1 \
   localhost/olt-man:59e2a1d
 
 curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:15000/api/version
@@ -131,6 +136,8 @@ Image=localhost/olt-man:59e2a1d
 ContainerName=olt-man
 EnvironmentFile=/etc/olt-man-podman.env
 PublishPort=127.0.0.1:5000:5000
+Environment=GUNICORN_BIND=0.0.0.0:5000
+Environment=GUNICORN_WORKERS=1
 
 [Service]
 Restart=on-failure
@@ -149,8 +156,11 @@ EOF
 
 ```ini
 Network=host
+Environment=GUNICORN_BIND=127.0.0.1:5000
 Exec=gunicorn -c gunicorn.conf.py --bind 127.0.0.1:5000 app:create_app()
 ```
+
+В сети bridge Gunicorn должен слушать `0.0.0.0:5000` внутри контейнера: `127.0.0.1` относится к самому контейнеру, и опубликованный порт был бы недоступен (даже при `OLT_TRUSTED_PROXIES=1`). Внешний доступ ограничивает `PublishPort=127.0.0.1:5000:5000`. При `Network=host` оставьте `127.0.0.1:5000`. Явно заданный `GUNICORN_BIND` приоритетнее значения по умолчанию.
 
 Для интерфейса браузера нужен HTTP-порт приложения. Для опроса оборудования нужны **исходящие** соединения к OLT/BRAS, в частности TCP/23 и UDP/161 для SNMP. Проверьте маршруты и ACL с учётом выбранной сети. [Параметры контейнера Quadlet](https://docs.podman.io/en/latest/markdown/podman-container.unit.5.html)
 

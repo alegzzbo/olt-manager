@@ -96,13 +96,16 @@ def resolve_olt_name(hardware: str, olts_cfg: list) -> str | None:
     """
     if not hardware or hardware in ("N/A", "GPON", "PPPoE"):
         return None
-    hl = hardware.lower()
-    for o in olts_cfg:
-        if o['name'].lower() == hl:
-            return o['name']
-        for a in o.get('aliases', []):
-            if a.lower() == hl:
+    # Точное совпадение, затем без учёта '_' / '-' / пробела (как в Oxidized и UI).
+    loose = lambda v: v.strip().lower().replace('_', '-').replace(' ', '-')
+    for norm in (str.lower, loose):
+        hl = norm(hardware)
+        for o in olts_cfg:
+            if norm(o['name']) == hl:
                 return o['name']
+            for a in o.get('aliases', []):
+                if norm(a) == hl:
+                    return o['name']
     return None
 
 
@@ -341,6 +344,36 @@ def check_write_reply(output: str) -> None:
     for line in output.splitlines():
         if _RE_OLT_HARD_ERROR.search(line) or _RE_WRITE_FAILURE.search(line):
             raise OltOutputError(line.strip())
+
+
+def parse_vlan_info(raw: str, vlan: int) -> dict:
+    """ZTE show vlan. Keep compressed GPON/vport ranges as whole lines."""
+    fields = {}
+    ports = {'untagged': [], 'tagged': []}
+    section = None
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or _RE_CLI_PROMPT.fullmatch(line):
+            continue
+        header = re.fullmatch(r'port\s*\((untagged|tagged)\)\s*:\s*(.*)', line, re.I)
+        if header:
+            section = header[1].lower()
+            line = header[2]
+        if section:
+            if line:
+                ports[section].append(line)
+            continue
+        key, sep, value = line.partition(':')
+        if sep:
+            fields[key.strip().lower()] = value.strip()
+
+    if 'vlanid' not in fields:
+        if re.search(r'\bvlan\b.*(?:not exist|not found|doesn.t exist)|no such vlan', raw, re.I):
+            return {'found': False, 'vlan': vlan, 'raw': raw}
+        raise OltOutputError('Не удалось получить параметры VLAN')
+    if fields['vlanid'].lstrip('0') != str(vlan):
+        raise OltOutputError('OLT вернула другой VLAN')
+    return {'found': True, 'vlan': vlan, 'fields': fields, **ports, 'raw': raw}
 
 
 def parse_signals(raw: str) -> dict:

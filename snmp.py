@@ -6,6 +6,7 @@ Key OLT OIDs (standard + ZTE-specific):
   sysUpTime       1.3.6.1.2.1.1.3.0
   sysName         1.3.6.1.2.1.1.5.0
   ifDescr         1.3.6.1.2.1.2.2.1.2.<ifIndex>
+  ifAdminStatus   1.3.6.1.2.1.2.2.1.7.<ifIndex>   1=no shutdown 2=shutdown
   ifOperStatus    1.3.6.1.2.1.2.2.1.8.<ifIndex>   1=up 2=down
   ifInOctets      1.3.6.1.2.1.2.2.1.10.<ifIndex>
   ifOutOctets     1.3.6.1.2.1.2.2.1.16.<ifIndex>
@@ -33,6 +34,7 @@ OID_SYS_LOCATION     = '1.3.6.1.2.1.1.6.0'
 
 OID_IF_TABLE         = '1.3.6.1.2.1.2.2.1'
 OID_IF_DESCR         = '1.3.6.1.2.1.2.2.1.2'
+OID_IF_ADMIN_STATUS  = '1.3.6.1.2.1.2.2.1.7'
 OID_IF_OPER_STATUS   = '1.3.6.1.2.1.2.2.1.8'
 OID_IF_IN_OCTETS     = '1.3.6.1.2.1.2.2.1.10'
 OID_IF_OUT_OCTETS    = '1.3.6.1.2.1.2.2.1.16'
@@ -115,6 +117,102 @@ async def get_gpon_ports(host: str, community: str, timeout: float = 8.0) -> lis
 def get_gpon_ports_sync(host: str, community: str, timeout: float = 8.0) -> list[dict]:
     """Synchronous wrapper for get_gpon_ports()."""
     return asyncio.run(get_gpon_ports(host, community, timeout=timeout))
+
+
+def _gpon_coordinates(*values) -> tuple[int, int, int] | None:
+    """Accept only physical GPON names, never ONU, subinterfaces or XGEI."""
+    result = None
+    for value in values:
+        if isinstance(value, bytes):
+            value = value.decode('ascii', errors='replace')
+        name = str(value or '').strip().lower()
+        if name.startswith(('xgei', 'gei', 'gpon_onu-', 'gpon-onu_', 'vport')):
+            return None
+        match = re.fullmatch(r'(?:gpon-olt_|gpon_|gpon_olt-)(\d+)/(\d+)/(\d+)', name)
+        if match:
+            coords = tuple(map(int, match.groups()))
+            if min(coords) < 1 or (result and coords != result):
+                return None
+            result = coords
+    return result
+
+
+async def _walk_gpon_indices(session) -> dict:
+    labels = {}
+    for base in (OID_IF_NAME, OID_IF_DESCR):
+        async for oid, value in session.getbulk(base):
+            if not oid.startswith(base + '.'):
+                continue
+            idx = int(oid.rsplit('.', 1)[1])
+            labels.setdefault(idx, []).append(value)
+    return {idx: coords for idx, names in labels.items() if (coords := _gpon_coordinates(*names))}
+
+
+async def _gpon_admin_ports(session) -> list[dict]:
+    """Discover physical ports first, then request ifAdminStatus only for those indices."""
+    ports = await _walk_gpon_indices(session)
+    rows = []
+    indices = sorted(ports, key=ports.get)
+    for offset in range(0, len(indices), 16):
+        batch = indices[offset:offset + 16]
+        oids = [f'{OID_IF_ADMIN_STATUS}.{idx}' for idx in batch]
+        try:
+            values = await session.get_many(oids)
+        except TimeoutError:
+            # A lost response must not erase the other batches or imply shutdown.
+            values = {}
+        for idx, oid in zip(batch, oids):
+            shelf, slot, port = ports[idx]
+            value = values.get(oid)
+            rows.append({'olt_port': f'gpon-olt_{shelf}/{slot}/{port}', 'ifindex': idx,
+                         'if_admin_status': value if value in (1, 2) else None})
+    return rows
+
+
+async def _gpon_port_index(session, olt_port: str, c620: bool) -> int | None:
+    """Resolve the actual IF-MIB index, independently of private ONU tables."""
+    shelf, slot, port, _ = _parse_port(olt_port)
+    if min(shelf, slot, port) < 1:
+        return None
+    target = (shelf, slot, port)
+
+    # C320 IF-MIB can number slots and ports from zero. Never trust a
+    # calculated index unless the device confirms the physical port name.
+    candidates = [_encode_c600(shelf, slot, port)]
+    if not c620:
+        candidates[:0] = [_encode_c300(shelf, slot - 1, port - 1), _encode_c300(shelf, slot, port)]
+    columns = (OID_IF_NAME, OID_IF_DESCR)
+    probes = [f'{base}.{idx}' for idx in candidates for base in columns]
+    try:
+        values = await session.get_many(probes)
+    except Exception:
+        values = {}  # Some agents reject GETs containing nonexistent indices.
+    for idx in candidates:
+        if _gpon_coordinates(*(values.get(f'{base}.{idx}') for base in columns)) == target:
+            return idx
+    ports = await _walk_gpon_indices(session)
+    return next((idx for idx, coords in ports.items() if coords == target), None)
+
+
+async def get_gpon_admin(host: str, community: str, olt_port: str | None, vendor: str) -> dict:
+    """Read one port or the entire GPON inventory for C320/C620."""
+    async with asyncio.timeout(25 if olt_port is None else 6), _session(host, community, timeout=2.0) as session:
+        c620 = vendor == 'zte_c620'
+        if not c620:
+            descr = await session.get(OID_SYS_DESCR)
+            if isinstance(descr, bytes):
+                descr = descr.decode('ascii', errors='replace')
+            model = re.search(r'(?<![A-Z0-9])C(320|620)(?![A-Z0-9])', str(descr), re.I)
+            if not model:
+                return {'supported': False}
+            c620 = model[1] == '620'
+        if olt_port is None:
+            return {'ports': await _gpon_admin_ports(session)}
+        idx = await _gpon_port_index(session, olt_port, c620)
+        if idx is None:
+            return {'if_admin_status': None, 'ifindex': None}
+        value = await session.get(f'{OID_IF_ADMIN_STATUS}.{idx}')
+        return {'if_admin_status': value if value in (1, 2) else None, 'ifindex': idx}
 
 
 async def get_interfaces_with_traffic(host: str, community: str,
@@ -1011,11 +1109,12 @@ def snmp_onu_oper_states_sync(host: str, community: str,
 
 
 def snmp_onu_states_get(host: str, community: str,
-                        ifaces: list, timeout: float = 10.0) -> list[dict]:
+                        ifaces: list, timeout: float = 10.0, *, phase_only: bool = False) -> list[dict]:
     """
     SNMP GET for specific ONU phase states (faster than walk).
     ifaces: list of 'gpon-onu_1/1/13:98' (any C320/C620 style).
     Returns: [{onu_iface, status, last_online, last_offline}]
+    For periodic phase-only checks, bound the whole poll and skip per-OID retries.
     """
     async def _get():
         P = await _profile(host, community, timeout)
@@ -1029,7 +1128,7 @@ def snmp_onu_states_get(host: str, community: str,
                 o = (f"{P['phase']}.{suffix}", f"{P['last_online']}.{suffix}",
                      f"{P['last_offline']}.{suffix}")
                 oid_map[o[0]] = (iface, o[1], o[2])
-                all_oids += list(o)
+                all_oids.extend(o[:1] if phase_only else o)
             except Exception:
                 continue
         if not all_oids:
@@ -1045,6 +1144,8 @@ def snmp_onu_states_get(host: str, community: str,
                     try:
                         vals.update(await s.get_many(batch))
                     except Exception as batch_error:
+                        if phase_only:
+                            raise
                         # Preserve the old per-OID fallback for agents that
                         # reject multi-varbind GET requests.
                         log.debug('SNMP GET-many failed for %s (%d OIDs): %r',
@@ -1069,7 +1170,7 @@ def snmp_onu_states_get(host: str, community: str,
 
     loop = asyncio.new_event_loop()
     try:
-        return loop.run_until_complete(_get())
+        return loop.run_until_complete(asyncio.wait_for(_get(), timeout) if phase_only else _get())
     finally:
         loop.close()
 
@@ -1590,3 +1691,17 @@ async def get_olt_tx_signals_snmp(host: str, community: str, timeout: float = 10
 
 def get_olt_tx_signals_snmp_sync(host: str, community: str, timeout: float = 10.0) -> list[dict]:
     return asyncio.run(get_olt_tx_signals_snmp(host, community, timeout))
+
+
+def deleted_sn_note(cfg: dict, olt_port: str, nums: list | None) -> str:
+    """' sns=1:SN,2:SN' для аудита удаления; читать ДО удаления. nums=None: весь порт."""
+    try:
+        if not cfg.get('community') or not str(cfg.get('vendor', '')).startswith('zte'):
+            return ''
+        want = None if nums is None else {int(n) for n in nums}
+        found = get_port_onus_snmp_sync(cfg['host'], cfg['community'], olt_port)
+        pairs = [f"{o['lead']}:{o['sn'].upper()}" for o in found if want is None or o['lead'] in want]
+        return ' sns=' + ','.join(pairs) if pairs else ''
+    except Exception as e:
+        log.warning(f'deleted_sn_note {olt_port}: {e}')
+        return ''

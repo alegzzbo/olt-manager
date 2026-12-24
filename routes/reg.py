@@ -602,7 +602,7 @@ def _do_register(data: dict, user: str):
                     'INSERT INTO registrations '
                     '(timestamp,sn,olt,onu_iface,onu_type,vlan,operator,description) '
                     'VALUES (?,?,?,?,?,?,?,?)',
-                    (now, sn, olt_name, onu_iface, onu_type, vlan, user, description))
+                    (now, sn.upper(), olt_name, onu_iface, onu_type, vlan, user, description))
         except Exception as e:
             import logging; logging.getLogger(__name__).warning(f'reg db write failed: {e}')
         replace_info = f' replaced={replace_sn}' if replace and replace_sn else ''
@@ -1044,8 +1044,8 @@ def lookup_by_sn():
         from db import db_conn, fetchall
         with db_conn() as db:
             rows = fetchall(db,
-                'SELECT * FROM registrations WHERE sn=? ORDER BY timestamp DESC',
-                (sn,))
+                'SELECT * FROM registrations WHERE UPPER(sn)=? ORDER BY timestamp DESC',
+                (sn.upper(),))
         return jsonify({'sn': sn, 'registrations': [dict(r) for r in rows]})
     except Exception as e:
         return jsonify({'error': str(e)}), 500

@@ -6,7 +6,7 @@
 
 ### Добавлено
 
-- Возможность отключать ETH-порты ONU без последующего включения (`state lock` без `state unlock`): галка «Не включать обратно (только отключить / lock)» в окне `Flap ETH`, параметр `no_unlock` в `/api/diag/port_action`, `/api/v1/onu/<olt>/<onu>/action` и RPC `onu.flap`.
+- Управление состоянием ETH-портов ONU в окне `Flap ETH` с переключателем режимов **Вкл / Выкл / Flap** (`mode=unlock|lock|flap`, обратная совместимость с `no_unlock=true` как алиасом `mode=lock`) в `/api/diag/port_action`, `/api/v1/onu/<olt>/<onu>/action` и RPC `onu.flap`.
 - Журнал изменений `docs/CHANGELOG.md` и правило его обязательного ведения для агентов в `AGENTS.md` и `skills.md`.
 
 ## 2026-12-17

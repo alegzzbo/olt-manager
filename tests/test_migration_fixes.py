@@ -112,6 +112,7 @@ class RpcTimeoutAndParityTests(unittest.TestCase):
             with self.assertRaises(RpcProtocolError):
                 validate_request({**base, "timeout": bad})
 
+    @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
     def test_onu_read_port_timeout_600_works_over_real_rpc(self):
         from olt_rpc.adapter import OltReadOnlyRpcAdapter
         from olt_rpc.server import RpcServer
@@ -186,26 +187,13 @@ class PackagingAndServiceUnitTests(unittest.TestCase):
 
     def test_service_units_and_deploy_readme_are_consistent(self):
         self.assertTrue((ROOT / "DEPLOY_README.md").is_file())
-        for name in ("olt-man.service", "olt-connection.service", "olt-event-bridge.service"):
-            p = ROOT / name
-            if p.is_file():
-                text = p.read_text(encoding="utf-8")
-                self.assertNotIn("/home/alegzz/olt-m/", text)
-                self.assertIn("/home/alegzz/olt-man/venv/bin/", text)
         for name in ("olt-man.service.example", "olt-connection.service.example", "olt-event-bridge.service.example"):
             example_path = ROOT / "deploy" / name
             self.assertTrue(example_path.is_file())
             example_text = example_path.read_text(encoding="utf-8")
-            self.assertNotIn("/opt/olt-man", example_text)
-            self.assertNotIn("/home/alegzz/olt-m/", example_text)
-            self.assertIn("/home/alegzz/olt-man/venv/bin/", example_text)
+            self.assertNotIn("/home/alegzz/", example_text)
+            self.assertIn("/opt/olt-man/venv/bin/", example_text)
         self.assertIn(
             "Environment=OLT_ENABLE_SERVICE_MONITORS=1",
             (ROOT / "deploy" / "olt-connection.service.example").read_text(encoding="utf-8"),
         )
-        local_conn = ROOT / "olt-connection.service"
-        if local_conn.is_file():
-            self.assertIn(
-                "Environment=OLT_ENABLE_SERVICE_MONITORS=1",
-                local_conn.read_text(encoding="utf-8"),
-            )

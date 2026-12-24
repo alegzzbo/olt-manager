@@ -2,7 +2,7 @@
 // THEME
 // ════════════════════════════════════
 
-const THEMES = ['dark', 'marine', 'light'];
+const THEMES = ['dark', 'marine', 'light', 'amber'];
 
 // ════════════════════════════════════
 // STATE
@@ -29,7 +29,7 @@ function themeApply(t) {
   const el = document.getElementById('btn-theme');
   if(el) {
     if(el.tagName === 'SELECT') el.value = theme;
-    else el.textContent = theme === 'light' ? '☀️' : theme === 'marine' ? '🌊' : '🌙';
+    else el.textContent = theme === 'light' ? '☀️' : theme === 'marine' ? '🌊' : theme === 'amber' ? '🍂' : '🌙';
   }
 }
 
@@ -84,11 +84,20 @@ async function themeLoad() {
 // Hot-reload: poll /api/version every 30s
 // CSS reloads silently, JS/HTML shows update notification
 (function() {
-  let _ver = null;
+  // Эталон: версии, с которыми загружена эта страница, а не первый ответ сервера
+  // (иначе обновление до первой проверки, например в фоновой вкладке, терялось).
+  const _loaded = sel => {
+    const el = document.querySelector(sel);
+    return el ? new URL(el.src || el.href, location.href).searchParams.get('v') : null;
+  };
+  const _ver = {js: _loaded('script[src*="main.js"]'), css: _loaded('link[href*="style.css"]'), html: null};
   async function _checkVersion() {
+    if (document.hidden) return;
     try {
-      const v = await fetch('/api/version').then(r => r.json());
-      if(!_ver) { _ver = v; return; }
+      const r = await fetch('/api/version');
+      if (!r.ok) return;
+      const v = await r.json();
+      _ver.js ??= v.js; _ver.css ??= v.css; _ver.html ??= v.html;
       // CSS changed — reload silently
       if(v.css !== _ver.css) {
         const link = document.querySelector('link[href*="style.css"]');
@@ -101,7 +110,6 @@ async function themeLoad() {
       }
       // JS or HTML changed — show notification
       if(v.js !== _ver.js || v.html !== _ver.html) {
-        _ver = v;
         _showUpdateToast();
       }
     } catch(e) {}
@@ -117,6 +125,8 @@ async function themeLoad() {
     document.body.appendChild(el);
   }
   setInterval(_checkVersion, 30000);
+  _checkVersion();
+  document.addEventListener('visibilitychange', _checkVersion);
 })();
 document.addEventListener('visibilitychange', () => {
   S.tabVisible = !document.hidden;
@@ -153,13 +163,16 @@ document.addEventListener('DOMContentLoaded', async () => {
       reconnectionDelayMax: 10000,
     });
 
+    let _sockConnectedOnce = false;
     sock.on('connect', () => {
       document.getElementById('srv-dot').style.background = 'var(--ok)';
       document.getElementById('srv-txt').textContent = 'Online';
-      // After reconnect — reload settings and uncfg state
-      // (server may have restarted with new data)
-      loadSettingsAndRender();
-      rogueLoad();
+      // Skip duplicate initial fetch right after DOMContentLoaded; reload on reconnect
+      if (_sockConnectedOnce) {
+        loadSettingsAndRender();
+        rogueLoad();
+      }
+      _sockConnectedOnce = true;
     });
 
     sock.on('disconnect', (reason) => {
@@ -343,7 +356,10 @@ async function loadSettingsAndRender() {
 
 async function loadSettings() {
   try {
-    S.settings = await GET('/settings');
+    const prevPrefs = S.settings?.user_prefs;
+    const loaded = await GET('/settings');
+    if (prevPrefs && !loaded.user_prefs) loaded.user_prefs = prevPrefs;
+    S.settings = loaded;
     renderCfg();
   } catch(e) { toast('Ошибка загрузки настроек: '+e.message, 'err'); }
 }
@@ -362,6 +378,8 @@ function renderCfg() {
   _esbRenderCfg(s);
   gv2('c-ri', s.rogue_check_interval||300);
   gv2('c-rcd', s.reg_auto_cooldown_min ?? 5);
+  gv2('c-session-mode', s.session_timeout_mode ?? 'idle');
+  gv2('c-session-min', s.session_timeout_min ?? 1440);
   _incCfgRender(s);
   document.getElementById('c-ren').checked = !!s.rogue_enabled;
   gv2('c-bras-pool', s.bras_pool_size||1);
@@ -563,6 +581,14 @@ function addOltCfg() {
 
 async function cfgSave() {
   const s = S.settings;
+  const minutes = document.getElementById('c-session-min');
+  if(!minutes.checkValidity()){
+    cfgTab('sessions', document.getElementById('cfg-tab-sessions'));
+    minutes.reportValidity();
+    return;
+  }
+  s.session_timeout_mode = gv('c-session-mode');
+  s.session_timeout_min = minutes.valueAsNumber;
   // Warn if credentials contain non-ASCII (e.g. Russian keyboard layout)
   const checkAscii = (v, label) => {
     if(v && /[^\x00-\x7F]/.test(v)) {
@@ -613,6 +639,7 @@ async function cfgSave() {
   setBtnLoad('btn-cfg-save', true, '💾 Сохранить');
   try {
     await POST('/settings', s);
+    window.dispatchEvent(new Event('session-policy-changed'));
     toast('Настройки сохранены', 'ok');
     fillDropdowns(); renderCfg();
   } catch(e) { toast('Ошибка: '+e.message, 'err'); }
@@ -729,15 +756,16 @@ function renderBrasSessions(sessions) {
   const tbody = document.getElementById('bras-tbody');
   if (!sessions.length) {
     const q = gv('bq').trim();
-    tbody.innerHTML = `<tr><td colspan="12"><div class="empty"><div class="ei">🔎</div>Не найдено
+    tbody.innerHTML = `<tr><td colspan="13"><div class="empty"><div class="ei">🔎</div>Не найдено
       ${q ? `<div style="margin-top:8px;display:flex;gap:6px;justify-content:center;flex-wrap:wrap">
         <button class="btn bg bsm" onclick="addrSearchFromBras('${EA(q)}')">
           📒 Адресная книга
         </button>
         <button class="btn bg bsm" onclick="nav('esb',document.querySelector('.ni[onclick*=esb]'));
-          gv2('esb-q','${E(q)}');esbSearch()">
+          gv2('esb-q','${EA(q)}');esbSearch()">
           🔎 Поиск абонента (ESB)
         </button>
+        <button class="btn bg bsm" onclick="incFromBras('${EA(q)}')">🚨 Проверить по авариям</button>
       </div>` : ''}
     </div></td></tr>`;
     return;
@@ -785,8 +813,9 @@ function renderBrasSessions(sessions) {
           ondblclick="event.stopPropagation();cpText('${EA(s.in_policy||'')}');toast('Policy In скопирован','ok')">${E(s.in_policy||'—')}</td>
       <td style="font-size:10px"
           ondblclick="event.stopPropagation();cpText('${EA(s.out_policy||'')}');toast('Policy Out скопирован','ok')">${E(s.out_policy||'—')}</td>
-      <td onclick="event.stopPropagation()">
+      <td onclick="event.stopPropagation()" style="white-space:nowrap">
         <button class="btn bg bsm bic" title="Адресный справочник" onclick="brasAddrBook(${i})">📒</button>
+        ${s.username ? `<button class="btn bg bsm bic" title="Проверить по авариям" onclick="incFromBras(window._sessions[${i}].username)">🚨</button>` : ''}
       </td>
     </tr>`;
   }).join('');
@@ -995,6 +1024,15 @@ function _parsePort(v) {            // "1/1" | "1/1/1" | "gpon-olt_1/1/1" | "gpo
   if (!m) return null;
   return m[1].split('/').length === 2 ? '1/' + m[1] : m[1];
 }
+// Поля порта в переносе: "1/1" → "gpon-olt_1/1/1"; нераспознанное не меняется.
+function _normPortField(id) {
+  const v = gv(id).trim(), p = _parsePort(v);
+  if (p && p.split('/').length === 3) gv2(id, 'gpon-olt_' + p);
+  return gv(id).trim();
+}
+document.addEventListener('change', e => {
+  if (e.target.id === 'cp-s-port' || e.target.id === 'cp-d-port') _normPortField(e.target.id);
+});
 // ONU address used only to derive the PORT for port-level actions (works without ONU diag)
 function _portAddr() {               // port is taken straight from the search-block field
   const v = _normOnu(gv('d-onu'));
@@ -1017,10 +1055,62 @@ function _portKeyNow() {
   const m = (_portAddr() || '').match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
   return m ? `${_portOlt()}|${m[1]}` : '';
 }
+function _isZteOlt(olt) {
+  const known = olt && _findKnownOlt(olt);
+  return !!known && ['zte','zte_c620'].includes(known.vendor || 'zte');
+}
+
 function _portSync() {                           // keep PORT tab input/label in sync
   const m = _portAddr().match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
   const lbl = document.getElementById('d-port-label');
   if (lbl) lbl.textContent = m ? `gpon-olt_${m[1]}` : '';
+  const btn = document.getElementById('d-port-admin');
+  const olt = gv('d-olt');
+  const port = _parsePort(gv('d-onu'));
+  const key = port && _isZteOlt(olt) ? `${olt}|${port}` : '';
+  if(btn.dataset.key !== key) {
+    btn.dataset.key = key;
+    btn.disabled = false;
+    btn.classList.toggle('h', !key);
+    btn.style.color = '';
+    btn.title = 'Обновить административное состояние порта по SNMP';
+    btn.textContent = '↻ Проверить статус порта';
+  }
+}
+
+function _adminLabel(status) {
+  return status === 1 ? 'no shutdown' : status === 2 ? 'shutdown' : 'нет данных';
+}
+
+let _portAdminRequest = 0;
+async function diagPortAdmin() {
+  _portSync();
+  const btn = document.getElementById('d-port-admin');
+  const key = btn.dataset.key;
+  if(!key || btn.disabled) return;
+  const seq = ++_portAdminRequest;
+  const current = () => seq === _portAdminRequest && key === btn.dataset.key && key === _portKeyNow();
+  btn.disabled = true;
+  btn.style.color = '';
+  btn.textContent = 'Статус порта…';
+  btn.title = 'IF-MIB · ifAdminStatus';
+  try {
+    const d = await POST('/diag/snmp/port_admin', {olt:gv('d-olt'), olt_port:'gpon-olt_' + _parsePort(gv('d-onu'))});
+    if(!current()) return;
+    if(d.supported === false) { hide('d-port-admin'); return; }
+    const status = d.if_admin_status;
+    btn.textContent = '↻ Порт · ' + _adminLabel(status);
+    btn.style.color = status === 1 ? 'var(--ok)' : status === 2 ? 'var(--err)' : 'var(--warn)';
+    btn.title = d.ifindex ? `Обновить ifAdminStatus.${d.ifindex} · административное состояние порта`
+                          : 'Не найден ifIndex порта. Нажмите для повторной проверки';
+  } catch(e) {
+    if(!current()) return;
+    btn.textContent = '↻ Порт · нет данных';
+    btn.style.color = 'var(--warn)';
+    btn.title = e.message || 'Ошибка SNMP';
+  } finally {
+    if(seq === _portAdminRequest) btn.disabled = false;
+  }
 }
 
 async function diagQuickPort(portArg, what) {   // deep-link: state | signals | stats
@@ -1049,7 +1139,8 @@ function diagTab(id, el) {
   document.getElementById('dsub-' + id).classList.remove('h');
   el.classList.add('act');
   // When switching to PORT tab, copy olt_port label
-  if (id === 'port') _portSync();
+  if (id === 'port') diagPortAdmin();
+  if (id === 'olt') _syncOltTools();
 }
 
 async function diagRun() {
@@ -1274,9 +1365,7 @@ async function refreshCard(type) {
               data-vendor="${E(m.vendor)}"
               style="cursor:pointer;user-select:none"
               title="${isNagtech ? 'Dbl — открыть в мониторинге / копировать' : 'Dbl — копировать'}"
-              data-dblclick="mac"
-              onclick="console.log('[diag MAC click]', this.dataset.mac, this.dataset.vendor)"
-              ondblclick="console.log('[diag MAC dbl]', this.dataset);event.stopPropagation();macCellDblClick(this);return false">${mac}</td>
+              data-dblclick="mac">${mac}</td>
             <td>${E(m.vlan)}</td>
             <td style="color:var(--txt3)">${E(m.vendor)}</td>
             <td style="display:flex;gap:3px">
@@ -1627,7 +1716,7 @@ function _showMacBrasPicker(macs) {
 
 // ── PORT TAB functions ─────────────────────────────────────────────────────
 
-const PORT = { states: [], filtered: [], summary: {} };
+const PORT = { states: [], filtered: [], summary: {}, timeFilter: null };
 const OLT_STATE = { states: [], filtered: [], summary: {} };
 const OFFLINE_PHASES = new Set(['LOS','DyingGasp','OffLine','SFi','LoFi','LOSi','RogueDyingGasp']);
 // Phases that look "online" but ONU may never fully register
@@ -1668,7 +1757,9 @@ function _parseOnuTime(v) {
   const m = v.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
   if(!m || m[1] === '0000') return null;
   const d = new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +(m[6]||0));
-  return isNaN(d.getTime()) ? null : d;
+  if(d.getFullYear() !== +m[1] || d.getMonth() !== +m[2]-1 || d.getDate() !== +m[3] ||
+     d.getHours() !== +m[4] || d.getMinutes() !== +m[5] || d.getSeconds() !== +(m[6]||0)) return null;
+  return d;
 }
 
 // OLT lookup tolerant to case and '_' vs '-' (OLT_Gubernsky_MKD == olt-gubernsky-mkd), name or alias
@@ -1680,21 +1771,9 @@ function _findKnownOlt(n) {
 }
 
 function diagPortStateFilter() {
-  const f = gv('d-port-filter');
-  let filtered = _applyFilter(PORT.states, f);
-  // Apply time filter if active
-  if(PORT.timeFilter) {
-    const center = PORT.timeFilter.getTime();
-    const range  = 3600000; // ±1 hour
-    filtered = filtered.filter(s => {
-      if(!s._time) return true;              // not fetched / not offline — keep
-      const td = _parseOnuTime(s._time);
-      if(!td) return false;                  // offline, time unknown ('N/A') — can't match
-      return Math.abs(td.getTime() - center) <= range;
-    });
-  }
-  PORT.filtered = filtered;
-  _renderPortStateTable(PORT.filtered, !!PORT.timeFilter || PORT.states.some(s=>s._time));
+  const states = _applyFilter(PORT.states, gv('d-port-filter'));
+  PORT.filtered = _filterPortTimes(states);
+  _renderPortStateTable(PORT.filtered, PORT.states.some(s=>s._time));
   _renderPortStateSummary();
 }
 
@@ -1971,6 +2050,7 @@ async function _portDeleteRun(idxList, clearAll) {
 
 async function diagPortStateTime() {
   if(!PORT.filtered.length){ toast('Нет данных — загрузите состояние порта','warn'); return; }
+  const states = PORT.states;
   const offline = PORT.filtered.filter(s => OFFLINE_PHASES.has(s.phase));
   if(!offline.length){ toast('Нет offline ONU в текущем фильтре','warn'); return; }
   setBtnLoad('btn-port-time', true, '🕐');
@@ -1979,74 +2059,85 @@ async function diagPortStateTime() {
       olt: _portOlt(), onu_addr: _portAddr(),
       idx_list: offline.map(s => s.idx)
     });
-    PORT.filtered.forEach(s => {
+    if(states !== PORT.states) return;
+    offline.forEach(s => {
       const t = d.times?.[s.idx];
-      if(t !== undefined) {
-        s._time  = typeof t === 'object' ? (t.time  || '') : t;
-        s._cause = typeof t === 'object' ? (t.cause || '') : '';
-      }
+      s._time = (typeof t === 'string' ? t : t?.time) || 'N/A';
+      s._cause = t?.cause || '';
     });
-    PORT.states.forEach(s => {
-      const t = d.times?.[s.idx];
-      if(t !== undefined) {
-        s._time  = typeof t === 'object' ? (t.time  || '') : t;
-        s._cause = typeof t === 'object' ? (t.cause || '') : '';
-      }
-    });
-    _renderPortStateTable(PORT.filtered, true);
-    // Show time filter controls
-    document.getElementById('d-time-filter-wrap')?.classList.remove('h');
-    _portTimeFilterRender();
-    toast(`Время получено для ${offline.length} ONU`,'ok');
+    diagPortStateFilter();
+    const count = offline.filter(s => _parseOnuTime(s._time)).length;
+    toast(`Время получено для ${count} из ${offline.length} ONU`, count ? 'ok' : 'warn');
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
   finally { setBtnLoad('btn-port-time', false, '🕐 Время'); }
 }
 
-// Time filter state
-PORT.timeFilter = null; // null = off, Date = center time
-
-function _portTimeFilterRender() {
-  const el      = document.getElementById('d-time-filter-label');
-  const btnPrev = document.getElementById('btn-time-filter-prev');
-  const btnNext = document.getElementById('btn-time-filter-next');
-  const btnClr  = document.getElementById('btn-time-filter-clear');
-  if(!el) return;
-  if(!PORT.timeFilter) {
-    el.textContent = 'все';
-    if(btnClr) btnClr.classList.add('h');
-    if(btnNext) btnNext.disabled = false;
-    return;
-  }
+function _filterPortTimes(states) {
+  // Build navigation from the phase selection, before narrowing it to a single period.
+  const filter = PORT.timeFilter;
   const now = new Date();
-  if(isNaN(PORT.timeFilter.getTime())) PORT.timeFilter = now;
-  if(PORT.timeFilter > now) PORT.timeFilter = now;
-  const t    = PORT.timeFilter;
-  const from = new Date(t.getTime() - 3600000);
-  const fmt  = d => `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
-  const fmtD = d => `${d.getDate()}.${d.getMonth()+1}`;
-  const fromStr = (fmtD(from) !== fmtD(t) ? fmtD(from)+' ' : '') + fmt(from);
-  const toStr   = (fmtD(t) !== fmtD(from) ? fmtD(t)+' '   : '') + fmt(t);
-  el.textContent = `offline в ${fromStr}–${toStr}`;
-  if(btnClr)  btnClr.classList.remove('h');
-  if(btnNext) btnNext.disabled = (PORT.timeFilter >= now);
-  diagPortStateFilter();
+  const groups = new Map();
+  for(const s of states) {
+    const time = _parseOnuTime(s._time);
+    if(!time || time > now) continue;
+    const start = filter?.day ? time.setHours(0, 0, 0, 0) : time.setMinutes(0, 0, 0);
+    if(!groups.has(start)) groups.set(start, []);
+    groups.get(start).push(s);
+  }
+
+  const prev = document.getElementById('btn-time-filter-prev');
+  const next = document.getElementById('btn-time-filter-next');
+  const label = document.getElementById('d-time-filter-label');
+  const canNavigate = groups.size > 0 && !!(prev && next && label);
+  show('d-time-filter-wrap', canNavigate);
+  if(!canNavigate) {
+    PORT.timeFilter = null;
+    return states;
+  }
+  const starts = [...groups.keys()].sort((a, b) => a - b);
+  // A cached template may have the day button without its ID, or no day button yet.
+  const dayBtn = document.getElementById('btn-time-filter-day') ||
+    document.querySelector('#d-time-filter-wrap button[onclick="portTimeFilterStep(0)"]');
+  if(dayBtn) {
+    const today = starts[starts.length - 1] >= now.setHours(0, 0, 0, 0);
+    dayBtn.textContent = today ? 'Сегодня' : 'По дням';
+    dayBtn.title = today ? 'Отключения за сегодня' : 'Последний день с отключениями';
+  }
+
+  const index = filter ? starts.indexOf(filter.start) : -1;
+  const selected = index < 0 ? starts.length - 1 : index;
+  prev.disabled = !!filter && selected === 0;
+  next.disabled = selected === starts.length - 1;
+  show('btn-time-filter-clear', !!filter);
+  if(!filter) {
+    label.textContent = 'все';
+    return states;
+  }
+
+  filter.start = starts[selected];
+  filter.prev = starts[selected - 1];
+  filter.next = starts[selected + 1];
+  const from = new Date(filter.start);
+  const date = from.toLocaleDateString('ru-RU');
+  const hour = h => String(h).padStart(2, '0') + ':00';
+  label.textContent = filter.day ? date : `${date} · ${hour(from.getHours())}–${hour((from.getHours()+1)%24)}`;
+  return groups.get(filter.start);
 }
 
-function portTimeFilterStep(hours) {
-  const now = new Date();
-  if(!PORT.timeFilter) {
-    const first = PORT.states.map(s => _parseOnuTime(s._time)).find(Boolean);
-    PORT.timeFilter = first || now;
+function portTimeFilterStep(step) {
+  const filter = PORT.timeFilter;
+  if(step === 0 || !filter) {
+    PORT.timeFilter = {day: step === 0};
   } else {
-    PORT.timeFilter = new Date(PORT.timeFilter.getTime() + hours * 3600000);
+    const start = step < 0 ? filter.prev : filter.next;
+    if(start === undefined) return;
+    filter.start = start;
   }
-  if(PORT.timeFilter > now) PORT.timeFilter = now;
-  _portTimeFilterRender();
+  diagPortStateFilter();
 }
 
 function portTimeFilterClear() {
   PORT.timeFilter = null;
-  _portTimeFilterRender();
   diagPortStateFilter();
 }
 
@@ -2118,6 +2209,106 @@ async function diagPortInterface() {
 }
 
 // ── OLT tab — global state ─────────────────────────────────────────────────
+
+const _oltAdmin = {olt:'', ports:[], request:0};
+const _oltAdminLabel = '📡 Состояние GPON';
+let _oltVlanRequest = 0;
+
+function _syncOltTools(reset = false) {
+  const olt = gv('d-olt');
+  const supported = _isZteOlt(olt);
+  const changed = _oltAdmin.olt !== olt || !supported;
+  show('d-olt-vlan-form', !olt || supported);
+  if(changed) {
+    _oltVlanRequest++;
+    hide('d-olt-vlan-card');
+    const term = document.getElementById('d-term-olt');
+    if(term.textContent.startsWith(`${_oltAdmin.olt}#show vlan `)) termClear('d-term-olt');
+    setBtnLoad('btn-olt-vlan', false, 'Найти VLAN');
+  }
+  show('btn-olt-admin', supported);
+  if(reset || changed) {
+    _oltAdmin.request++;
+    _oltAdmin.olt = olt;
+    _oltAdmin.ports = [];
+    hide('d-olt-admin-card');
+    setBtnLoad('btn-olt-admin', false, _oltAdminLabel);
+  }
+}
+
+async function diagOltVlan() {
+  const olt = gv('d-olt');
+  if(!_isZteOlt(olt)) return toast('Выберите ZTE C320 или C620', 'warn');
+  const value = gv('d-olt-vlan').trim();
+  const vlan = Number(value);
+  if(!/^\d{1,4}$/.test(value) || vlan < 1 || vlan > 4094)
+    return toast('Введите VLAN ID от 1 до 4094', 'warn');
+  const seq = ++_oltVlanRequest;
+  hide('d-olt-vlan-card');
+  termClear('d-term-olt');
+  setBtnLoad('btn-olt-vlan', true, 'Поиск…');
+  try {
+    const data = await POST('/diag/olt_vlan', {olt, vlan});
+    if(seq !== _oltVlanRequest || gv('d-olt') !== olt) return;
+    const term = document.getElementById('d-term-olt');
+    term.textContent = `${olt}#show vlan ${vlan}\n${data.raw}`;
+    term.scrollTop = 0;
+    if(!data.found) return toast(`VLAN ${vlan} не найден на ${olt}`, 'warn');
+    document.getElementById('d-olt-vlan-title').textContent =
+      [`VLAN ${vlan}`, data.fields.name, olt].filter(Boolean).join(' · ');
+    const fields = Object.entries(data.fields)
+      .filter(([key]) => key !== 'vlanid' && key !== 'name')
+      .map(([key, val]) => `<div class="dk">${E(key)}</div><div class="dv">${E(val)}</div>`).join('');
+    const ports = ['untagged', 'tagged'].map(key =>
+      `<div style="margin:8px 0 4px">${key}</div>
+       <div class="mono" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:200px;overflow-y:auto;font-size:11px">${E(data[key].join('\n') || '—')}</div>`
+    ).join('');
+    document.getElementById('d-olt-vlan-details').innerHTML = `<div class="dg">${fields}</div>${ports}`;
+    show('d-olt-vlan-card');
+  } catch(e) {
+    if(seq === _oltVlanRequest && gv('d-olt') === olt) toast('Ошибка поиска VLAN: ' + e.message, 'err');
+  } finally {
+    if(seq === _oltVlanRequest) setBtnLoad('btn-olt-vlan', false, 'Найти VLAN');
+  }
+}
+
+async function diagOltAdmin() {
+  const olt = gv('d-olt');
+  if(!_isZteOlt(olt)) return;
+  _syncOltTools(true);
+  const seq = _oltAdmin.request;
+  setBtnLoad('btn-olt-admin', true, _oltAdminLabel);
+  try {
+    const data = await POST('/diag/snmp/port_admin', {olt, all_ports:true});
+    if(seq !== _oltAdmin.request || olt !== gv('d-olt')) return;
+    if(data.supported === false) return toast('Проверка GPON доступна для ZTE C320 и C620', 'warn');
+    if(!data.ports?.length) return toast('SNMP не вернул GPON-порты для ' + olt, 'warn');
+    _oltAdmin.ports = data.ports;
+    document.getElementById('d-olt-admin-name').textContent = olt;
+    renderOltAdmin();
+    show('d-olt-admin-card');
+  } catch(e) {
+    if(seq === _oltAdmin.request && olt === gv('d-olt')) toast('Ошибка проверки GPON: ' + e.message, 'err');
+  } finally {
+    if(seq === _oltAdmin.request) setBtnLoad('btn-olt-admin', false, _oltAdminLabel);
+  }
+}
+
+function renderOltAdmin() {
+  const ports = _oltAdmin.ports;
+  const off = ports.filter(p => p.if_admin_status === 2);
+  const on = ports.filter(p => p.if_admin_status === 1);
+  const unknown = ports.filter(p => ![1,2].includes(p.if_admin_status));
+  document.getElementById('d-olt-admin-summary').textContent =
+    `Всего: ${ports.length} · shutdown: ${off.length} · no shutdown: ${on.length} · нет данных: ${unknown.length}`;
+  const rows = document.getElementById('d-olt-admin-only').checked ? off : [...off, ...unknown, ...on];
+  document.getElementById('d-olt-admin-body').innerHTML = rows.map(p => {
+    const cls = p.if_admin_status === 2 ? 'berr2' : p.if_admin_status === 1 ? 'bok2' : 'bwarn2';
+    return `<tr><td><button class="btn bg bsm" title="Открыть диагностику порта"
+      onclick="diagQuickPort('${EA(p.olt_port)}','state')">${E(p.olt_port)}</button></td>
+      <td>${E(p.ifindex)}</td><td><span class="badge ${cls}">${_adminLabel(p.if_admin_status)}</span></td></tr>`;
+  }).join('') || `<tr><td colspan="3">${unknown.length ? 'Портов с подтверждённым shutdown нет. По части портов нет данных.' : 'Портов в shutdown нет'}</td></tr>`;
+}
 
 async function diagOltStateAll() {
   const olt = gv('d-olt');
@@ -2561,6 +2752,11 @@ async function diagAct(action) {
     if(d.result && d.result.trim()) termPrint(term, '\n' + d.result.trim());
     termPrint(term, `\n✅ ${labels[action]||action}: команды приняты OLT`);
     toast((labels[action]||action)+' OK','ok');
+    if(['shutdown','enable','reset'].includes(action) && _olt === _portOlt() && _addr === _portAddr()){
+      _syncOltTools(true);
+      document.getElementById('d-port-admin').disabled = false;
+      diagPortAdmin();
+    }
     if(action==='delete'){ hide('d-act-card'); S.diagOnu=null; }
   } catch(e) {
     termPrint(term, `\n❌ ${labels[action]||action}: ${e.message}`);
@@ -2568,21 +2764,59 @@ async function diagAct(action) {
   }
 }
 
+function _flapMode(){
+  return document.querySelector('input[name="flap-mode"]:checked')?.value || 'flap';
+}
+function updateFlapModalUI(){
+  const mode = _flapMode();
+  const hint = document.getElementById('flap-mode-hint');
+  if(hint){
+    hint.textContent = mode === 'unlock' ? 'только state unlock'
+      : mode === 'lock' ? 'только state lock'
+      : 'lock → 1 сек → unlock';
+  }
+  const btn = document.getElementById('flap-submit-btn');
+  if(btn){
+    btn.textContent = mode === 'unlock' ? '🔓 Включить ETH'
+      : mode === 'lock' ? '🔒 Отключить ETH'
+      : '⚡ Flap';
+    btn.classList.toggle('bok', mode === 'unlock');
+    btn.classList.toggle('be', mode === 'lock');
+    btn.classList.toggle('bw', mode === 'flap');
+  }
+}
 function showFlapModal(){
   if(!S.diagOlt||!S.diagOnu){ toast('Сначала диагностика','warn'); return; }
+  const def = document.querySelector('input[name="flap-mode"][value="flap"]');
+  if(def) def.checked = true;
+  updateFlapModalUI();
   openModal('flap-modal');
 }
 async function diagFlap(){
   const ports = [...document.querySelectorAll('#flap-ports input:checked')].map(c => c.value);
   if(!ports.length){ toast('Выберите порт','warn'); return; }
+  const mode = _flapMode();
+  if(mode === 'lock' && !confirm(`Отключить ETH порты ${ports.join(', ')} (state lock)?\nOLT: ${S.diagOlt}\nONU: ${S.diagOnu}`)) return;
   closeModal('flap-modal');
   const btn = document.querySelector('button[onclick="showFlapModal()"]');
   if(btn){ btn._orig = btn.textContent; btn.textContent = '⏳'; btn.disabled = true; }
   try {
-    await POST('/diag/port_action',{olt:S.diagOlt, action:'flap', onu_addr:S.diagOnu, ports});
-    termPrint('d-term', `\n✅ Flap портов ${ports.join(',')} OK`);
-    toast('Flap OK','ok');
-  } catch(e) { toast('Ошибка: '+e.message,'err'); }
+    await POST('/diag/port_action',{olt:S.diagOlt, action:'flap', onu_addr:S.diagOnu, ports, mode});
+    if(mode === 'unlock'){
+      termPrint('d-term', `\n🔓 Включены ETH порты ${ports.join(',')} (state unlock)`);
+      toast(`ETH ${ports.join(',')} включены (unlock)`,'ok');
+    } else if(mode === 'lock'){
+      termPrint('d-term', `\n🔒 Отключены ETH порты ${ports.join(',')} (state lock)`);
+      toast(`ETH ${ports.join(',')} отключены (lock)`,'ok');
+    } else {
+      termPrint('d-term', `\n✅ Flap портов ${ports.join(',')} OK`);
+      toast('Flap OK','ok');
+    }
+  } catch(e) {
+    const label = mode === 'unlock' ? 'Включение ETH' : mode === 'lock' ? 'Отключение ETH' : 'Flap';
+    termPrint('d-term', `\n❌ ${label}: ${e.message}`);
+    toast('Ошибка: '+e.message,'err');
+  }
   finally { if(btn){ btn.textContent = btn._orig; btn.disabled = false; } }
 }
 
@@ -2971,7 +3205,7 @@ async function copyRead() {
         d = await POST('/copy/read_by_sn', {olt, sns});
       }
     } else {
-      const port    = gv('cp-s-port').trim();
+      const port    = _normPortField('cp-s-port');
       const phase   = document.querySelector('input[name="cp-phase"]:checked')?.value || 'all';
       const portSrc = document.querySelector('input[name="cp-port-src"]:checked')?.value || 'telnet';
       if(!port) { toast('Укажите порт', 'warn'); return; }
@@ -3320,7 +3554,7 @@ function cpAddVlanRule(from_v='', to_v='') {
 
 async function copyWrite(){
   const olt=gv('cp-d-olt'),op=gv('cp-op'),notes=gv('cp-notes');
-  let port=gv('cp-d-port').trim();
+  let port=_normPortField('cp-d-port');
   if(port && !port.startsWith('gpon-olt_')) port = 'gpon-olt_' + port;
   const selected=S.copyOnus.filter(o=>o.checked);
   const vlan_rules = _cpGetVlanRules();
@@ -3383,7 +3617,7 @@ async function copyWrite(){
 }
 
 async function copyGenCmds(){
-  const port=gv('cp-d-port').trim(),sel=S.copyOnus.filter(o=>o.checked);
+  const port=_normPortField('cp-d-port'),sel=S.copyOnus.filter(o=>o.checked);
   if(!sel.length||!port){toast('Нет ONU или порта','warn');return;}
   const vlan_rules = _cpGetVlanRules();
   const d=await POST('/copy/generate',{olt:gv('cp-d-olt'),target_port:port,onus:sel,vlan_rules});
@@ -3640,8 +3874,8 @@ function gv2(id,val){const e=document.getElementById(id);if(e)e.value=val;}
 function show(id,yes=true){const e=document.getElementById(id);if(e)e.classList.toggle('h',!yes);}
 function hide(id){show(id,false);}
 
-// escape html
-function E(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+// escape html (preserve numeric 0, match EA null-handling)
+function E(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 
 // escape for JS string literal inside an HTML attribute: onclick="fn('${EA(v)}')"
 function EA(s){return E(String(s==null?'':s).replace(/[^A-Za-z0-9 .,:\/@_-]/g,c=>'\\u'+('0000'+c.charCodeAt(0).toString(16)).slice(-4)));}
@@ -4116,9 +4350,11 @@ function _cpTextFallback(text){
   const ta=document.createElement('textarea');
   ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
   document.body.appendChild(ta);ta.focus();ta.select();
-  try{document.execCommand('copy');toast('Скопировано','ok');}
-  catch(e){toast('Ошибка копирования — скопируйте вручную','warn');}
+  let copied = false;
+  try { copied = document.execCommand('copy'); } catch {}
   document.body.removeChild(ta);
+  if(copied) toast('Скопировано','ok');
+  else toast('Ошибка копирования — скопируйте вручную','warn');
 }
 
 function fmtBytes(b){
@@ -4207,6 +4443,8 @@ function diagOltSelect(name, display) {
     gv2('d-onu', '');
     S.diagOnu = '';
   }
+  _portSync();
+  _syncOltTools();
   // Also sync reg/copy selects
   ['r-olt','cp-s-olt','cp-d-olt'].forEach(id => {
     const el = document.getElementById(id);
@@ -4217,6 +4455,8 @@ function diagOltSelect(name, display) {
 function diagOltSearchClear() {
   gv2('d-olt-search','');
   document.getElementById('d-olt').value = '';
+  _portSync();
+  _syncOltTools();
   document.getElementById('d-olt-dropdown').classList.add('h');
 }
 
@@ -4947,11 +5187,10 @@ async function diagLookupSn() {
   const sn = gv('d-sn').trim();
   if(!sn) return;
   try {
-    const d = await GET(`/reg/lookup?sn=${encodeURIComponent(sn)}`);
-    if(!d.registrations?.length) return;
-    const latest = d.registrations[0];
-    // Show toast with last known registration
-    toast(`${sn} → ${latest.olt} ${latest.onu_iface} (${latest.timestamp.slice(0,10)})`, 'ok');
+    const d = await GET(`/migrations/locate?sn=${encodeURIComponent(sn)}`);
+    if(!d.located) return;
+    const gone = {deleted: ' — удалена', replaced: ' — заменена'}[d.event_type] || '';
+    toast(`${sn} → ${d.olt} ${d.port}${gone} (${d.timestamp.slice(0,10)})`, 'ok');
   } catch(e) {}
 }
 
@@ -5132,14 +5371,14 @@ async function auditLocate() {
       return;
     }
 
-    const typeIcon = d.event_type === 'registration' ? '📝' : '🚚';
-    const typeLabel = d.event_type === 'registration' ? 'зарегистрирована' : 'перенесена';
+    const EV = {registration:['📝','зарегистрирована','Регистрация'], migration:['🚚','перенесена','Перенос'],
+      deleted:['🗑','удалена','Удаление'], replaced:['♻️','заменена другой','Замена']};
+    const [typeIcon, typeLabel] = EV[d.event_type] || EV.migration;
     const ts = (d.timestamp||'').slice(0, 16);
 
     // Build history table
     const histRows = (d.history||[]).map(h => {
-      const icon = h.event_type === 'registration' ? '📝' : '🚚';
-      const label = h.event_type === 'registration' ? 'Регистрация' : 'Перенос';
+      const [icon, , label] = EV[h.event_type] || EV.migration;
       const from = h.source_olt ? `${E(h.source_olt)} ${E(h.source_port||'')} →` : '';
       return `<tr>
         <td style="color:var(--txt3)">${E((h.timestamp||'').slice(0,16))}</td>
@@ -5855,6 +6094,9 @@ async function oxdSync(force = false) {
       ? `<br><span style="color:var(--err)">${d.details.filter(x=>x.error).map(x=>E(x.olt)+': '+E(x.error)).join('<br>')}</span>`
       : '');
     toast(msg, d.errors ? 'warn' : 'ok');
+    // Синхронизация могла переименовать/добавить OLT: перечитать без F5.
+    await loadSettings();
+    fillDropdowns();
     await oxdInit();  // refresh stats
   } catch(e) {
     if(res) res.innerHTML = `<span style="color:var(--err)">❌ ${E(e.message)}</span>`;
@@ -6744,6 +6986,14 @@ function _esbCollectCfg(s) {
 // АВАРИИ
 // ════════════════════════════════════
 let _incArchive = 0;
+let _incPage = 1;
+let _incSearchTimer;
+const _incSort = [{key:'id', order:'desc'}, {key:'closed_at', order:'desc'}];
+const _incColumns = [
+  ['id', '#'], ['title', 'Объект'], ['started_at', 'Начало'], ['closed_at', 'Закрыта / восст.'],
+  ['peak_stops', 'Stop'], ['recovery_pct', 'Start, %'], ['pending', 'Без Start'], ['cause_tag', 'Причина'],
+  ['close_reason', 'Причина закрытия'], ['status', 'Статус']
+];
 let _incList = [];
 let _incCurr = null;
 let _incOpenSeq = 0;
@@ -6786,10 +7036,25 @@ function _incMarkSeen(key) {
   return false;
 }
 
-async function _incOpenFromToast(id) {
+function incFromBras(value) {
+  const login = value.trim();
+  if(!login) return toast('Введите логин абонента', 'warn');
+  nav('inc', document.querySelector(".ni[onclick*=\"nav('inc'\"]"));
+  for(const key of ['inc-filter', 'inc-date-from', 'inc-date-to']) gv2(key, '');
+  gv2('inc-login', login);
+  return incTab(0, true);
+}
+
+async function _incOpenFromToast(id, archive = false) {
   const navEl = document.querySelector(".ni[onclick*=\"nav('inc'\"]");
   if(navEl) nav('inc', navEl);
-  await incLoad();
+  gv2('inc-login', '');
+  if(archive) {
+    for(const key of ['inc-filter', 'inc-date-from', 'inc-date-to']) document.getElementById(key).value = '';
+    _incSort[1] = {key:'closed_at', order:'desc'};
+    await incTab(1);
+    if(!_incArchive) return;
+  } else await incLoad();
   if(id) await incOpen(id, {toggle: false, scrollToRow: true});
 }
 
@@ -6817,20 +7082,23 @@ async function _incStatusNotify(d){
   const rec = d.status === 'recovered';
   const head = 'Авария #' + d.id + (rec ? ' восстановлена' : ' восстанавливается') + (target ? ' — ' + target : '');
   const lines = [head];
+  if(rec && info.close_reason) lines.push(info.close_reason);
   if(Number(info.sessions_total) > 0) {
     const pct = Number(info.recovery_pct);
     const pctTxt = Number.isFinite(pct) && pct >= 0 ? ` (${pct}%)` : '';
     lines.push(`Сессии: ${info.sessions_recovered || 0}/${info.sessions_total}${pctTxt}`);
+    const pending = info.sessions_total - (info.sessions_recovered || 0);
+    if(rec && pending > 0) lines.push(`Без подтверждения Start RADIUS: ${pending}`);
   }
   if(info.cause_note) lines.push(info.cause_note);
   toast(lines.join('\n'), rec ? 'ok' : 'warn', 12000, '', {
     wide: true,
     title: 'Нажмите чтобы открыть аварию',
-    onClick: () => _incOpenFromToast(d.id),
+    onClick: () => _incOpenFromToast(d.id, rec),
   });
   if(_incNotifyOn()) _bn((rec ? '✅ ' : '🟡 ') + head, lines.slice(1).join('\n') || target, {
     tag: 'incident-'+d.id+'-'+d.status,
-    onclick: () => _incOpenFromToast(d.id),
+    onclick: () => _incOpenFromToast(d.id, rec),
   });
 }
 
@@ -6858,13 +7126,41 @@ function _incNotify(d){
        onclick: () => _incOpenFromToast(d.id)});
 }
 
-function incTab(a){
+function incTab(a, checkArchive = false){
   _incArchive = a;
-  _incOpenSeq++;
-  _incCurr = null;
   document.getElementById('inc-tab-a').className = 'btn bsm ' + (a ? 'bg' : 'bw');
   document.getElementById('inc-tab-h').className = 'btn bsm ' + (a ? 'bw' : 'bg');
-  incLoad();
+  document.getElementById('inc-date-field').classList.toggle('h', !a);
+  return incLoad(1, checkArchive);
+}
+function incSearch(){
+  clearTimeout(_incSearchTimer);
+  _incRequest++;
+  _incPage = 1;
+  _incSearchTimer = setTimeout(() => incLoad(1), 300);
+}
+async function incGoPage(page){
+  await incLoad(page);
+  document.getElementById('inc-total').scrollIntoView({block:'nearest'});
+}
+function incSortBy(key){
+  const sort = _incSort[_incArchive];
+  const first = ['title', 'cause_tag', 'close_reason', 'status'].includes(key) ? 'asc' : 'desc';
+  sort.order = sort.key === key ? (sort.order === 'asc' ? 'desc' : 'asc') : first;
+  sort.key = key;
+  return incLoad(1);
+}
+function _incHeaders(){
+  const sort = _incSort[_incArchive];
+  return _incColumns.map(([key, label]) => {
+    if(!_incArchive && (key === 'closed_at' || key === 'close_reason')) return '';
+    const active = sort.key === key;
+    const asc = sort.order === 'asc';
+    const aria = active ? ` aria-sort="${asc ? 'ascending' : 'descending'}"` : '';
+    const arrow = active ? (asc ? '↑' : '↓') : '↕';
+    return `<th scope="col"${aria}><button type="button" class="inc-sort" data-sort="${key}"
+      onclick="incSortBy('${key}')" title="Сортировать по полю «${label}»">${label} <span aria-hidden="true">${arrow}</span></button></th>`;
+  }).join('');
 }
 function _incBadges(i){
   let h = '';
@@ -6893,51 +7189,86 @@ function _incBadges(i){
   return h || '—';
 }
 function _incRecovery(i){
+  const onu = i.sessions_total ? `<div>ONU: ${i.onu_recovered||0}/${i.sessions_total}</div>` : '';
+  return onu + _incSessRecovery(i);
+}
+function _incSessRecovery(i){
   const pct = Number(i.recovery_pct);
   if(Number.isFinite(pct) && pct >= 0)
     return `${pct}% (${i.sessions_recovered||0}/${i.sessions_total||0})`;
   if(i.status === 'recovered') return i.closed_at ? E(i.closed_at) : 'Восстановлена';
   return 'Нет данных RADIUS';
 }
+function _incStatus(i){
+  const status = _INC_ST[i.status] || E(i.status);
+  return i.needs_attention
+    ? `<span class="badge berr2" title="Истёк таймаут Alertmanager. Проверка восстановления продолжается">Требует внимания</span> ${status}`
+    : status;
+}
+function _incPending(i){
+  if(i.pending == null) return '<span title="Нет данных RADIUS">—</span>';
+  if(!i.pending) return '0';
+  return `<button class="btn be bsm" title="Показать абонентов без подтверждённого Start RADIUS"
+    onclick="event.stopPropagation();incPendingPage(1,${i.id})">${i.pending}</button>`;
+}
+function incPendingPage(page, id = _incCurr?.id){
+  if(id) return incOpen(id, {toggle:false, pendingPage:page, scrollToRow:true, login:''})
+    .catch(e => toast(e.message || 'Ошибка загрузки абонентов','err'));
+}
 function incRender(){
   const el = document.getElementById('inc-out');
   if(!el) return;
+  const scrollLeft = el.querySelector('.tw')?.scrollLeft || 0;
+  const focusedSort = document.activeElement?.closest('.inc-sort')?.dataset.sort;
   const prevFilter = document.getElementById('inc-sess-filter')?.value || '';
-  const q = (document.getElementById('inc-filter')?.value || '').trim().toLowerCase();
-  const from = document.getElementById('inc-date-from')?.value || '';
-  const to = document.getElementById('inc-date-to')?.value || '';
-  const list = _incList.filter(i => {
-    const text = [i.id, i.title, i.olt, i.port, i.status, i.cause_tag, i.close_reason, i.closed_by, i.closed_at]
-      .join(' ').toLowerCase();
-    const day = String(i.started_at || '').slice(0, 10);
-    return (!q || text.includes(q)) && (!from || day >= from) && (!to || day <= to);
-  });
-  if(!list.length){
-    el.innerHTML = `<div class="empty"><div class="ei">${_incList.length ? '🔎' : '✅'}</div>${_incList.length ? 'По фильтру ничего не найдено' : 'Нет аварий'}</div>`;
+  if(!_incList.length){
+    const filtered = ['inc-filter','inc-date-from','inc-date-to'].some(id => document.getElementById(id).value.trim());
+    el.innerHTML = gv('inc-login').trim() ? '<div class="empty">По заданным фильтрам нет аварий с записью RADIUS для этого логина</div>'
+                 : filtered ? '<div class="empty">По фильтру ничего не найдено</div>'
+                            : '<div class="empty"><div class="ei">✅</div>Нет аварий</div>';
     _incMountCard(prevFilter);
     return;
   }
-  const hdr = _incArchive
-    ? '<tr><th>#</th><th>Объект</th><th>Начало</th><th>Закрыта / восст.</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Причина закрытия</th><th>Статус</th><th></th></tr>'
-    : '<tr><th>#</th><th>Объект</th><th>Начало</th><th>Stop</th><th>Восст.</th><th>Причина</th><th>Статус</th><th></th></tr>';
   const closeCell = i => {
-    const reason = (i.close_reason || '').trim();
-    const by = (i.closed_by || '').trim();
+    const [reason, by] = [i.close_reason, i.closed_by].map(s => (s || '').trim());
     if(!reason && !by) return '—';
     return (reason ? E(reason) : '—') + (by ? ` <span style="font-size:10px;color:var(--txt3)">(${E(by)})</span>` : '');
   };
-  el.innerHTML = `<div class="tw"><table><thead>${hdr}</thead><tbody>` +
-    list.map(i => `<tr data-inc-id="${i.id}" class="${_incCurr && _incCurr.id === i.id ? 'sel' : ''}" style="cursor:pointer" onclick="incOpen(${i.id})">
+  const subscriber = _incList[0].login_recovered != null;
+  el.innerHTML = `<div class="tw"><table><thead><tr>${_incHeaders()}${subscriber ? '<th>Абонент · RADIUS</th>' : ''}<th></th></tr></thead><tbody>` +
+    _incList.map(i => `<tr data-inc-id="${i.id}" class="${_incCurr && _incCurr.id === i.id ? 'sel' : ''}" style="cursor:pointer" onclick="incOpen(${i.id})">
       <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
       <td>${E(i.started_at)}</td>${_incArchive ? `<td>${E(i.closed_at || '—')}</td>` : ''}<td>${i.peak_stops}</td>
-      <td>${_incRecovery(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_INC_ST[i.status]||E(i.status)}</td>
+      <td>${_incRecovery(i)}</td><td>${_incPending(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_incStatus(i)}</td>
+      ${subscriber ? `<td>${i.login_recovered ? '<span class="badge bok2">Есть Start</span>' : '<span class="badge bwarn2">Нет подтверждения Start</span>'}</td>` : ''}
       <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
+  el.querySelector('.tw').scrollLeft = scrollLeft;
+  if(focusedSort) el.querySelector(`.inc-sort[data-sort="${focusedSort}"]`)?.focus({preventScroll:true});
   _incMountCard(prevFilter);
 }
 let _incRequest = 0;
-async function incLoad(){
+async function incLoad(page, checkArchive = false){
+  if(page !== undefined){
+    _incPage = page;
+    _incOpenSeq++;
+    _incCurr = null;
+  }
+  clearTimeout(_incSearchTimer);
   const seq = ++_incRequest;
-  const params = new URLSearchParams({archive: _incArchive ? '1' : '0'});
+  const {key, order} = _incSort[_incArchive];
+  const params = new URLSearchParams({archive: _incArchive ? '1' : '0', sort:key, order,
+    page:_incPage, per_page:document.getElementById('inc-per-page').value});
+  const search = document.getElementById('inc-filter').value.trim();
+  if(search) params.set('search', search);
+  const login = gv('inc-login').trim();
+  if(login) params.set('login', login);
+  if(page !== undefined && (login || _incList[0]?.login_recovered != null)){
+    // Never leave another subscriber's results under a new login while loading.
+    _incList = [];
+    for(const id of ['inc-total','inc-pag-top','inc-pag','inc-card']) document.getElementById(id).replaceChildren();
+    document.getElementById('inc-out').textContent = 'Поиск аварий…';
+  }
+  if(_incArchive) params.set('date_field', document.getElementById('inc-date-field').value);
   for (const [key,id] of [['from','inc-date-from'],['to','inc-date-to']]) {
     const v = document.getElementById(id)?.value;
     if(v) params.set(key,v);
@@ -6945,13 +7276,32 @@ async function incLoad(){
   try {
     const d = await GET('/incidents?' + params);
     if(seq !== _incRequest) return;
-    _incList = d.incidents || [];
-    incRender();
-    if(!_incArchive && !params.has('from') && !params.has('to')) {
-      const b = document.getElementById('inc-badge');
-      if(b){ b.textContent = _incList.length; b.classList.toggle('h', !_incList.length); }
+    if(checkArchive && login && !_incArchive && !d.total) {
+      toast('Активных аварий по логину нет. Проверяю архив', 'ok');
+      return incTab(1);
     }
-  } catch(e) { if(seq === _incRequest) toast(e.message || 'Ошибка загрузки аварий','err'); }
+    _incList = d.incidents || [];
+    _incPage = d.page;
+    const pages = Math.ceil(d.total / d.per_page);
+    document.getElementById('inc-total').textContent =
+      `Всего: ${d.total}` + (pages > 1 ? ` · стр. ${d.page} из ${pages}` : '');
+    for(const id of ['inc-pag-top','inc-pag']) renderPag(id, d.page, pages, incGoPage);
+    incRender();
+    const current = _incCurr && _incList.find(i => i.id === _incCurr.id);
+    if(current && (['pending','status','needs_attention','sessions_total'].some(k => current[k] !== _incCurr[k])
+        || (_incCurr.session_login && current.login_recovered !== _incCurr.sessions[0]?.recovered))){
+      await incOpen(current.id, {toggle:false, pendingPage:_incCurr.pending_page || 0, login:_incCurr.session_login || ''});
+      if(seq !== _incRequest) return;
+    }
+    if(!_incArchive && !search && !login && !params.has('from') && !params.has('to')) {
+      const b = document.getElementById('inc-badge');
+      if(b){ b.textContent = d.total; b.classList.toggle('h', !d.total); }
+    }
+  } catch(e) {
+    if(seq !== _incRequest) return;
+    if(!_incList.length) document.getElementById('inc-out').textContent = 'Не удалось загрузить аварии';
+    toast(e.message || 'Ошибка загрузки аварий','err');
+  }
 }
 async function incDiag(id){
   try {
@@ -6963,36 +7313,77 @@ async function incDiag(id){
     location.href = location.pathname + '?' + p;
   } catch(e) { toast(e.message || 'Ошибка','err'); }
 }
+function _incOutageDuration(s) {
+  const end = s.recovered ? s.started_at : s.onu_up ? s.onu_up_at : '';
+  if(!s.stopped_at || !end) return '';
+  // Both timestamps use the server's wall clock. Ignore the browser's time zone.
+  const timestamp = value => {
+    const iso = value.replace(' ', 'T') + '.000Z';
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) && new Date(ms).toISOString() === iso ? ms : NaN;
+  };
+  const seconds = (timestamp(end) - timestamp(s.stopped_at)) / 1000;
+  if(!Number.isFinite(seconds) || seconds < 0) return '';
+  const days = Math.floor(seconds / 86400);
+  const clock = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60]
+    .map(n => String(n).padStart(2, '0')).join(':');
+  return days ? `${days} дн. ${clock}` : clock;
+}
+
+function incCopySession(index) {
+  const s = _incCurr?.sessions?.[index];
+  if(!s) return;
+  const restored = s.recovered ? (s.started_at || 'время неизвестно') : 'не подтверждено (нет Start RADIUS)';
+  cpText([
+    s.login ? `Логин: ${s.login}` : `MAC: ${s.mac || 'нет данных'}`,
+    `Отключение: ${s.stopped_at || 'время неизвестно'}`,
+    `Восстановление ONU: ${s.onu_up ? s.onu_up_at : 'не подтверждено'}`,
+    `Восстановление сессии: ${restored}`,
+    `Длительность перерыва: ${_incOutageDuration(s) || 'неизвестна'}`,
+    `Причина отключения (RADIUS): ${s.cause || 'не указана'}`,
+  ].join('\n'));
+}
+
 function _incRenderSessions() {
   const wrap = document.getElementById('inc-sess-tables');
   if(!wrap || !_incCurr) return;
   const sess = _incCurr.sessions || [];
   const q = (document.getElementById('inc-sess-filter')?.value || '').trim().toLowerCase();
-  const filtered = q
-    ? sess.filter(x => [x.login, x.mac, x.onu, x.port, x.cause, x.stopped_at, x.started_at]
-        .some(v => String(v || '').toLowerCase().includes(q)))
-    : sess;
+  // Keep the original session index after filtering and splitting by recovery.
+  const off = [], on = [];
+  sess.forEach((x, index) => {
+    if(q && ![x.login, x.mac, x.onu, x.port, x.cause, x.stopped_at, x.started_at]
+        .some(v => String(v || '').toLowerCase().includes(q))) return;
+    (x.recovered || x.onu_up ? on : off).push(index);
+  });
+  const count = off.length + on.length;
   const cntEl = document.getElementById('inc-sess-count');
   if(cntEl) {
-    cntEl.textContent = q ? `Показано ${filtered.length} из ${sess.length}` : `Всего: ${sess.length}`;
+    cntEl.textContent = q ? `Показано ${count} из ${sess.length}` : `Всего: ${sess.length}`;
   }
-  const off = filtered.filter(x => !x.recovered);
-  const on = filtered.filter(x => x.recovered);
-  const row = x => {
+  const row = index => {
+    const x = sess[index];
     const main = x.login || x.mac || '';
     const mainHtml = main ? _brasLink(main, main) : '—';
     const macHtml = (x.login && x.mac)
       ? ` ${_brasLink(x.mac, x.mac, 'font-size:10px;color:var(--txt3)')}`
       : '';
-    return `<tr><td>${mainHtml}${macHtml}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td><td>${E(x.stopped_at)}</td><td>${E(x.started_at||'')}</td></tr>`;
+    return `<tr><td>${mainHtml}${macHtml}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td>
+      <td>${E(x.stopped_at || '—')}</td><td>${E(x.onu_up && x.onu_up_at || '—')}</td><td>${E(x.recovered && x.started_at || '—')}</td>
+      <td>${_incOutageDuration(x) || '—'}</td>
+      <td><button type="button" class="btn bg bsm" onclick="incCopySession(${index})"
+        title="Скопировать данные об отключении абонента ${E(main)}">📋 Копировать</button></td></tr>`;
   };
-  if(!filtered.length) {
+  if(!count) {
     wrap.innerHTML = `<div style="margin-top:8px;font-size:11px;color:var(--txt3)">По фильтру «${E(q)}» абоненты не найдены</div>`;
     return;
   }
-  wrap.innerHTML =
-    (off.length ? `<div class="ct" style="margin-top:12px">Офлайн (${off.length})</div><div class="tw" style="max-height:260px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th></th></tr></thead><tbody>${off.map(row).join('')}</tbody></table></div>` : '') +
-    (on.length ? `<div class="ct" style="margin-top:12px">Восстановились (${on.length})</div><div class="tw" style="max-height:200px;overflow:auto"><table><thead><tr><th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>Поднялся</th></tr></thead><tbody>${on.map(row).join('')}</tbody></table></div>` : '');
+  const table = (indices, title, height) => indices.length ? `
+    <div class="ct" style="margin-top:12px">${title} (${indices.length})</div>
+    <div class="tw" style="max-height:${height}px;overflow:auto"><table><thead><tr>
+      <th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>ONU поднялась</th><th>Сессия поднялась</th><th>Перерыв</th><th></th>
+    </tr></thead><tbody>${indices.map(row).join('')}</tbody></table></div>` : '';
+  wrap.innerHTML = table(off, 'Не восстановились', 260) + table(on, 'Восстановились', 200);
 }
 
 function _incCardHtml(i, prevFilter = ''){
@@ -7008,8 +7399,9 @@ function _incCardHtml(i, prevFilter = ''){
     : '';
   return `<div class="card"><div class="ct">Авария #${i.id} — ${E(i.title)}<button class="btn bg bsm bic" style="margin-left:auto" title="Свернуть" onclick="incCollapse()">✕</button></div>
     <div style="font-size:12px;line-height:1.8">
-      ${_INC_ST[i.status]||E(i.status)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
-      ${i.recovery_pct>=0 ? `Восстановление: <b>${i.recovery_pct}%</b> (${i.sessions_recovered} из ${i.sessions_total} сессий)<br>` : ''}
+      ${_incStatus(i)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
+      ${i.needs_attention ? '<b style="color:var(--err)">Истёк таймаут Alertmanager. Проверка восстановления продолжается.</b><br>' : ''}
+      ${i.recovery_pct>=0 ? `Восстановление сессий RADIUS: <b>${i.recovery_pct}%</b> (${i.sessions_recovered} из ${i.sessions_total})<br>` : ''}
       ${i.cause_note ? `<b style="color:var(--${(i.cause_tag || i.olt_reach === 'down' || i.olt_reach === 'unknown_service') ? 'err' : 'warn'})">${E(i.cause_note)}</b><br>` : ''}
       ${i.olt_reach ? 'Доступность узла: <b>'+E({up:'в сети',down:'НЕ ОТВЕЧАЕТ',unknown_olt:'OLT нет в настройках'}[i.olt_reach]||i.olt_reach)+'</b><br>' : ''}
       ${snmp ? 'Причины отключения ONU (SNMP): '+E(snmp)+'<br>' : ''}
@@ -7025,11 +7417,18 @@ function _incCardHtml(i, prevFilter = ''){
     </div>
     ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id}, {toggle: false})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}
     ${ev && ev.syslog?.length ? `<div class="ct" style="margin-top:12px">Syslog коммутатора</div><div style="font-size:11px;font-family:monospace">${ev.syslog.map(l=>E(l.ts+' '+l.msg)).join('<br>')}</div>` : ''}
-    ${sess.length ? `<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-      <input class="fc" id="inc-sess-filter" placeholder="Фильтр абонентов: логин, MAC, ONU или порт..."
+    ${i.pending_page ? `<div class="ct" style="margin-top:12px">Без Start RADIUS · ${i.pending_total}
+      <button class="btn bg bsm" onclick="incPendingPage(0)">Все сессии</button></div><div class="pag" id="inc-pending-pag"></div>`
+      : i.pending ? `<div style="margin-top:10px">Без Start RADIUS: ${_incPending(i)}</div>` : ''}
+    ${i.session_login ? `<div class="ct" style="margin-top:12px">Абонент · ${E(i.session_login)}
+      <button class="btn bg bsm" onclick="incOpen(${i.id}, {toggle:false,login:''})">Все сессии</button>
+      ${sess.length ? '' : '<span>В этой аварии логин не найден</span>'}</div>` : ''}
+    ${sess.length && !i.session_login ? `<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <input class="fc" id="inc-sess-filter" placeholder="Поиск на странице по логину, MAC, ONU или порту"
         oninput="_incRenderSessions()" value="${E(prevFilter)}" style="max-width:360px;font-size:11px">
       <span id="inc-sess-count" style="font-size:11px;color:var(--txt3)"></span>
-    </div><div id="inc-sess-tables"></div>` : ''}
+    </div>` : ''}
+    ${sess.length ? '<div id="inc-sess-tables"></div>' : ''}
     ${i.logs?.length ? `<div class="ct" style="margin-top:12px">Syslog оборудования (${i.logs.length})</div><div style="font-size:11px;font-family:monospace;max-height:260px;overflow:auto">${i.logs.map(l=>E(l.ts+' '+l.host+' '+l.msg)).join('<br>')}</div>` : ''}
   </div>`;
 }
@@ -7046,13 +7445,15 @@ function _incMountCard(prevFilter = ''){
     const detailTr = document.createElement('tr');
     detailTr.className = 'inc-detail-row';
     const td = document.createElement('td');
-    td.colSpan = row.children.length || (_incArchive ? 10 : 8);
+    td.colSpan = row.children.length;
     td.innerHTML = html;
     detailTr.appendChild(td);
     row.insertAdjacentElement('afterend', detailTr);
   } else if(fallback && !_incList.some(x => x.id === _incCurr.id)) {
     fallback.innerHTML = html;
   }
+  if(_incCurr.pending_page) renderPag('inc-pending-pag', _incCurr.pending_page,
+    Math.ceil(_incCurr.pending_total / _incCurr.pending_per_page), incPendingPage);
   if((_incCurr.sessions || []).length && document.getElementById('inc-sess-tables')) _incRenderSessions();
 }
 function incCollapse(){
@@ -7061,20 +7462,25 @@ function incCollapse(){
   _incMountCard();
 }
 async function incOpen(id, opts = {}){
-  const { toggle = true, scrollToRow = false } = opts;
+  const { toggle = true, scrollToRow = false, pendingPage = 0, login = gv('inc-login').trim() } = opts;
   if(toggle && _incCurr && _incCurr.id === id) {
     incCollapse();
     return;
   }
   const seq = ++_incOpenSeq;
-  const prevFilter = (_incCurr && _incCurr.id === id) ? (document.getElementById('inc-sess-filter')?.value || '') : '';
-  const i = await GET('/incidents/'+id);
+  const prevFilter = (_incCurr && _incCurr.id === id && (_incCurr.pending_page || 0) === pendingPage)
+    ? (document.getElementById('inc-sess-filter')?.value || '') : '';
+  const params = new URLSearchParams();
+  if(pendingPage) params.set('pending_page', pendingPage);
+  else if(login) params.set('login', login);
+  const i = await GET('/incidents/'+id + (params.toString() ? '?' + params : ''));
   if(seq !== _incOpenSeq) return;
   _incCurr = i;
   _incMountCard(prevFilter);
   if(scrollToRow) {
     const row = document.querySelector(`#inc-out tbody tr[data-inc-id="${i.id}"]`);
-    (row || document.getElementById('inc-card'))?.scrollIntoView({behavior:'smooth', block:'nearest'});
+    const target = pendingPage && document.getElementById('inc-pending-pag');
+    (target || row || document.getElementById('inc-card'))?.scrollIntoView({behavior:'smooth', block:'nearest'});
   }
 }
 async function incRefresh(id){
@@ -7083,9 +7489,17 @@ async function incRefresh(id){
   catch(e){ toast(e.message||'Ошибка','err'); }
 }
 async function incClose(id){
-  const reason = prompt('Причина закрытия (необязательно):');
+  const reason = prompt('Укажите причину закрытия аварии:');
   if(reason === null) return;
-  try{ await POST('/incidents/'+id+'/close', {reason}); toast('Авария закрыта','ok'); incCollapse(); incLoad(); }
+  if(!reason.trim()) return toast('Укажите причину закрытия аварии', 'warn');
+  try{
+    await POST('/incidents/'+id+'/close', {reason});
+    toast(`Авария #${id} закрыта · Открыть в архиве`, 'ok', 7000, '', {
+      onClick: () => _incOpenFromToast(id, true).catch(e => toast(e.message || 'Ошибка загрузки аварии', 'err'))
+    });
+    incCollapse();
+    incLoad();
+  }
   catch(e){ toast(e.message||'Ошибка','err'); }
 }
 
@@ -7097,7 +7511,6 @@ const _INC_FIELDS = [
   ['window_min','Окно давности отключения, мин',15,'number'],
   ['Обработка', null],
   ['notify_delay_sec','Задержка уведомления (сбор шторма), сек',15,'number'],
-  ['recovery_full_pct','Порог полного восстановления, %',100,'number'],
   ['recheck_sec','Период фоновой сверки Start, сек',120,'number'],
   ['Labels алертов', null],
   ['label_olt','Label OLT','olt','text'],

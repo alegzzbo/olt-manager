@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import logging
 import os
 import socket
 import stat
 from pathlib import Path
 from typing import Awaitable, Callable
+
+log = logging.getLogger(__name__)
 
 from olt_rpc.protocol import (MAX_FRAME_BYTES, RpcProtocolError, decode_message,
                               encode_message, make_response, validate_request)
@@ -21,7 +24,7 @@ ALLOWED_METHODS = frozenset({
     "onu.migrate.start", "onu.migrate.status",
     "manager.status", "diagnostics.telnet_stats", "olt.pool.close",
     "events.poll",
-    "diagnostics.eth", "diagnostics.state_all", "diagnostics.port_state",
+    "diagnostics.eth", "diagnostics.state_all", "diagnostics.port_state", "diagnostics.port_admin",
     "diagnostics.port_signals", "diagnostics.olt_ports", "diagnostics.port_state_time",
     "diagnostics.olt_state_time", "diagnostics.onu_interface",
     "diagnostics.port_interface", "diagnostics.search_by_sn",
@@ -29,10 +32,10 @@ ALLOWED_METHODS = frozenset({
     "diagnostics.onu_aggregate", "diagnostics.signal_poll",
     "diagnostics.onu_config", "diagnostics.iface_config",
     "diagnostics.apply_cfg", "diagnostics.olt_clock",
-    "diagnostics.olt_uptime", "diagnostics.olt_signals_all",
+    "diagnostics.olt_uptime", "diagnostics.olt_vlan", "diagnostics.olt_signals_all",
     "diagnostics.snmp_sysinfo", "diagnostics.snmp_interfaces",
     "diagnostics.snmp_walk_debug",
-    "incidents.olt_enrichment",
+    "incidents.olt_enrichment", "incidents.onus_working", "incidents.onu_states",
     "incidents.port_offline_summary", "incidents.host_alive",
     "reg.free_lead", "reg.check_replace",
     "reg.profiles", "reg.vlan_from_profile", "reg.detect", "reg.unconfigured",
@@ -176,6 +179,7 @@ class RpcServer:
                         if rpc_code in ("olt_not_found", "olt_unreachable"):
                             response = make_response(request_id, error=(rpc_code, str(exc)))
                         else:
+                            log.exception("RPC handler %s failed", request["method"])
                             # Do not expose credentials, command output or tracebacks over RPC.
                             response = make_response(request_id, error=("internal", "operation failed"))
                 try:

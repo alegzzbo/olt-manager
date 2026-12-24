@@ -51,7 +51,7 @@ sudo journalctl -u olt-man -f
 
 1. Установите и запустите `redis-server`.
 2. В `/opt/olt-man/.env` задайте `OLT_CONNECTION_OWNER=service`, `OLT_ENABLE_SERVICE_MONITORS=1`, `OLT_RPC_SOCKET=/run/olt-connection/rpc.sock`, `OLT_CONNECTION_LOCK=/run/olt-connection/owner.lock`, случайный `OLT_RPC_TOKEN` (от 32 символов), `OLT_REDIS_STREAM_URL`, `OLT_SOCKETIO_REDIS_URL` (см. `.env.example`).
-3. Скопируйте и адаптируйте под путь/пользователя юниты из `deploy/olt-connection.service.example`, `deploy/olt-event-bridge.service.example` и `deploy/olt-man.service.example`. Запускайте в порядке: `olt-connection` (дождаться создания `/run/olt-connection/rpc.sock`) → `olt-event-bridge` → `olt-man`.
+3. Скопируйте и адаптируйте под путь/пользователя юниты из `deploy/olt-connection.service.example`, `deploy/olt-event-bridge.service.example` и `deploy/olt-man.service.example`. Запускайте в порядке: `olt-connection` (дождаться создания `/run/olt-connection/rpc.sock`) → `olt-event-bridge` → `olt-man`. Каталог `/run/olt-connection` создаётся `RuntimeDirectory=` юнита `olt-connection`; `olt-man` лишь подключается к сокету и запись в этот каталог ему не нужна, поэтому в `ReadWritePaths` он не указан (в режиме `flask` каталога нет, иначе `ProtectSystem=strict` дал бы 226/NAMESPACE).
 
 Перед открытием доступа проверьте настройки сети, БД и пароли оборудования. На чистой установке задайте `OLT_INITIAL_ADMIN_PASSWORD` (12–1024 символа) в защищённом окружении сервиса. После первого запуска и входа удалите переменную и смените пароль. Существующие пользователи не изменяются.
 

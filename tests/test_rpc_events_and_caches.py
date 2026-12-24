@@ -223,7 +223,9 @@ class TelnetCacheTests(unittest.TestCase):
 
 class PriorityQueueTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.q = OltPriorityQueue(max_pending=2, aging_seconds=.02)
+        self.clock = [0.0]
+        self.q = OltPriorityQueue(max_pending=2, aging_seconds=10.0,
+                                  clock=lambda: self.clock[0])
         self.gate = asyncio.Event()
         self.order = []
 
@@ -255,11 +257,29 @@ class PriorityQueueTests(unittest.IsolatedAsyncioTestCase):
     async def test_aging(self):
         a = await self.enqueue(self.block)
         b = await self.enqueue(lambda: self.add('old'), priority=Priority.BACKGROUND)
-        await asyncio.sleep(.08)
+        self.clock[0] += 40.0  # 4 aging steps: BACKGROUND(3) -> CRITICAL(0)
         c = await self.enqueue(lambda: self.add('new'), priority=Priority.CRITICAL)
         self.gate.set()
         await asyncio.gather(a,b,c)
         self.assertEqual(self.order, ['old','new'])
+
+    async def test_fifo_same_priority(self):
+        a = await self.enqueue(self.block)
+        b = await self.enqueue(lambda: self.add('first'), priority=Priority.WRITE)
+        self.clock[0] += 1.0
+        c = await self.enqueue(lambda: self.add('second'), priority=Priority.WRITE)
+        self.gate.set()
+        await asyncio.gather(a, b, c)
+        self.assertEqual(self.order, ['first', 'second'])
+
+    async def test_no_aging_before_interval(self):
+        a = await self.enqueue(self.block)
+        b = await self.enqueue(lambda: self.add('low'), priority=Priority.BACKGROUND)
+        self.clock[0] += 9.0  # < one aging step
+        c = await self.enqueue(lambda: self.add('high'), priority=Priority.CRITICAL)
+        self.gate.set()
+        await asyncio.gather(a, b, c)
+        self.assertEqual(self.order, ['high', 'low'])
 
     async def test_bound_and_timeout(self):
         a = await self.enqueue(self.block)
@@ -405,6 +425,7 @@ async def _return(value):
 # ══ From test_stage5b_alpha.py ═════════════════════════════════════════════
 
 class Stage5BAlphaTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX fcntl flock")
     def test_owner_lock_excludes_second_process_handle(self):
         with tempfile.TemporaryDirectory() as td:
             path = str(Path(td) / "owner.lock")
@@ -419,6 +440,7 @@ class Stage5BAlphaTests(unittest.TestCase):
             second.acquire()
             second.release()
 
+    @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "AF_UNIX server requires POSIX")
     def test_rpc_health_ping_roundtrip(self):
         async def run():
             with tempfile.TemporaryDirectory() as td:
@@ -437,7 +459,7 @@ class Stage5BAlphaTests(unittest.TestCase):
 
     def test_service_source_does_not_import_connection_manager(self):
         source = Path(__file__).parents[1] / "olt_connection_service.py"
-        text = source.read_text()
+        text = source.read_text(encoding="utf-8")
         self.assertIn("from connection_manager import cm", text)
         self.assertIn('"health.ping"', text)
         self.assertIn("build_handlers(cm)", text)

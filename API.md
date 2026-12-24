@@ -626,11 +626,13 @@ curl "http://host:5000/api/v1/port/OLT_Name/action?port=gpon-olt_1/1/1&action=en
 | `no_shutdown_onu` | `no shutdown` на интерфейсе ONU | Снять административное выключение ONU |
 | `delete` | `no onu N` на порту | Удалить регистрацию этой ONU |
 | `save` | `write` / `save` | Сохранить конфигурацию OLT |
-| `flap` | `eth_0/N state lock/unlock` | Кратковременный сброс линка ETH-портов ONU (требует `ports=1,2`) |
+| `flap` | `eth_0/N state lock/unlock` | Управление ETH-портами ONU (требует `ports=1,2`; режим задаётся `mode=flap\|lock\|unlock`, по умолчанию `flap`) |
 
 **Параметры (query или JSON-тело при `POST`):**
 * `action` — одно из значений выше.
 * `ports` — обязательно только для `flap`, например `1,2` (или `["1", "2"]`).
+* `mode` — необязательный режим для `flap`: `flap` (`lock` → 1 сек → `unlock`, по умолчанию), `lock` (только отключить ETH-порт), `unlock` (только включить ETH-порт).
+* `no_unlock` — устаревший алиас (`true`/`1` эквивалентно `mode=lock`; конфликтует с `mode=flap`/`unlock`).
 
 **Примеры:**
 ```bash
@@ -640,6 +642,16 @@ curl -X POST "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action
 
 # Flap ETH-портов 1 и 2 через GET с X-API-Key
 curl "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action?action=flap&ports=1,2" -H "X-API-Key: $KEY"
+
+# Отключить ETH-порт 1 (только state lock)
+curl -X POST "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action" \
+  -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"action":"flap","ports":["1"],"mode":"lock"}'
+
+# Включить ETH-порт 1 (только state unlock)
+curl -X POST "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action" \
+  -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
+  -d '{"action":"flap","ports":["1"],"mode":"unlock"}'
 ```
 
 ---

@@ -20,16 +20,42 @@ from olt_service.config import load_olt_inventory
 
 def reconcile_service_pools(manager: Any, settings: dict) -> dict:
     """Reconcile service-owned OLT pools synchronously against *settings*."""
-    current_hosts = {
-        str(item.get("host")).strip()
-        for item in (settings.get("olts", []) if isinstance(settings, dict) else [])
-        if isinstance(item, dict) and item.get("host")
-    }
+    global_creds = settings.get("olt_credentials", {}) if isinstance(settings, dict) else {}
+    if not isinstance(global_creds, dict):
+        global_creds = {}
+    try:
+        default_pool_size = max(1, int(settings.get("olt_pool_size", 1))) if isinstance(settings, dict) else 1
+    except (TypeError, ValueError):
+        default_pool_size = 1
+
+    desired: dict[str, tuple[str, str, int]] = {}
+    for item in (settings.get("olts", []) if isinstance(settings, dict) else []):
+        if not isinstance(item, dict) or not item.get("host"):
+            continue
+        host = str(item["host"]).strip()
+        if not host:
+            continue
+        user = str(item.get("username") or global_creds.get("username") or "")
+        pw = str(item.get("password") or global_creds.get("password") or "")
+        try:
+            psize = max(1, int(item.get("pool_size") or default_pool_size))
+        except (TypeError, ValueError):
+            psize = default_pool_size
+        desired[host] = (user, pw, psize)
+
     pools = getattr(manager, "_olt_pools", {})
     existing_hosts = list(pools.keys()) if isinstance(pools, dict) else []
     reset_hosts, closed_hosts = [], []
     for host in existing_hosts:
-        if host in current_hosts:
+        if host in desired:
+            pool = pools.get(host)
+            sessions = getattr(pool, "sessions", None)
+            if isinstance(sessions, list) and sessions:
+                s0 = sessions[0]
+                cur_user = getattr(s0, "user", None)
+                cur_pw = getattr(s0, "pw", None)
+                if (cur_user, cur_pw, len(sessions)) == desired[host]:
+                    continue
             manager.reset_olt_pool(host, restore=True)
             reset_hosts.append(host)
         else:
@@ -96,16 +122,19 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
                                onu_interface as diagnostics_onu_interface,
                                port_interface as diagnostics_port_interface)
     from olt_rpc.port_reads import (port_state as diagnostics_port_state,
+                                    port_admin as diagnostics_port_admin,
                                     port_signals as diagnostics_port_signals,
                                     olt_ports as diagnostics_olt_ports)
     from olt_rpc.diag_search import search_by_sn, search_by_mac
     from olt_rpc.diag_extra import (
         onu_aggregate, signal_poll, onu_config, iface_config, apply_cfg,
-        olt_clock, olt_uptime, olt_signals_all, snmp_sysinfo,
+        olt_clock, olt_uptime, olt_vlan, olt_signals_all, snmp_sysinfo,
         snmp_interfaces, snmp_walk_debug,
     )
     from olt_rpc.incidents import (
         olt_enrichment as incidents_olt_enrichment,
+        onus_working as incidents_onus_working,
+        onu_states as incidents_onu_states,
         port_offline_summary as incidents_port_offline_summary,
         host_alive as incidents_host_alive,
     )
@@ -397,6 +426,7 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         "diagnostics.eth": eth,
         "diagnostics.state_all": diagnostics_state_all,
         "diagnostics.port_state": diagnostics_port_state,
+        "diagnostics.port_admin": diagnostics_port_admin,
         "diagnostics.port_signals": diagnostics_port_signals,
         "diagnostics.olt_ports": diagnostics_olt_ports,
         "diagnostics.port_state_time": diagnostics_port_state_time,
@@ -412,11 +442,14 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         "diagnostics.apply_cfg": apply_cfg,
         "diagnostics.olt_clock": olt_clock,
         "diagnostics.olt_uptime": olt_uptime,
+        "diagnostics.olt_vlan": olt_vlan,
         "diagnostics.olt_signals_all": olt_signals_all,
         "diagnostics.snmp_sysinfo": snmp_sysinfo,
         "diagnostics.snmp_interfaces": snmp_interfaces,
         "diagnostics.snmp_walk_debug": snmp_walk_debug,
         "incidents.olt_enrichment": incidents_olt_enrichment,
+        "incidents.onus_working": incidents_onus_working,
+        "incidents.onu_states": incidents_onu_states,
         "incidents.port_offline_summary": incidents_port_offline_summary,
         "incidents.host_alive": incidents_host_alive,
         "reg.free_lead": reg_free_lead,

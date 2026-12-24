@@ -801,6 +801,24 @@ class Delta4D5DC2FlapValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _validate_flap({**self.params(), "operation_id": "bad"})
 
+    def test_validates_mode_and_no_unlock_alias(self):
+        default_data, _ = _validate_flap(self.params())
+        self.assertEqual(default_data["mode"], "flap")
+        for mode in ("flap", "lock", "unlock"):
+            with self.subTest(mode=mode):
+                parsed, _ = _validate_flap({**self.params(), "mode": mode})
+                self.assertEqual(parsed["mode"], mode)
+        alias_data, _ = _validate_flap({**self.params(), "no_unlock": True})
+        self.assertEqual(alias_data["mode"], "lock")
+        for bad_mode in ("reset", 123, True):
+            with self.subTest(bad_mode=bad_mode), self.assertRaises(ValueError):
+                _validate_flap({**self.params(), "mode": bad_mode})
+        for bad in ("true", "1", 1, 0):
+            with self.subTest(no_unlock=bad), self.assertRaises(ValueError):
+                _validate_flap({**self.params(), "no_unlock": bad})
+        with self.assertRaises(ValueError):
+            _validate_flap({**self.params(), "mode": "unlock", "no_unlock": True})
+
 
 class Delta4D5DC2FlapRecoveryTests(unittest.TestCase):
     def _patch_runner(self, side_effect):
@@ -851,6 +869,64 @@ class Delta4D5DC2FlapRecoveryTests(unittest.TestCase):
         self.assertEqual(result["http_status"], 500)
         self.assertIn("unlock failed", result["message"])
 
+    def test_lock_mode_only_sends_lock_without_sleep_or_unlock(self):
+        calls = []
+        def write(*args, **kwargs):
+            calls.append(args[1])
+            return ["lock accepted"]
+        p = self._patch_runner(write)
+        with p[0], p[1], p[2] as writer, p[3], p[4] as sleep:
+            result = _run_flap_sync({
+                "olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
+                "ports": ["1", "2"], "mode": "lock", "user": "operator",
+            })
+        self.assertEqual(result["http_status"], 200)
+        self.assertEqual(writer.call_count, 1)
+        self.assertIn("state lock", str(calls[0]))
+        self.assertNotIn("state unlock", str(calls[0]))
+        sleep.assert_not_called()
+
+    def test_lock_mode_failure_does_not_attempt_unlock(self):
+        p = self._patch_runner(TimeoutError("lock timed out"))
+        with p[0], p[1], p[2] as writer, p[3], p[4] as sleep:
+            result = _run_flap_sync({
+                "olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
+                "ports": ["1"], "mode": "lock", "user": "operator",
+            })
+        self.assertEqual(result["http_status"], 502)
+        self.assertEqual(writer.call_count, 1)
+        self.assertNotIn("unlock", result["message"].lower())
+        sleep.assert_not_called()
+
+    def test_unlock_mode_only_sends_unlock_without_sleep_or_lock(self):
+        calls = []
+        def write(*args, **kwargs):
+            calls.append(args[1])
+            return ["unlock accepted"]
+        p = self._patch_runner(write)
+        with p[0], p[1], p[2] as writer, p[3], p[4] as sleep:
+            result = _run_flap_sync({
+                "olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
+                "ports": ["1", "3"], "mode": "unlock", "user": "operator",
+            })
+        self.assertEqual(result["http_status"], 200)
+        self.assertEqual(writer.call_count, 1)
+        self.assertIn("state unlock", str(calls[0]))
+        self.assertNotIn("state lock", str(calls[0]))
+        sleep.assert_not_called()
+
+    def test_unlock_mode_failure_reports_502(self):
+        p = self._patch_runner(TimeoutError("unlock timed out"))
+        with p[0], p[1], p[2] as writer, p[3], p[4] as sleep:
+            result = _run_flap_sync({
+                "olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
+                "ports": ["1"], "mode": "unlock", "user": "operator",
+            })
+        self.assertEqual(result["http_status"], 502)
+        self.assertEqual(writer.call_count, 1)
+        self.assertIn("unlock failed", result["message"])
+        sleep.assert_not_called()
+
 
 class Delta4D5DC2FlapApiTests(unittest.TestCase):
     def setUp(self):
@@ -881,6 +957,40 @@ class Delta4D5DC2FlapApiTests(unittest.TestCase):
         params = rpc.call_args.args[0]
         self.assertEqual(params["ports"], ["1", "3"])
         self.assertEqual(params["onu_addr"], "gpon-onu_1/2/3:17")
+        self.assertEqual(params["mode"], "flap")
+
+    def test_api_v1_flap_forwards_modes_and_no_unlock_alias(self):
+        with (
+            patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_flap",
+                  return_value={"state": "completed", "result": "OK"}) as rpc,
+        ):
+            r_lock = self.client.post(
+                "/api/v1/onu/OLT-A/gpon-onu_1/2/3:17/action",
+                json={"action": "flap", "ports": ["1"], "mode": "lock"},
+                headers=self.headers)
+            r_unlock = self.client.get(
+                "/api/v1/onu/OLT-A/gpon-onu_1/2/3:17/action?action=flap&ports=2&mode=unlock",
+                headers=self.headers)
+            r_alias = self.client.get(
+                "/api/v1/onu/OLT-A/gpon-onu_1/2/3:17/action?action=flap&ports=2&no_unlock=1",
+                headers=self.headers)
+            r_bad = self.client.get(
+                "/api/v1/onu/OLT-A/gpon-onu_1/2/3:17/action?action=flap&ports=2&mode=bad",
+                headers=self.headers)
+            r_conflict = self.client.post(
+                "/api/v1/onu/OLT-A/gpon-onu_1/2/3:17/action",
+                json={"action": "flap", "ports": ["1"], "mode": "unlock", "no_unlock": True},
+                headers=self.headers)
+        self.assertEqual(r_lock.status_code, 200)
+        self.assertEqual(r_unlock.status_code, 200)
+        self.assertEqual(r_alias.status_code, 200)
+        self.assertEqual(r_bad.status_code, 400)
+        self.assertEqual(r_conflict.status_code, 400)
+        self.assertEqual(
+            [c.args[0]["mode"] for c in rpc.call_args_list],
+            ["lock", "unlock", "lock"],
+        )
 
 
 class Delta4D5DC2FlapLedgerTests(unittest.TestCase):
@@ -899,6 +1009,10 @@ class Delta4D5DC2FlapLedgerTests(unittest.TestCase):
                 self.assertEqual(first["state"], "completed")
                 self.assertTrue(second["deduplicated"])
                 runner.assert_called_once()
+                with self.assertRaises(OperationConflict):
+                    await onu_flap({**params, "mode": "lock"}, ledger)
+                with self.assertRaises(OperationConflict):
+                    await onu_flap({**params, "mode": "unlock"}, ledger)
         asyncio.run(run())
 
     def test_flap_rpc_handler_is_registered_and_allowlisted(self):
@@ -955,6 +1069,32 @@ class Delta4D5DC3DiagRoutesTests(unittest.TestCase):
             })
         self.assertEqual(response.status_code, 400)
         rpc.assert_not_called()
+
+    def test_diag_flap_forwards_modes_and_rejects_invalid_value(self):
+        with (
+            patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_flap",
+                  return_value={"state": "completed", "result": "OK"}) as rpc,
+        ):
+            lock_resp = self.client.post("/api/diag/port_action", json={
+                "olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
+                "action": "flap", "ports": ["1", "2"], "mode": "lock",
+            })
+            unlock_resp = self.client.post("/api/diag/port_action", json={
+                "olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
+                "action": "flap", "ports": ["1"], "mode": "unlock",
+            })
+            bad_resp = self.client.post("/api/diag/port_action", json={
+                "olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
+                "action": "flap", "ports": ["1"], "mode": "bad",
+            })
+        self.assertEqual(lock_resp.status_code, 200)
+        self.assertEqual(unlock_resp.status_code, 200)
+        self.assertEqual(bad_resp.status_code, 400)
+        self.assertEqual(
+            [c.args[0]["mode"] for c in rpc.call_args_list],
+            ["lock", "unlock"],
+        )
 
     def test_legacy_port_action_preserves_uncertain_outcome(self):
         with patch.dict(os.environ, {
@@ -1162,7 +1302,7 @@ class Delta4D5DD1UnconfiguredTests(unittest.TestCase):
 class Delta4D5DD1RegistrationTests(unittest.TestCase):
     def test_handlers_registered_and_allowlisted(self):
         handlers = build_handlers(object())
-        for method in ("diagnostics.port_state", "diagnostics.port_signals",
+        for method in ("diagnostics.port_state", "diagnostics.port_signals", "diagnostics.port_admin",
                        "reg.unconfigured"):
             self.assertIn(method, handlers)
             self.assertIn(method, ALLOWED_METHODS)
@@ -1178,6 +1318,147 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
         self.client = app.test_client()
         with self.client.session_transaction() as sess:
             sess["user"] = "operator"
+
+    def test_port_admin_resolves_verified_interface_and_reads_only_if_admin_status(self):
+        import snmp
+        cfg = {"vendor": "zte", "host": "192.0.2.10", "community": "test"}
+        params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
+        with patch.dict(os.environ, {"OLT_CONNECTION_OWNER": "flask", "OLT_RPC_STATE_DIAGNOSTICS": "0"}), \
+             patch("olt_driver.get_olt_config", return_value=cfg), patch("snmp._session") as session:
+            agent = session.return_value.__aenter__.return_value
+            agent.get = AsyncMock()
+            agent.get_many = AsyncMock(return_value={
+                f"{snmp.OID_IF_NAME}.268436736": b"gpon_1/1/6",
+                f"{snmp.OID_IF_DESCR}.268502528": b"gpon-olt_1/2/7",
+            })
+            for value, expected in ((2, 2), (1, 1), (3, None)):
+                agent.get.reset_mock()
+                agent.get.side_effect = [b"ZTE ZXA10 C320", value]
+                result = self.client.post("/api/diag/snmp/port_admin", json=params)
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json, {"ifindex": 268436736, "if_admin_status": expected})
+                self.assertEqual(agent.get.await_args_list, [
+                    call(snmp.OID_SYS_DESCR), call("1.3.6.1.2.1.2.2.1.7.268436736")])
+            agent.get.side_effect = TimeoutError()
+            self.assertEqual(self.client.post("/api/diag/snmp/port_admin", json=params).status_code, 503)
+
+    def test_port_admin_discovery_and_model_guard(self):
+        import snmp
+        from olt_rpc.port_reads import port_admin
+        cfg = {"vendor": "huawei", "host": "192.0.2.10", "community": "test"}
+        params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
+
+        async def walk(base):
+            yield f"{base}.1", b"gpon-onu_1/1/6:1"
+            yield f"{base}.2", b"gpon-olt_1/1/60"
+            yield f"{base}.99", b"gpon-olt_1/1/6"
+
+        with patch("olt_driver.get_olt_config", return_value=cfg), patch("snmp._session") as session:
+            self.assertEqual(asyncio.run(port_admin(params)), {"supported": False})
+            session.assert_not_called()
+            cfg["vendor"] = "zte"
+            agent = session.return_value.__aenter__.return_value
+            agent.get = AsyncMock(side_effect=[b"ZTE C600", b"ZTE C300", b"ZTE C320", 1, b"ZTE C320"])
+            agent.get_many = AsyncMock(return_value={})
+            agent.getbulk = walk
+            for _ in range(2):
+                self.assertEqual(asyncio.run(port_admin(params)), {"supported": False})
+            agent.get_many.assert_not_awaited()
+            self.assertEqual(asyncio.run(port_admin(params)), {"ifindex": 99, "if_admin_status": 1})
+            self.assertEqual(agent.get.await_args, call(snmp.OID_IF_ADMIN_STATUS + ".99"))
+            params["olt_port"] = "gpon-olt_1/1/8"
+            self.assertIsNone(asyncio.run(port_admin(params))["if_admin_status"])
+            self.assertEqual(agent.get.await_args, call(snmp.OID_SYS_DESCR))
+
+    def test_c620_admin_excludes_uplinks_and_onu_from_single_and_all_reads(self):
+        import snmp
+        from olt_rpc.port_reads import port_admin
+        cfg = {"vendor": "zte_c620", "host": "192.0.2.10", "community": "test"}
+        gpon = {base + port: f"gpon_olt-1/{slot}/{port}" for slot, base in
+                [(1, 285278464), (2, 285278720)] for port in range(1, 17)}
+        uplinks = {base + port: f"xgei-1/{slot}/{port}" for slot, base in
+                   [(4, 285279232), (5, 285279488)] for port in range(1, 5)}
+        labels = {**gpon, **uplinks, 100: "gpon_onu-1/2/13:1", 101: "gpon_olt-1/2/13.2",
+                  102: "vport-1/2/13.1:1"}
+        values = {f"{snmp.OID_IF_NAME}.{idx}": name.encode() for idx, name in labels.items()}
+        values[f"{snmp.OID_IF_DESCR}.285279234"] = b"gpon-olt_1/4/2"  # conflicting XGEI name wins
+        stopped = {285278733, 285278734, 285278735}
+        for idx in gpon:
+            values[f"{snmp.OID_IF_ADMIN_STATUS}.{idx}"] = 2 if idx in stopped else 1
+
+        async def walk(base):
+            for oid, value in values.items():
+                if oid.startswith(base + "."):
+                    yield oid, value
+
+        def batch(oids):
+            return {oid: values[oid] for oid in oids if oid in values}
+
+        with patch("olt_driver.get_olt_config", return_value=cfg), patch("snmp._session") as session:
+            agent = session.return_value.__aenter__.return_value
+            agent.getbulk = walk
+            agent.get_many = AsyncMock(side_effect=batch)
+            agent.get = AsyncMock(side_effect=values.__getitem__)
+            rows = asyncio.run(port_admin({"olt": "OLT-A", "all_ports": True}))["ports"]
+            self.assertEqual([p["ifindex"] for p in rows], sorted(gpon))
+            self.assertEqual([p["olt_port"] for p in rows if p["if_admin_status"] == 2],
+                             ["gpon-olt_1/2/13", "gpon-olt_1/2/14", "gpon-olt_1/2/15"])
+            self.assertEqual(sum(p["if_admin_status"] == 1 for p in rows), 29)
+            self.assertEqual([oid for req in agent.get_many.await_args_list for oid in req.args[0]],
+                             [f"{snmp.OID_IF_ADMIN_STATUS}.{idx}" for idx in sorted(gpon)])
+            for port, expected in [("1/2/13", 2), ("1/2/16", 1), ("1/4/2", None)]:
+                data = asyncio.run(port_admin({"olt": "OLT-A", "olt_port": "gpon-olt_" + port}))
+                self.assertEqual(data["if_admin_status"], expected)
+            self.assertEqual(agent.get.await_args_list, [call(f"{snmp.OID_IF_ADMIN_STATUS}.{idx}")
+                                                         for idx in (285278733, 285278736)])
+            agent.get_many.side_effect = [TimeoutError(), values]
+            rows = asyncio.run(port_admin({"olt": "OLT-A", "all_ports": True}))["ports"]
+            self.assertTrue(all(p["if_admin_status"] is None for p in rows[:16]))
+            self.assertEqual(sum(p["if_admin_status"] == 2 for p in rows), 3)
+            with self.assertRaises(ValueError):
+                asyncio.run(port_admin({"olt": "OLT-A", "all_ports": True, "olt_port": "gpon-olt_1/1/1"}))
+
+    def test_c320_all_ports_keeps_missing_and_unknown_status_separate(self):
+        import snmp
+        cfg = {"vendor": "zte", "host": "192.0.2.10", "community": "test"}
+
+        async def walk(base):
+            if base == snmp.OID_IF_DESCR:
+                yield f"{base}.268436736", b"gpon_1/1/6"
+                yield f"{base}.268436480", b"gpon-olt_1/1/5"
+                yield f"{base}.268436224", b"gpon-olt_1/1/4"
+
+        with patch.dict(os.environ, {"OLT_CONNECTION_OWNER": "flask", "OLT_RPC_STATE_DIAGNOSTICS": "0"}), \
+             patch("olt_driver.get_olt_config", return_value=cfg), patch("snmp._session") as session:
+            agent = session.return_value.__aenter__.return_value
+            agent.get = AsyncMock(return_value=b"ZXA10 C320")
+            agent.getbulk = walk
+            agent.get_many = AsyncMock(return_value={f"{snmp.OID_IF_ADMIN_STATUS}.268436736": 2,
+                                                     f"{snmp.OID_IF_ADMIN_STATUS}.268436480": 3})
+            r = self.client.post("/api/diag/snmp/port_admin", json={"olt": "OLT-A", "all_ports": True})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual([p["if_admin_status"] for p in r.json["ports"]], [None, None, 2])
+
+    def test_port_admin_forces_rpc_in_service_mode(self):
+        url = "/api/diag/snmp/port_admin"
+        params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
+        with patch.dict(os.environ, {"OLT_CONNECTION_OWNER": "service", "OLT_RPC_TOKEN": "t" * 32}), \
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter._call", return_value={"if_admin_status": 2}) as rpc, \
+             patch("olt_rpc.port_reads.read_port_admin") as local:
+            self.assertEqual(self.client.post(url, json=dict(params, olt_port="bad")).status_code, 400)
+            self.assertEqual(self.client.post(url, json=dict(params, all_ports=True)).status_code, 400)
+            self.assertEqual(self.client.post(url, json={"olt": "OLT-A"}).status_code, 400)
+            rpc.assert_not_called()
+            self.assertEqual(self.client.post(url, json=params).json["if_admin_status"], 2)
+            rpc.assert_called_once_with("diagnostics.port_admin", params, timeout=10.0)
+            all_ports = {"olt": "OLT-A", "all_ports": True}
+            rpc.return_value = {"ports": []}
+            self.assertEqual(self.client.post(url, json=all_ports).json, {"ports": []})
+            rpc.assert_called_with("diagnostics.port_admin", all_ports, timeout=30.0)
+            rpc.side_effect = TimeoutError()
+            self.assertEqual(self.client.post(url, json=params).status_code, 503)
+            self.assertEqual(self.client.post(url, json=all_ports).status_code, 503)
+            local.assert_not_called()
 
     def test_port_state_uses_rpc_when_enabled(self):
         with patch.dict("os.environ", {

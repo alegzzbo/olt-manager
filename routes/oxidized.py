@@ -10,6 +10,7 @@ from olt_service.ownership import olt_rpc_route_enabled, flask_owns_olt_connecti
 import re
 import hashlib
 import logging
+from copy import deepcopy
 from flask import Blueprint, jsonify, request
 from auth import login_required, admin_required
 from db import (load_settings, save_settings, save_setting_key, settings_write_lock,
@@ -41,12 +42,22 @@ def _validate_url(url: str) -> None:
     validate_url(url)
 
 
+_oxd_http = None
+
+
+def _get_oxd_http():
+    global _oxd_http
+    if _oxd_http is None:
+        import requests
+        _oxd_http = requests.Session()
+    return _oxd_http
+
+
 def _oxidized_get(url: str, path: str, timeout: int = 30):
-    """HTTP GET from Oxidized with error handling and SSRF protection."""
-    import requests
+    """HTTP GET from Oxidized with error handling, keep-alive pooling, and SSRF protection."""
     full = url.rstrip('/') + path
     _validate_url(full)
-    r = requests.get(full, timeout=timeout, allow_redirects=False)
+    r = _get_oxd_http().get(full, timeout=timeout, allow_redirects=False)
     if 300 <= r.status_code < 400:      # редирект мог бы уйти на внутренний адрес
         raise ValueError(f'Oxidized: редирект ({r.status_code}) заблокирован')
     r.raise_for_status()
@@ -107,6 +118,13 @@ def _ip_for_olt(olt_name: str, settings: dict) -> str:
     return o.get('host', '') if o else ''
 
 
+def _olt_aliases(o: dict) -> list[str]:
+    aliases = o.get('aliases') or []
+    if isinstance(aliases, str):
+        return [a.strip() for a in aliases.split(',') if a.strip()]
+    return [str(a) for a in aliases if a]
+
+
 def _find_olt(olt_name: str, settings: dict) -> dict | None:
     """
     Find OLT config by name or alias.
@@ -115,21 +133,22 @@ def _find_olt(olt_name: str, settings: dict) -> dict | None:
     """
     name_l = olt_name.lower()
     nn = _nn(olt_name)
-    for o in settings.get('olts', []):
+    olts = settings.get('olts', [])
+    for o in olts:
         if o.get('name') == olt_name:
             return o
-    for o in settings.get('olts', []):
-        if olt_name in (o.get('aliases') or []):
+    for o in olts:
+        if olt_name in _olt_aliases(o):
             return o
-    for o in settings.get('olts', []):
+    for o in olts:
         if o.get('name', '').lower() == name_l:
             return o
-    for o in settings.get('olts', []):
-        if name_l in [a.lower() for a in (o.get('aliases') or [])]:
+    for o in olts:
+        if name_l in [a.lower() for a in _olt_aliases(o)]:
             return o
     # 'OLT_Gubernsky_MKD' == 'olt-gubernsky-mkd'
-    for o in settings.get('olts', []):
-        if _nn(o.get('name', '')) == nn or nn in [_nn(a) for a in (o.get('aliases') or [])]:
+    for o in olts:
+        if _nn(o.get('name', '')) == nn or nn in [_nn(a) for a in _olt_aliases(o)]:
             return o
     return None
 
@@ -143,7 +162,6 @@ def _update_cache_for_olt(db, olt_name: str, olt_ip: str, onus: list[dict]) -> i
             'VALUES (?,?,?,?,?,?)',
             [(o['olt_name'], o['olt_ip'], o['onu_iface'], o['sn'], o['onu_type'], o['updated_at'])
              for o in onus])
-        db.commit()
     return len(onus)
 
 
@@ -181,6 +199,32 @@ def sync():
         release_dist_lock('oxidized_autosync', lock_token)
 
 
+def _sync_markers() -> dict:
+    # Older manual syncs stored a marker without ever recording the hostname.
+    # In that case even an unchanged config needs to be read again.
+    # Без JOIN: в MariaDB у таблиц могут быть разные collation (ошибка 1267).
+    with db_conn() as db:
+        named = {r['oxd_name'] for r in fetchall(
+            db, "SELECT oxd_name FROM oxidized_node_names WHERE TRIM(hostname) <> ''")}
+        rows = fetchall(db, 'SELECT olt_name, marker FROM oxidized_sync')
+    return {r['olt_name']: r['marker'] for r in rows if r['olt_name'] in named}
+
+
+def _save_node_info(conn, node: dict, config_text: str, now_str: str) -> None:
+    hostname = _hostname_from_config(config_text)
+    ip = (node.get('ip') or '').strip()
+    if not hostname:
+        # Конфиг без строки hostname не должен стирать ранее найденное имя.
+        row = fetchall(conn, 'SELECT hostname FROM oxidized_node_names WHERE oxd_name=?',
+                       (node['name'],))
+        hostname = row[0]['hostname'] if row else ''
+    if hostname or ip:
+        execute(conn,
+                upsert_sql('oxidized_node_names',
+                           ['oxd_name', 'hostname', 'ip', 'updated_at'], 'oxd_name'),
+                (node['name'], hostname, ip, now_str))
+
+
 def _run_manual_sync(url: str, models: set, force: bool):
     """Fetch and synchronize Oxidized configs under cluster lock."""
     settings = load_settings()
@@ -192,9 +236,7 @@ def _run_manual_sync(url: str, models: set, force: bool):
         return jsonify({'error': f'Ошибка подключения к Oxidized: {e}'}), 500
 
     # Load existing sync markers
-    with db_conn() as db:
-        sync_rows = fetchall(db, 'SELECT olt_name, marker FROM oxidized_sync')
-        markers = {r['olt_name']: r['marker'] for r in sync_rows}
+    markers = _sync_markers()
 
     updated = skipped = errors = 0
     details = []
@@ -262,7 +304,7 @@ def _run_manual_sync(url: str, models: set, force: bool):
         # If no mtime — use hash as marker
         if not new_marker:
             new_marker = _get_marker(config_text)
-            if old_marker == new_marker:
+            if not force and old_marker == new_marker:
                 skipped += 1
                 log.info(f'  {name}: hash unchanged, skip cache update')
                 with db_conn() as conn:
@@ -287,6 +329,7 @@ def _run_manual_sync(url: str, models: set, force: bool):
         try:
             with db_conn() as conn:
                 cnt = _update_cache_for_olt(conn, name, olt_ip, onus)
+                _save_node_info(conn, node, config_text, now_str)
                 execute(conn,
                     upsert_sql('oxidized_sync', ['olt_name', 'marker', 'synced_at'], 'olt_name'),
                     (name, new_marker, now_str))
@@ -301,6 +344,8 @@ def _run_manual_sync(url: str, models: set, force: bool):
         details.append({'olt': name, 'onus': cnt, 'ip': olt_ip})
 
     log.info(f'Oxidized sync done: updated={updated} skipped={skipped} errors={errors}')
+    # Как и фоновая синхронизация: имена/IP/новые OLT в настройках.
+    _sync_olts_from_nodes(nodes, models, settings)
     return jsonify({
         'ok': True,
         'updated': updated, 'skipped': skipped, 'errors': errors,
@@ -332,9 +377,7 @@ def _do_sync(force: bool = False) -> None:
         nodes_r.raise_for_status()
         nodes = nodes_r.json()
 
-        with db_conn() as db:
-            markers = {r['olt_name']: r['marker']
-                       for r in fetchall(db, 'SELECT olt_name, marker FROM oxidized_sync')}
+        markers = _sync_markers()
 
         for node in nodes:
             if node.get('model') not in models:
@@ -347,15 +390,13 @@ def _do_sync(force: bool = False) -> None:
 
             old_marker = markers.get(name)
             new_marker = mtime if mtime and mtime != 'unknown' else None
-            if not force:
-                if new_marker and old_marker == new_marker:
-                    continue
-                if not new_marker:
-                    pass  # must fetch to compare hash
+            if not force and new_marker and old_marker == new_marker:
+                continue
 
             fetch_path = f'/node/fetch/{group}/{name}' if group else f'/node/fetch/{name}'
             try:
                 cfg_r = _req.get(url.rstrip('/') + fetch_path, timeout=30)
+                cfg_r.raise_for_status()
                 config_text = cfg_r.text
             except Exception as e:
                 log.debug(f'oxidized sync: fetch {name} failed: {e}')
@@ -368,24 +409,11 @@ def _do_sync(force: bool = False) -> None:
 
             if not new_marker:
                 new_marker = _get_marker(config_text)
-                if old_marker == new_marker:
+                if not force and old_marker == new_marker:
                     continue
 
             olt_ip = _ip_for_olt(name, settings)
             onus = _parse_config(config_text, name, olt_ip)
-            # Extract and save hostname for future IP matching
-            hostname = _hostname_from_config(config_text)
-            node_ip  = node.get('ip', '').strip()
-            if hostname or node_ip:
-                try:
-                    with db_conn() as conn:
-                        execute(conn,
-                            upsert_sql('oxidized_node_names',
-                                       ['oxd_name', 'hostname', 'ip', 'updated_at'], 'oxd_name'),
-                            (name, hostname, node_ip,
-                             utcnow().isoformat(sep=' ', timespec='seconds')))
-                except Exception as he:
-                    log.debug(f'oxidized_node_names save {name}: {he}')
             # Parse and save profiles
             try:
                 from olt_profiles import parse_oxd_profiles, save_profiles_to_db
@@ -397,12 +425,8 @@ def _do_sync(force: bool = False) -> None:
             now_str = utcnow().isoformat(sep=' ', timespec='seconds')
 
             with db_conn() as conn:
-                execute(conn, 'DELETE FROM oxidized_cache WHERE olt_name=?', (name,))
-                for onu in onus:
-                    execute(conn,
-                        'INSERT INTO oxidized_cache (olt_name,olt_ip,onu_iface,sn,onu_type,updated_at) '
-                        'VALUES (?,?,?,?,?,?)',
-                        (name, olt_ip, onu['onu_iface'], onu['sn'], onu['onu_type'], now_str))
+                _save_node_info(conn, node, config_text, now_str)
+                _update_cache_for_olt(conn, name, olt_ip, onus)
                 execute(conn,
                     upsert_sql('oxidized_sync', ['olt_name', 'marker', 'synced_at'], 'olt_name'),
                     (name, new_marker, now_str))
@@ -413,6 +437,8 @@ def _do_sync(force: bool = False) -> None:
 
     except Exception as e:
         log.warning(f'Oxidized background sync error: {e}')
+    finally:
+        release_dist_lock('oxidized_autosync', lock_token)
 
 
 def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
@@ -420,7 +446,7 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
     After Oxidized sync:
     1. Update IP for existing OLTs if changed
     2. Add new OLTs not yet in settings
-    Matches by: hostname from config (most reliable) → IP → normalized name.
+    Skip nodes whose hostname, Oxidized name and IP identify different OLTs.
     """
     try:
         # Load hostname→ip map from DB (populated during config fetch)
@@ -431,7 +457,7 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
         node_info = {r['oxd_name']: {'hostname': r['hostname'], 'ip': r['ip']}
                      for r in node_rows}
 
-        olts    = settings.get('olts', [])
+        olts    = deepcopy(settings.get('olts', []))
         oxd_cfg = settings.get('oxidized', {})
         auto_update_ip = oxd_cfg.get('auto_update_ip', False)
         auto_add_olts  = oxd_cfg.get('auto_add_olts', False)
@@ -442,10 +468,11 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
         # Also index by aliases
         alias_map = {}
         for i, o in enumerate(olts):
-            for a in (o.get('aliases') or []):
+            for a in _olt_aliases(o):
                 alias_map[_nn(a)] = i
 
         changed = False
+        reset_ips = []
 
         if not models:
             log.warning('Oxidized auto-sync: no models configured, skipping OLT sync')
@@ -456,32 +483,41 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
             if node.get('model') not in models:
                 continue
             oxd_name = node.get('name', '').strip()
-            node_ip  = node.get('ip', '').strip()
+            node_ip  = (node.get('ip') or '').strip()
             if not oxd_name:
                 continue
 
             info     = node_info.get(oxd_name, {})
             hostname = info.get('hostname', '').strip()
-            # Prefer IP from DB (may be fresher), fallback to nodes.json
-            ip       = (info.get('ip') or node_ip or '').strip()
+            ip = node_ip or (info.get('ip') or '').strip()
+            matches = {ip_map.get(ip)}
+            for key in (oxd_name, hostname):
+                if key:
+                    matches.update((name_map.get(_nn(key)), alias_map.get(_nn(key))))
+            matches.discard(None)
+            if len(matches) > 1:
+                log.warning('Oxidized auto-sync: conflicting OLT matches for %s, skipping', oxd_name)
+                continue
 
-            # Match: hostname (exact) → alias → IP
-            matched_idx = (
-                name_map.get(_nn(hostname)) if hostname else None
-            )
-            if matched_idx is None:
-                matched_idx = alias_map.get(_nn(oxd_name)) if matched_idx is None else matched_idx
-            if matched_idx is None:
-                matched_idx = name_map.get(_nn(oxd_name))
-            if matched_idx is None and ip:
-                matched_idx = ip_map.get(ip)
-
-            if matched_idx is not None:
+            if matches:
+                matched_idx = matches.pop()
                 olt = olts[matched_idx]
+                aliases = _olt_aliases(olt)
+                # Repair only a fallback name on the same IP. Keep custom names.
+                if (auto_add_olts and hostname and hostname != oxd_name
+                        and olt['name'] == oxd_name and node_ip
+                        and olt.get('host', '').strip() == node_ip):
+                    del name_map[_nn(oxd_name)]
+                    olt['name'] = hostname
+                    name_map[_nn(hostname)] = matched_idx
+                    aliases = [a for a in aliases if a != hostname]
+                    olt['aliases'] = aliases
+                    changed = True
+                    log.info('Oxidized auto-sync: restored hostname %s for %s', hostname, oxd_name)
                 # oxd_name (OLT-IVLEVO) → alias, so Oxidized search links work
-                aliases = olt.setdefault('aliases', [])
                 if oxd_name and oxd_name != olt['name'] and oxd_name not in aliases:
                     aliases.append(oxd_name)
+                    olt['aliases'] = aliases
                     alias_map[_nn(oxd_name)] = matched_idx
                     log.info(f'Oxidized auto-sync: added alias {oxd_name!r} → {olt["name"]}')
                     changed = True
@@ -493,14 +529,7 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
                         if old_ip in ip_map: del ip_map[old_ip]
                         ip_map[ip] = matched_idx
                         log.info(f'Oxidized auto-sync: {olt["name"]} IP {old_ip} → {ip}')
-                        # Pool lifecycle belongs to the configured owner. Do not
-                        # mutate Flask's local ConnectionManager in service mode.
-                        if flask_owns_olt_connections():
-                            try:
-                                from connection_manager import cm
-                                cm.reset_olt_pool(old_ip)
-                            except Exception as e:
-                                log.warning(f'Oxidized sync: reset pool {old_ip}: {e}')
+                        reset_ips.append(old_ip)
                         changed = True
             else:
                 if not auto_add_olts or not ip:
@@ -517,24 +546,36 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
                     'password':  '',
                     'community': '',
                 })
-                name_map[use_name]  = new_idx
+                name_map[_nn(use_name)] = new_idx
                 ip_map[ip]          = new_idx
-                alias_map[oxd_name] = new_idx
+                alias_map[_nn(oxd_name)] = new_idx
                 log.info(f'Oxidized auto-sync: added {use_name} ({ip}), alias={oxd_name}')
                 changed = True
 
         if changed:
             with settings_write_lock():
+                current = load_settings()
+                if (current.get('olts', []) != settings.get('olts', [])
+                        or current.get('oxidized', {}) != oxd_cfg):
+                    log.warning('Oxidized auto-sync: settings changed during fetch, deferring update')
+                    return
                 save_setting_key('olts', olts)
                 invalidate_settings_cache()
-            if olt_connection_process() == "service":
+            if flask_owns_olt_connections():
+                for old_ip in reset_ips:
+                    try:
+                        from connection_manager import cm
+                        cm.reset_olt_pool(old_ip)
+                    except Exception as e:
+                        log.warning(f'Oxidized sync: reset pool {old_ip}: {e}')
+            elif olt_connection_process() == "service":
                 try:
                     from connection_manager import cm
                     from olt_connection_service import reconcile_service_pools
-                    reconcile_service_pools(cm, {'olts': olts})
+                    reconcile_service_pools(cm, {**current, 'olts': olts})
                 except Exception:
                     log.exception("Oxidized auto-sync: local service pool reconciliation failed")
-            elif not flask_owns_olt_connections():
+            else:
                 # Reconcile the service-owned pools after the shared settings
                 # have been persisted. RPC failure is logged; never use Flask CM.
                 try:
@@ -545,8 +586,6 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
             log.info('Oxidized auto-sync: settings saved')
     except Exception as e:
         log.warning(f'Oxidized _sync_olts_from_nodes error: {e}')
-    finally:
-        release_dist_lock('oxidized_autosync', lock_token)
 
 
 _SEARCH_DEFAULT_LIMIT = 200
@@ -1031,9 +1070,9 @@ def _vendor_from_oxd_model(oxd_model: str) -> str:
 
 def _hostname_from_config(config_text: str) -> str:
     """Extract hostname from ZTE config text (first 'hostname XXX' line)."""
-    import re as _re
-    m = _re.search(r'^hostname\s+(\S+)', config_text, _re.MULTILINE | _re.IGNORECASE)
-    return m.group(1).strip() if m else ''
+    m = re.search(r'''^[\ufeff \t]*hostname[ \t]+["']?([^\s"']+)''',
+                  config_text, re.MULTILINE | re.IGNORECASE)
+    return m.group(1) if m else ''
 
 
 @oxidized_bp.post('/import_preview')

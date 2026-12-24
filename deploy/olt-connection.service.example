@@ -1,25 +1,34 @@
 [Unit]
 Description=OLT Manager Connection Service
-After=network-online.target
+After=network-online.target mariadb.service redis-server.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=alegzz
-Group=alegzz
-WorkingDirectory=/home/alegzz/olt-man
-EnvironmentFile=/home/alegzz/olt-man/.env
+User=olt-man
+Group=olt-man
+WorkingDirectory=/opt/olt-man
+EnvironmentFile=/opt/olt-man/.env
 Environment=OLT_CONNECTION_PROCESS=service
 Environment=OLT_ENABLE_SERVICE_MONITORS=1
 RuntimeDirectory=olt-connection
 RuntimeDirectoryMode=0750
 UMask=0007
-ExecStart=/home/alegzz/olt-man/venv/bin/python -m olt_connection_service
+ExecStart=/opt/olt-man/venv/bin/python -m olt_connection_service
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGTERM
 KillMode=control-group
 TimeoutStopSec=210
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/opt/olt-man /run/olt-connection
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=olt-connection

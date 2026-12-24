@@ -22,8 +22,9 @@ def main():
                 name = os.fsdecode(entry)
                 if not name or name.startswith("archives/") or name == OUTPUT.name:
                     continue
-                member = "olt-man.service" if name == "deploy/olt-man.service.example" else name
-                archive.write(ROOT / name, member)
+                archive.write(ROOT / name, name)
+                if name == "deploy/olt-man.service.example":
+                    archive.write(ROOT / name, "olt-man.service")
         temporary.replace(OUTPUT)
     finally:
         temporary.unlink(missing_ok=True)

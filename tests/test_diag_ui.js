@@ -1,0 +1,108 @@
+// Run with node --test tests/test_diag_ui.js
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const script = fs.readFileSync(require.resolve('../static/js/main.js'), 'utf8');
+
+function diagnostics() {
+  const elements = new Map();
+  function element(id) {
+    if(!elements.has(id)) elements.set(id, {
+      value: '', textContent: '', classList: {add() {}, remove() {}, toggle() {}},
+    });
+    return elements.get(id);
+  }
+  const now = new Date(2026, 11, 1, 12, 30).getTime();
+  const context = vm.createContext({
+    window: {addEventListener() {}}, setInterval() {},
+    document: {
+      getElementById: element, addEventListener() {}, querySelector() {},
+      documentElement: {setAttribute() {}},
+    },
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [now])); }
+    },
+  });
+  vm.runInContext(script + '\nthis.port = PORT; this.state = S;', context);
+  return {context, element};
+}
+
+test('PORT starts with the latest hour and keeps day and hour boundaries disjoint', () => {
+  const {context: ui, element} = diagnostics();
+  element('d-port-filter').value = 'all';
+  ui.port.states = [
+    '2026-10-25 16:00:00', '2026-11-30 23:59:59', '2026-12-01 00:00:00',
+    '2026-12-01 10:59:59', '2026-12-01 11:00:00', '2026-12-01 11:35:10',
+    'N/A', '', '2026-11-31 12:00:00',
+  ].map((_time, idx) => ({_time, idx, phase: _time ? 'LOS' : 'working'}));
+  const ids = () => Array.from(ui.port.filtered, s => s.idx);
+  ui.diagPortStateFilter();
+  ui.portTimeFilterStep(-1);
+  assert.deepEqual(ids(), [4, 5]);
+  assert.match(element('d-time-filter-label').textContent, /01\.12\.2026.*11:00–12:00/);
+  ui.portTimeFilterStep(-1);
+  assert.deepEqual(ids(), [3]);
+  ui.portTimeFilterStep(0);
+  assert.deepEqual(ids(), [2, 3, 4, 5]);
+  assert.equal(element('btn-time-filter-next').disabled, true);
+  ui.portTimeFilterStep(-1);
+  assert.deepEqual(ids(), [1]);
+  ui.portTimeFilterStep(1);
+  assert.deepEqual(ids(), [2, 3, 4, 5]);
+  ui.portTimeFilterClear();
+  assert.equal(ids().length, ui.port.states.length);
+});
+
+test('PORT combines the phase filter with SNMP and Telnet timestamps', async () => {
+  const {context: ui, element} = diagnostics();
+  element('d-port-filter').value = 'offline_any';
+  element('d-olt').value = 'OLT';
+  element('d-onu').value = '1/1/1';
+  ui.port.states = [
+    {idx:'1/1/1:1', phase:'LOS'}, {idx:'1/1/1:2', phase:'DyingGasp'},
+    {idx:'1/1/1:3', phase:'working'},
+  ];
+  ui.toast = () => {};
+  ui.fetch = async () => ({
+    ok:true, headers:{get: () => 'application/json'},
+    json: async () => ({times:{
+      '1/1/1:1': {time:'2026-12-01 09:00:00', cause:'LOS'},
+      '1/1/1:2': '2026-12-01 12:00:00',
+    }}),
+  });
+  ui.diagPortStateFilter();
+  await ui.diagPortStateTime();
+  element('d-port-filter').value = 'LOS';
+  ui.diagPortStateFilter();
+  ui.portTimeFilterStep(-1);
+  assert.match(element('d-time-filter-label').textContent, /09:00–10:00/);
+  assert.equal(ui.port.filtered[0]._cause, 'LOS');
+  element('d-port-filter').value = 'all';
+  ui.portTimeFilterStep(0);
+  assert.equal(ui.port.filtered.length, 2);
+});
+
+test('OLT shows VLAN fields and raw output, escaping device text', async () => {
+  const {context: ui, element} = diagnostics();
+  ui.state.settings = {olts: [{name:'OLT', vendor:'zte_c620'}]};
+  element('d-olt').value = 'OLT';
+  element('d-olt-vlan').value = '1415';
+  ui._syncOltTools();
+  ui.fetch = async (path, opts) => {
+    assert.equal(path, '/api/diag/olt_vlan');
+    assert.deepEqual(JSON.parse(opts.body), {olt:'OLT', vlan:1415});
+    return {
+      ok:true, headers:{get: () => 'application/json'},
+      json: async () => ({
+        found:true, fields:{name:'PPPOE', description:'<test>'}, raw:'vlanid:1415',
+        untagged:[], tagged:['vport-1/1/1.3-5,7-8:1', 'sg1'],
+      }),
+    };
+  };
+  await ui.diagOltVlan();
+  assert.match(element('d-olt-vlan-title').textContent, /VLAN 1415 · PPPOE · OLT/);
+  assert.match(element('d-olt-vlan-details').innerHTML, /&lt;test&gt;.*untagged.*tagged.*vport-1\/1\/1.3-5,7-8:1\nsg1/s);
+  assert.match(element('d-term-olt').textContent, /show vlan 1415\nvlanid:1415/);
+});

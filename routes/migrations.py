@@ -1,4 +1,6 @@
 """Migration log routes — /api/migrations/"""
+import re
+
 from flask import Blueprint, jsonify, request
 from auth import login_required
 from db import db_conn, fetchall, fetchall_in, execute
@@ -58,6 +60,26 @@ def delete_migration(mid):
         return jsonify({'error': str(e)}), 500
 
 
+def _removal_events(db, sn: str) -> list[dict]:
+    """Удаление / замена ONU по аудиту: после них абонент на порту не числится."""
+    rows = fetchall(db, "SELECT timestamp, username, action, olt, detail FROM audit_log "
+                        "WHERE action IN ('delete_onu','reg_onu') AND result='ok' "
+                        "AND UPPER(detail) LIKE ?", (f'%{sn}%',))
+    out = []
+    for r in rows:
+        d = r['detail'].upper()
+        if r['action'] == 'reg_onu' and re.search(rf'REPLACED={sn}(?!\w)', d):
+            kind = 'replaced'
+        elif r['action'] == 'delete_onu' and re.search(rf'SNS=\S*:{sn}(?!\w)', d):
+            kind = 'deleted'
+        else:
+            continue
+        port = re.search(r'PORT=(\S+)', d)
+        out.append({'timestamp': r['timestamp'], 'olt': r['olt'], 'operator': r['username'],
+                    'port': port.group(1).lower() if port else '', 'event_type': kind})
+    return out
+
+
 @mig_bp.get('/locate')
 @login_required
 def locate_by_sn():
@@ -80,16 +102,17 @@ def locate_by_sn():
             regs = fetchall(db,
                 'SELECT timestamp, olt, onu_iface AS port, onu_type, vlan, operator, '
                 '       \'registration\' AS event_type '
-                'FROM registrations WHERE sn=? ORDER BY timestamp DESC',
-                (sn,))
+                'FROM registrations WHERE UPPER(sn)=? ORDER BY timestamp DESC',
+                (sn.upper(),))
 
             # All migration events (use target as current location)
             migs = fetchall(db,
                 'SELECT timestamp, target_olt AS olt, target_port AS port, '
                 '       source_olt, source_port, operator, notes, '
                 '       \'migration\' AS event_type '
-                'FROM migrations WHERE sn=? ORDER BY timestamp DESC',
-                (sn,))
+                'FROM migrations WHERE UPPER(sn)=? ORDER BY timestamp DESC',
+                (sn.upper(),))
+            removed = _removal_events(db, sn.upper())
 
 
         # Merge and sort all events newest-first
@@ -98,6 +121,7 @@ def locate_by_sn():
             all_events.append(dict(r))
         for m in migs:
             all_events.append(dict(m))
+        all_events += removed
 
         all_events.sort(key=lambda e: e['timestamp'], reverse=True)
 

@@ -167,9 +167,11 @@ def parse_session(cfg: dict, rec: dict) -> dict | None:
         'skey': key,
         'login': login,
         'mac': mac,
+        'sn': _first_nonempty(rec, 'circuit_device_id').upper(),
         'onu': onu,
         'port': norm_port,
         'cause': cause,
+        'sid': _first_nonempty(rec, 'session_id', 'Acct-Session-Id'),
         'ts': to_local(rec.get('_time', '')),
     }
 
@@ -187,6 +189,14 @@ def fetch_sessions(cfg: dict, names: list[str], port: str, kind: str,
         elif s and kind == 'start':
             seen[s['skey']] = s       # для Start берём самый поздний
     return list(seen.values())
+
+
+def fetch_stop_ids(cfg: dict, names: list[str], port: str, start: str, end: str,
+                   iface: bool = False) -> set[tuple[str, str]]:
+    """Все (ключ, session_id) с Stop в окне, без дедупликации по абоненту."""
+    query = radius_query(cfg, names, port, cfg['vl_stop_value'], iface)
+    parsed = (parse_session(cfg, r) for r in run_query(cfg, query, start, end))
+    return {(s['skey'], s['sid']) for s in parsed if s and s['sid']}
 
 
 # ─── Syslog / Equipment ──────────────────────────────────────────────────────

@@ -45,6 +45,22 @@ def _olt_port_cmd(cfg: dict, olt_port: str) -> str:
         else f'sh run interface {olt_port}'
 
 
+def _normalize_copy_port(port: str) -> str:
+    """Normalize target port to canonical 'gpon-olt_X/Y/Z' form.
+    Accepts: 'gpon-olt_1/1/1', '1/1/1', '1/1' (expands to 1/1/1)."""
+    p = (port or '').strip()
+    if p.startswith('gpon-olt_'):
+        return p
+    # Numeric form: '1/1/1' or '1/1'
+    if re.fullmatch(r'\d+/\d+(?:/\d+)?', p):
+        parts = p.split('/')
+        if len(parts) == 2:
+            # Assume rack/shelf = 1 if only shelf/slot given
+            return f'gpon-olt_1/{parts[0]}/{parts[1]}'
+        return f'gpon-olt_{p}'
+    return p  # Return as-is, will fail validation later
+
+
 def _port_blocks(text: str, olt_port: str, *, fallback=True) -> str:
     """
     Concatenate all 'interface <olt_port>' blocks of a full OLT config
@@ -96,11 +112,15 @@ def _parse_vport_lines(raw: str, vport: str) -> list[str]:
 
 def _clean_line(raw: str) -> str | None:
     """Strip OLT prompt/noise from a config line. Returns None to skip."""
+    stripped_raw = raw.strip()
+    if not stripped_raw:
+        return None
+    # Skip hostname prompts (e.g. "OLT_Name#" or "OLT(config)#") BEFORE stripping '#'
+    # so valid single-word CLI commands ('shutdown', 'disable', 'enable', 'end') are kept.
+    if re.match(r'^[A-Za-z0-9_\-]+(?:\([^)]*\))?#\s*$', stripped_raw):
+        return None
     line = raw.rstrip().rstrip('#').strip()
     if not line:
-        return None
-    # Skip hostname prompts (e.g. "OLT_Name#")
-    if re.match(r'^[A-Za-z0-9_\-]+#?\s*$', line):
         return None
     if 'Building configuration' in line:
         return None
@@ -407,6 +427,7 @@ def read():
     # Delta 4D4B: Flask only dispatches a typed RPC request. The service owns
     # SNMP/Telnet access and publishes copy_read_progress through Redis.
     import os
+    port_raw: str | None = None
     if olt_rpc_route_enabled("OLT_RPC_COPY_READ_PORT"):
         user = get_current_user()
         from flask import current_app
@@ -506,8 +527,10 @@ def read():
 
             # Build allowed_ids from SNMP state or fallback to telnet
             allowed_ids: set = set()
+            has_state_data = False
 
             if snmp_state_map:
+                has_state_data = True
                 for lead, s in snmp_state_map.items():
                     oper = s.get('oper', 'down')       # snmp returns 'up' / 'down'
                     phase = 'working' if str(oper).lower() in ('up', '1') else 'OffLine'
@@ -520,12 +543,13 @@ def read():
                 for line in state_raw.splitlines():
                     m = re.match(r'\s*\d+/\d+/\d+:(\d+)\s+\S+\s+\S+\s+(\S+)', line)
                     if not m: continue
+                    has_state_data = True
                     onu_id = m.group(1)
                     phase  = m.group(2).lower()
                     if phase_filter == 'all' or (phase_filter == 'not_working' and phase != 'working'):
                         allowed_ids.add(onu_id)
 
-            if not allowed_ids:
+            if not allowed_ids and (phase_filter == 'all' or not has_state_data):
                 allowed_ids = set(sn_map.keys())
 
             total  = len([k for k in sn_map if k in allowed_ids])
@@ -673,6 +697,9 @@ def write(data):
         cfg = get_olt_config(data['olt'])
     except Exception as e:
         return jsonify({'error': f'Не удалось получить настройки OLT: {e}'}), 502
+
+    # Normalize target port to canonical form
+    data['target_port'] = _normalize_copy_port(data.get('target_port', ''))
 
     # Reserve the physical port before discovery. OLT aliases share this key.
     slot = tuple(map(int, data['target_port'].removeprefix('gpon-olt_').split('/')))
@@ -931,7 +958,7 @@ def _build_write_cmds_per_onu(tgt_port, assigned):
 @login_required
 def generate():
     d          = request.json or {}
-    tgt_port   = d.get('target_port', '')
+    tgt_port   = _normalize_copy_port(d.get('target_port', ''))
     onus       = d.get('onus', [])
     vlan_rules = d.get('vlan_rules', [])
     port_num   = tgt_port.replace('gpon-olt_', '')
@@ -1005,7 +1032,7 @@ def read_by_sn_oxidized():
     if not sns:
         return jsonify({'error': 'sns required'}), 400
 
-    from db import get_db, fetchall
+    from db import db_conn, fetchall_in
     from routes.oxidized import _oxidized_get
 
     s      = load_settings()
@@ -1013,18 +1040,15 @@ def read_by_sn_oxidized():
     if not oxd_url:
         return jsonify({'error': 'Oxidized URL не настроен (Настройки → Oxidized)'}), 400
 
-    db = get_db()
-    try:
-        # 1. Look up each SN in cache — ALL locations (may be multiple OLTs)
-        sn_locations: dict[str, list[dict]] = {}
-        for sn in sns:
-            rows = fetchall(db,
-                'SELECT olt_name, onu_iface, onu_type FROM oxidized_cache WHERE sn=?',
-                (sn,))
-            if rows:
-                sn_locations[sn] = [dict(r) for r in rows]
-    finally:
-        db.close()
+    # 1. Look up all SNs in cache in batched query — ALL locations (may be multiple OLTs)
+    sn_locations: dict[str, list[dict]] = {}
+    with db_conn() as db:
+        rows = fetchall_in(db,
+            'SELECT sn, olt_name, onu_iface, onu_type FROM oxidized_cache WHERE sn IN ({ph})',
+            list(dict.fromkeys(sns)))
+    for r in rows:
+        key = str(r['sn']).upper()
+        sn_locations.setdefault(key, []).append(dict(r))
 
     # 2. Fetch Oxidized configs — group by OLT to avoid duplicate fetches
     olt_configs: dict[str, str] = {}
@@ -1047,7 +1071,8 @@ def read_by_sn_oxidized():
         path  = f'/node/fetch/{group}/{olt_name}' if group else f'/node/fetch/{olt_name}'
         try:
             r = _oxidized_get(oxd_url, path, 30)
-            olt_configs[olt_name] = r.text
+            # Canonicalize once per OLT instead of once per SN (C620: gpon_onu- -> gpon-onu_)
+            olt_configs[olt_name] = _canon(r.text)
         except Exception:
             olt_configs[olt_name] = ''  # will result in empty config error per ONU
 
@@ -1077,7 +1102,7 @@ def read_by_sn_oxidized():
         onu_full  = loc['onu_iface']
         onu_id    = onu_full.split(':')[-1]
         olt_port  = 'gpon-olt_' + onu_full.replace('gpon-onu_', '').rsplit(':', 1)[0]
-        config_text = _canon(olt_configs.get(olt_name, ''))   # C620: gpon_onu- → gpon-onu_
+        config_text = olt_configs.get(olt_name, '')
 
         if not config_text:
             errors.append(f'{sn}: не удалось получить конфиг {olt_name} из Oxidized')
@@ -1131,7 +1156,7 @@ def read_port_oxidized():
     """
     d = request.json or {}
     olt_name     = d.get('olt', '')
-    olt_port     = d.get('olt_port', '')
+    olt_port     = _normalize_copy_port(d.get('olt_port', ''))
     phase_filter = d.get('phase_filter', 'all')
 
     if not olt_name or not olt_port:
@@ -1170,6 +1195,7 @@ def read_port_oxidized():
         return jsonify({'error': 'Oxidized URL не настроен'}), 400
 
     import os
+    port_raw: str | None = None
     if olt_rpc_route_enabled("OLT_RPC_COPY_READ_PORT"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
@@ -1222,7 +1248,7 @@ def read_port_oxidized():
             for onu_id, phase in pairs:
                 if phase_filter == 'all' or phase != 'working':
                     allowed_ids.add(onu_id)
-            if not allowed_ids:
+            if not allowed_ids and (phase_filter == 'all' or not pairs):
                 allowed_ids = set(sn_map.keys())
 
         except Exception as e:
@@ -1239,6 +1265,7 @@ def read_port_oxidized():
         return jsonify({'error': f'Oxidized недоступен: {e}'}), 500
 
     port_num = olt_port.replace('gpon-olt_', '')
+    port_text = port_raw if port_raw is not None else _port_blocks(oxd_cfg, olt_port)
     onus     = []
     errors   = []
 
@@ -1249,11 +1276,11 @@ def read_port_oxidized():
         profile  = prof_map.get(onu_id, 'line simple')
 
         # Parse from Oxidized config text
-        onu_type_lines = _parse_onu_type_lines(port_raw, onu_id)
+        onu_type_lines = _parse_onu_type_lines(port_text, onu_id)
         iface_lines    = _parse_interface_lines(oxd_cfg, onu_full)
         pon_lines      = _parse_pon_mng_block(oxd_cfg, onu_full)
         vport_lines    = _parse_vport_lines(oxd_cfg, onu_to_vport(onu_full))
-        bind           = _parse_bind_profiles(port_raw, onu_id)
+        bind           = _parse_bind_profiles(port_text, onu_id)
 
         if not onu_type_lines and not iface_lines and not pon_lines and not vport_lines:
             errors.append(f'onu {onu_id} sn {info["sn"]}: нет данных в Oxidized')
@@ -1308,13 +1335,20 @@ def preview_conflict():
         return jsonify({'error': f'Oxidized недоступен: {e}'}), 500
 
     # Cache OLT configs — one fetch per OLT
+    from urllib.parse import quote as _url_quote
     olt_configs: dict[str, str] = {}
     for m in matches:
-        olt_name = m.get('olt_name', '')
+        if not isinstance(m, dict):
+            continue
+        olt_name = str(m.get('olt_name', '')).strip()
         if not olt_name or olt_name in olt_configs:
             continue
-        group = nodes.get(olt_name, '')
-        path  = f'/node/fetch/{group}/{olt_name}' if group else f'/node/fetch/{olt_name}'
+        if olt_name not in nodes:
+            return jsonify({'error': f'Неизвестный узел Oxidized: {olt_name}'}), 400
+        group = nodes[olt_name]
+        enc_name = _url_quote(olt_name, safe='')
+        path = (f'/node/fetch/{_url_quote(group, safe="")}/{enc_name}'
+                if group else f'/node/fetch/{enc_name}')
         try:
             olt_configs[olt_name] = _canon(_oxidized_get(oxd_url, path, 30).text)
         except Exception as e:

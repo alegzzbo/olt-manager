@@ -15,7 +15,14 @@ threads        = 32         # more concurrent HTTP requests — multiple browser
 worker_connections = 1000
 
 # ── Binding ───────────────────────────────────────────────────────────────────
-bind           = '0.0.0.0:5000'
+# When behind a trusted reverse proxy (OLT_TRUSTED_PROXIES>0), default to loopback
+# so port 5000 cannot be reached directly to spoof X-Forwarded-For. Override via GUNICORN_BIND.
+try:
+    _trusted_proxies = max(0, int((_os.environ.get('OLT_TRUSTED_PROXIES', '0') or '0').strip()))
+except ValueError:
+    _trusted_proxies = 0
+bind           = (_os.environ.get('GUNICORN_BIND', '').strip()
+                  or ('127.0.0.1:5000' if _trusted_proxies > 0 else '0.0.0.0:5000'))
 backlog        = 64
 
 # ── Timeouts ─────────────────────────────────────────────────────────────────

@@ -2,6 +2,19 @@
 set -eu
 cd "$(dirname "$0")/.."
 export PYTHONPATH="${PYTHONPATH:-.}"
-venv/bin/python -S -m tools.olt_transport_policy .
-venv/bin/python -S tests/test_transport_policy_and_wiring.py
-venv/bin/python -S tests/test_rpc_service_core.py
+
+if [ -n "${PYTHON:-}" ]; then
+    PY="$PYTHON"
+elif [ -x ".venv/bin/python" ]; then
+    PY=".venv/bin/python"
+elif [ -x "venv/bin/python" ]; then
+    PY="venv/bin/python"
+elif [ -x ".venv/Scripts/python.exe" ]; then
+    PY=".venv/Scripts/python.exe"
+else
+    PY="python3"
+fi
+
+"$PY" -S -m tools.olt_transport_policy .
+"$PY" -S tests/test_transport_policy_and_wiring.py
+"$PY" -S tests/test_rpc_service_core.py

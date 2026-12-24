@@ -4,16 +4,55 @@ Roles:
   admin — full access (settings, user management + everything below)
   user  — BRAS search, diagnostics, registration, copy/migrate ONU, migrations log
 """
+from datetime import datetime, timezone
 from functools import wraps
-from flask import Blueprint, jsonify, request, session, redirect, url_for
+from flask import Blueprint, g, has_request_context, jsonify, request, session, redirect, url_for
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.security import generate_password_hash, check_password_hash
 from db import load_users, save_users
 import time
 import threading
 import hashlib
 import hmac
+import secrets
 
 auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
+DEFAULT_SESSION_MINUTES = 24 * 60
+MAX_SESSION_MINUTES = 30 * DEFAULT_SESSION_MINUTES
+SESSION_MODES = ('idle', 'absolute')
+
+
+def session_policy():
+    from db import load_settings
+    settings = load_settings()
+    mode = settings.get('session_timeout_mode', 'idle')
+    minutes = settings.get('session_timeout_min', DEFAULT_SESSION_MINUTES)
+    if type(minutes) is not int or not 1 <= minutes <= MAX_SESSION_MINUTES:
+        minutes = DEFAULT_SESSION_MINUTES
+    return (mode if mode in SESSION_MODES else 'idle'), minutes * 60
+
+
+def session_deadline(login_at, active_at, policy):
+    mode, seconds = policy
+    return (login_at if mode == 'absolute' else active_at) + seconds
+
+
+class LoginSessionInterface(SecureCookieSessionInterface):
+    """Keep the browser cookie expiry aligned with the server-side deadline."""
+
+    def get_expiration_time(self, app, session):
+        if not session.permanent or 'login_at' not in session:
+            return super().get_expiration_time(app, session)
+        policy = getattr(g, 'session_policy', None) if has_request_context() else None
+        deadline = session_deadline(session['login_at'], session['active_at'], policy or session_policy())
+        return datetime.fromtimestamp(deadline, timezone.utc)
+
+
+def _start_session_clock():
+    session['login_id'] = secrets.token_hex(16)
+    session['login_at'] = session['active_at'] = time.time()
+    g.session_policy = session_policy()
+    session['timeout_policy'] = list(g.session_policy)
 
 
 def client_ip() -> str:
@@ -28,19 +67,40 @@ def refresh_session():
     name = session.get('user')
     if not name:
         return None
+    if has_request_context():
+        cached = getattr(g, '_refreshed_session_cache', None)
+        if cached is not None and cached[0] == name:
+            return cached[1]
+    if 'login_at' not in session:
+        # A pre-upgrade persistent cookie has no trustworthy login timestamp.
+        if session.permanent:
+            session.clear()
+            return None
+        _start_session_clock()
+    else:
+        g.session_policy = session_policy()
+    if time.time() >= session_deadline(session['login_at'], session['active_at'], g.session_policy):
+        session.clear()
+        return None
     users = load_users()
     if not users:
         return None
     u = users.get(name)
     if not u:
         session.clear()
+        if has_request_context():
+            g._refreshed_session_cache = (name, None)
         return None
     stamp = session.get('password_stamp')
     if u.get('password') and (not isinstance(stamp, str) or not hmac.compare_digest(stamp, _password_stamp(u))):
         session.clear()
+        if has_request_context():
+            g._refreshed_session_cache = (name, None)
         return None
     if session.get('role') != u.get('role'):
         session['role'] = u.get('role', 'user')
+    if has_request_context():
+        g._refreshed_session_cache = (name, u)
     return u
 
 
@@ -72,6 +132,7 @@ def _dummy_check(password: str) -> None:
 # In-memory: {ip: [timestamp, ...]}  — no Redis needed for a single-instance app
 
 _login_attempts: dict[str, list[float]] = {}
+_login_blocked_until: dict[str, float] = {}
 _login_lock = threading.Lock()
 _last_cleanup = 0.0
 
@@ -87,6 +148,9 @@ def _cleanup_rate_limit() -> None:
         stale = [ip for ip, ts in _login_attempts.items() if not ts or ts[-1] < cutoff]
         for ip in stale:
             del _login_attempts[ip]
+        expired = [ip for ip, until in _login_blocked_until.items() if until <= now]
+        for ip in expired:
+            del _login_blocked_until[ip]
     _last_cleanup = now
 
 LOGIN_MAX_ATTEMPTS = 10   # per window
@@ -105,17 +169,22 @@ def _check_rate_limit(ip: str) -> tuple[bool, int]:
     _cleanup_rate_limit()
     now = time.time()
     with _login_lock:
+        blocked_until = _login_blocked_until.get(ip, 0.0)
+        if blocked_until > now:
+            return False, max(1, int(blocked_until - now))
+        elif blocked_until:
+            _login_blocked_until.pop(ip, None)
+
         attempts = _login_attempts.get(ip, [])
         # Keep only attempts within the window
         attempts = [t for t in attempts if now - t < LOGIN_WINDOW_SEC]
 
         if len(attempts) >= LOGIN_MAX_ATTEMPTS:
-            # Still within block window?
             oldest = attempts[0]
-            retry_after = int(LOGIN_BLOCK_SEC - (now - oldest))
-            if retry_after > 0:
-                _login_attempts[ip] = attempts
-                return False, retry_after
+            retry_after = max(1, int(LOGIN_BLOCK_SEC - (now - oldest)))
+            _login_blocked_until[ip] = now + retry_after
+            _login_attempts[ip] = attempts
+            return False, retry_after
 
         attempts.append(now)
         _login_attempts[ip] = attempts
@@ -127,6 +196,7 @@ def _clear_rate_limit(ip: str) -> None:
     clear_rate_limit(f'login:{ip}')
     with _login_lock:
         _login_attempts.pop(ip, None)
+        _login_blocked_until.pop(ip, None)
 
 
 # ─── CSRF CHECK ───────────────────────────────────────────────────────────────
@@ -215,6 +285,9 @@ def login():
     session['user'] = username
     session['role'] = user['role']
     session['password_stamp'] = _password_stamp(user)
+    _start_session_clock()
+    if has_request_context():
+        g._refreshed_session_cache = (username, user)
     redir = '/installer' if user['role'] == 'installer' else '/'
     return jsonify({'ok': True, 'user': username, 'role': user['role'], 'redirect': redir})
 
@@ -235,16 +308,28 @@ def _revoke_sockets(name):
 def logout():
     name = session.get('user')
     session.clear()
+    if has_request_context():
+        g._refreshed_session_cache = None
     if name:
         _revoke_sockets(name)
     return jsonify({'ok': True})
 
 
 @auth_bp.get('/me')
+@auth_bp.post('/activity')
+@csrf_protected
 def me():
     if refresh_session() is None:
         return jsonify({'error': 'not logged in'}), 401
-    return jsonify({'user': session['user'], 'role': session['role']})
+    if session.get('timeout_policy') != list(g.session_policy):
+        session['timeout_policy'] = list(g.session_policy)
+    if request.method == 'POST' and g.session_policy[0] == 'idle':
+        from socket_access import note_activity
+        session['active_at'] = time.time()
+        note_activity(session['login_id'], session['active_at'])
+    expires = session_deadline(session['login_at'], session['active_at'], g.session_policy)
+    return jsonify(user=session['user'], role=session['role'], expires_in=max(0, expires - time.time()),
+                   timeout_mode=g.session_policy[0])
 
 
 @auth_bp.get('/users')
@@ -348,14 +433,18 @@ def prefs_get():
 def prefs_set():
     """Save a user preference. Body: {key, value}"""
     from db import set_user_pref
-    d    = request.json or {}
-    key  = d.get('key', '').strip()
-    val  = d.get('value')
+    d = _json_dict()
+    if d is None or not isinstance(d.get('key'), str):
+        return jsonify({'error': 'Некорректный запрос'}), 400
+    key = d['key'].strip()
+    val = d.get('value')
     if not key:
         return jsonify({'error': 'key required'}), 400
-    # Whitelist of allowed pref keys
+    # Whitelist of allowed pref keys and values
     allowed = {'theme'}
     if key not in allowed:
         return jsonify({'error': f'Unknown pref key: {key}'}), 400
+    if key == 'theme' and (not isinstance(val, str) or val not in ('dark', 'marine', 'light', 'amber')):
+        return jsonify({'error': 'Invalid theme value'}), 400
     set_user_pref(session['user'], key, val)
     return jsonify({'ok': True})

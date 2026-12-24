@@ -6,11 +6,11 @@ Requires=redis-server.service
 
 [Service]
 Type=simple
-User=alegzz
-Group=alegzz
-WorkingDirectory=/home/alegzz/olt-man
-EnvironmentFile=/home/alegzz/olt-man/.env
-ExecStart=/home/alegzz/olt-man/venv/bin/python -m olt_event_bridge
+User=olt-man
+Group=olt-man
+WorkingDirectory=/opt/olt-man
+EnvironmentFile=/opt/olt-man/.env
+ExecStart=/opt/olt-man/venv/bin/python -m olt_event_bridge
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15

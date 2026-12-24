@@ -14,6 +14,9 @@ from typing import Any
 from olt_rpc.client import RpcClient, RpcError
 from olt_rpc.protocol import RpcProtocolError
 
+_BASE_RPC_CLIENT = RpcClient
+_BASE_RPC_CLIENT_CALL = RpcClient.call
+
 
 class OltRpcUnavailable(RuntimeError):
     """The owning Connection Service cannot complete an RPC request."""
@@ -64,27 +67,35 @@ class OltReadOnlyRpcAdapter:
         self.timeout = timeout
 
     def _call(self, method: str, params: dict | None = None, *, timeout: float | None = None) -> Any:
-        client = RpcClient(self.socket_path, self.token,
-                           timeout=self.timeout if timeout is None else timeout)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            try:
+            pass
+        else:
+            raise RuntimeError("synchronous RPC adapter cannot run inside an active event loop")
+
+        client = RpcClient(self.socket_path, self.token,
+                           timeout=self.timeout if timeout is None else timeout)
+        try:
+            # Older installations only have async call(). Choose before sending:
+            # retrying a failed call_sync could execute a write twice.
+            if (not callable(getattr(client, "call_sync", None))
+                    or RpcClient is not _BASE_RPC_CLIENT or RpcClient.call is not _BASE_RPC_CLIENT_CALL):
                 return asyncio.run(client.call(method, params or {}))
-            except RpcError as exc:
-                # A typed validation or OLT-domain error is not a service outage.
-                if exc.code == "bad_request":
-                    raise OltRpcBadRequest(str(exc)) from exc
-                if exc.code == "olt_not_found":
-                    raise OltRpcNotFound(str(exc)) from exc
-                if exc.code == "olt_unreachable":
-                    raise OltRpcOltUnreachable(str(exc)) from exc
-                _mark_rpc_unavailable()
-                raise OltRpcUnavailable("OLT Connection Service RPC operation failed") from exc
-            except (OSError, TimeoutError, RpcProtocolError) as exc:
-                _mark_rpc_unavailable()
-                raise OltRpcUnavailable("OLT Connection Service RPC is unavailable") from exc
-        raise RuntimeError("synchronous RPC adapter cannot run inside an active event loop")
+            return client.call_sync(method, params or {})
+        except RpcError as exc:
+            # A typed validation or OLT-domain error is not a service outage.
+            if exc.code == "bad_request":
+                raise OltRpcBadRequest(str(exc)) from exc
+            if exc.code == "olt_not_found":
+                raise OltRpcNotFound(str(exc)) from exc
+            if exc.code == "olt_unreachable":
+                raise OltRpcOltUnreachable(str(exc)) from exc
+            _mark_rpc_unavailable()
+            raise OltRpcUnavailable("OLT Connection Service RPC operation failed") from exc
+        except (OSError, TimeoutError, RpcProtocolError) as exc:
+            _mark_rpc_unavailable()
+            raise OltRpcUnavailable("OLT Connection Service RPC is unavailable") from exc
 
     def inventory(self) -> dict:
         return self._call("olt.list")
@@ -107,6 +118,12 @@ class OltReadOnlyRpcAdapter:
 
     def state_all(self, olt: str) -> dict:
         return self._call("diagnostics.state_all", {"olt": olt}, timeout=90.0)
+
+    def port_admin(self, olt: str, olt_port: str | None) -> dict:
+        if olt_port is None:
+            return self._call("diagnostics.port_admin", {"olt": olt, "all_ports": True}, timeout=30.0)
+        return self._call("diagnostics.port_admin",
+                          {"olt": olt, "olt_port": olt_port}, timeout=10.0)
 
     def port_state(self, olt: str, olt_port: str) -> dict:
         return self._call("diagnostics.port_state",
@@ -165,6 +182,9 @@ class OltReadOnlyRpcAdapter:
     def olt_clock(self, olt: str, action: str = "show") -> dict:
         return self._call("diagnostics.olt_clock", {"olt": olt, "action": action}, timeout=30.0)
 
+    def olt_vlan(self, olt: str, vlan: int) -> dict:
+        return self._call("diagnostics.olt_vlan", {"olt": olt, "vlan": vlan}, timeout=30.0)
+
     def olt_uptime(self, olt: str) -> dict:
         return self._call("diagnostics.olt_uptime", {"olt": olt}, timeout=30.0)
 
@@ -201,6 +221,12 @@ class OltReadOnlyRpcAdapter:
         if window_min is not None:
             params["window_min"] = window_min
         return self._call("incidents.port_offline_summary", params, timeout=30.0)
+
+    def incidents_onus_working(self, olt: str, ifaces: list[str]) -> dict:
+        return self._call("incidents.onus_working", {"olt": olt, "ifaces": ifaces}, timeout=15.0)
+
+    def incidents_onu_states(self, olt: str, port: str) -> dict:
+        return self._call("incidents.onu_states", {"olt": olt, "port": port}, timeout=30.0)
 
     def incidents_host_alive(self, host: str, timeout: float = 2.0) -> dict:
         return self._call("incidents.host_alive", {

@@ -209,13 +209,16 @@ async def delete_onu(params: dict, ledger: OperationLedger) -> dict:
         else:
             commands.extend((f"no onu {n}", prompt) for n in sorted(clean_nums))
         commands.extend([("!", prompt), ("exit", prompt)])
+        from snmp import deleted_sn_note
+        sns = await asyncio.to_thread(deleted_sn_note, cfg, port,
+                                      None if clear_all else clean_nums)
         outputs = await asyncio.to_thread(olt_run_write, olt.strip(), commands, 30,
                                           checked=True, cfg=cfg)
         error = next((o for o in outputs or [] if isinstance(o, str) and o.startswith("ERROR:")), None)
         if error:
             raise OltOutputError(error)
         detail = "clear_all" if clear_all else f"onu_nums={sorted(clean_nums)}"
-        audit(user.strip(), "delete_onu", olt.strip(), f"port={port} {detail}")
+        audit(user.strip(), "delete_onu", olt.strip(), f"port={port} {detail}{sns}")
         return {"ok": True, "olt": olt.strip(), "olt_port": port,
                 "deleted": "all" if clear_all else sorted(clean_nums),
                 "output": "\n".join(o for o in outputs or [] if o)}

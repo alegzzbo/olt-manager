@@ -128,23 +128,39 @@ def _validate_flap(params: Any) -> tuple[dict, str]:
         raise ValueError("valid operator identity is required")
     if not isinstance(operation_id, str) or not _OPERATION_ID.fullmatch(operation_id):
         raise ValueError("operation_id must be 8-96 safe characters")
+    raw_no_unlock = params.get("no_unlock")
+    if raw_no_unlock is not None and not isinstance(raw_no_unlock, bool):
+        raise ValueError("no_unlock must be a boolean")
+    raw_mode = params.get("mode")
+    if raw_mode is None:
+        mode = "lock" if raw_no_unlock else "flap"
+    else:
+        if not isinstance(raw_mode, str) or raw_mode not in {"flap", "lock", "unlock"}:
+            raise ValueError("mode must be one of: flap, lock, unlock")
+        if raw_no_unlock is True and raw_mode != "lock":
+            raise ValueError("no_unlock=true conflicts with mode")
+        mode = raw_mode
     match = _ONU.fullmatch(onu)
     return {
         "olt": olt.strip(), "onu_addr": onu,
         "olt_port": f"gpon-olt_{match.group(1)}",
-        "ports": normalized, "user": user.strip(),
+        "ports": normalized, "mode": mode,
+        "user": user.strip(),
         "operation_id": operation_id,
     }, operation_id
 
 
 def _run_flap_sync(data: dict) -> dict:
-    """Lock selected ETH ports, wait one second, and always attempt unlock."""
+    """Manage ETH port state: 'flap' (lock->1s->unlock), 'lock', or 'unlock'."""
     import logging
     import time
     from olt_driver import get_olt_config, olt_run_write, cmd as vcmd
     from routes.diag import _raise_if_error
 
     log = logging.getLogger(__name__)
+    mode = data.get("mode") or ("lock" if data.get("no_unlock") else "flap")
+    if mode not in {"flap", "lock", "unlock"}:
+        raise ValueError("mode must be one of: flap, lock, unlock")
     cfg = get_olt_config(data["olt"])
     vendor = cfg["vendor"]
     config_prompt = "config" if vendor == "huawei" else "(config)#"
@@ -162,6 +178,58 @@ def _run_flap_sync(data: dict) -> dict:
         unlock_cmds.append((f"interface eth eth_0/{port} state unlock", management_prompt))
     lock_cmds.extend([("!", prompt), ("exit", prompt)])
     unlock_cmds.extend([("!", prompt), ("exit", prompt)])
+
+    if mode == "lock":
+        lock_outputs = []
+        lock_error = None
+        try:
+            lock_outputs = olt_run_write(
+                data["olt"], lock_cmds, 30, checked=True, cfg=cfg) or []
+            _raise_if_error(lock_outputs)
+        except Exception as exc:
+            lock_error = exc
+            log.warning("ONU eth lock failed for %s %s: %r",
+                        data["olt"], data["onu_addr"], exc)
+
+        try:
+            from logger import audit
+            audit(data["user"], "port_action:eth_lock", data["olt"],
+                  f"onu={data['onu_addr']} ports={data['ports']} mode=lock",
+                  result=("lock_failed" if lock_error else "completed"))
+        except Exception:
+            pass
+
+        combined = "\n".join(str(output) for output in (lock_outputs or []) if output)
+        if lock_error:
+            return {"http_status": 502, "result": combined,
+                    "message": "lock failed; verify ONU Ethernet port state"}
+        return {"http_status": 200, "result": combined}
+
+    if mode == "unlock":
+        unlock_outputs = []
+        unlock_error = None
+        try:
+            unlock_outputs = olt_run_write(
+                data["olt"], unlock_cmds, 30, checked=True, cfg=cfg) or []
+            _raise_if_error(unlock_outputs)
+        except Exception as exc:
+            unlock_error = exc
+            log.warning("ONU eth unlock failed for %s %s: %r",
+                        data["olt"], data["onu_addr"], exc)
+
+        try:
+            from logger import audit
+            audit(data["user"], "port_action:eth_unlock", data["olt"],
+                  f"onu={data['onu_addr']} ports={data['ports']} mode=unlock",
+                  result=("unlock_failed" if unlock_error else "completed"))
+        except Exception:
+            pass
+
+        combined = "\n".join(str(output) for output in (unlock_outputs or []) if output)
+        if unlock_error:
+            return {"http_status": 502, "result": combined,
+                    "message": "unlock failed; verify ONU Ethernet port state"}
+        return {"http_status": 200, "result": combined}
 
     lock_outputs = []
     lock_error = None
@@ -215,11 +283,12 @@ async def onu_flap(params: dict, ledger) -> dict:
     async def run() -> dict:
         return await asyncio.to_thread(_run_flap_sync, data)
 
+    action_name = {"flap": "flap", "lock": "eth_lock", "unlock": "eth_unlock"}[data["mode"]]
     result = await ledger.execute(
         operation_id, payload, run, operation_type="onu_flap",
         metadata={"olt": data["olt"], "target": data["onu_addr"],
-                  "actor": data["user"], "action": "flap",
-                  "ports": data["ports"]},
+                  "actor": data["user"], "action": action_name,
+                  "ports": data["ports"], "mode": data["mode"]},
     )
     result["operation_id"] = operation_id
     return result
