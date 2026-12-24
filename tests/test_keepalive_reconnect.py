@@ -153,22 +153,36 @@ class KeepaliveReconnectTests(unittest.TestCase):
 
         asyncio.run(run())
 
-    def test_cleanup_connection_logs_out_live_socket_before_aborting_transport(self):
+    def test_cleanup_connection_logs_out_live_socket_before_closing_transport(self):
         async def run():
             sess = _make_session()
             writer = sess.writer
             transport = Mock()
             transport.abort = Mock()
+            transport.close = Mock()
             transport.get_extra_info = Mock(return_value=None)
             writer.transport = transport
             sess.reader.read = AsyncMock(side_effect=[b'\r\n', b''])
 
-            with patch.object(sess, '_is_socket_alive', return_value=True):
+            with patch.object(sess, '_is_socket_alive', return_value=True), \
+                 patch('connection_manager.host_is_down', return_value=None):
                 await sess._cleanup_connection()
 
             writer.write.assert_called_once_with(b'\r\nend\r\nexit\r\n')
-            transport.abort.assert_called_once()
+            transport.close.assert_called_once()
+            transport.abort.assert_not_called()
             self.assertIsNone(sess.writer)
+
+            sess_buf = _make_session()
+            transport_buf = Mock()
+            transport_buf.abort = Mock()
+            transport_buf.close = Mock()
+            transport_buf.get_write_buffer_size = Mock(return_value=12)
+            sess_buf.writer.transport = transport_buf
+            with patch.object(sess_buf, '_is_socket_alive', return_value=False):
+                await sess_buf._cleanup_connection(logout=False)
+            transport_buf.abort.assert_called_once()
+            transport_buf.close.assert_not_called()
 
             sess_hw = OltSession('10.0.0.2', 'u', 'p', 'Username:', 'Password:', '>', 'scroll 512', 0)
             sess_hw.connected = True
@@ -178,6 +192,7 @@ class KeepaliveReconnectTests(unittest.TestCase):
             writer_hw.close = Mock()
             transport_hw = Mock()
             transport_hw.abort = Mock()
+            transport_hw.close = Mock()
             writer_hw.transport = transport_hw
             sess_hw.writer = writer_hw
             sess_hw.reader = Mock()
@@ -185,13 +200,15 @@ class KeepaliveReconnectTests(unittest.TestCase):
                 b'Are you sure to log out? (y/n)[n]:',
                 b'',
             ])
-            with patch.object(sess_hw, '_is_socket_alive', return_value=True):
+            with patch.object(sess_hw, '_is_socket_alive', return_value=True), \
+                 patch('connection_manager.host_is_down', return_value=None):
                 await sess_hw._cleanup_connection()
             self.assertEqual(
                 [c.args[0] for c in writer_hw.write.call_args_list],
                 [b'\r\nreturn\r\nquit\r\n', b'y\r\n'],
             )
-            transport_hw.abort.assert_called_once()
+            transport_hw.close.assert_called_once()
+            transport_hw.abort.assert_not_called()
 
         asyncio.run(run())
 
@@ -205,18 +222,112 @@ class KeepaliveReconnectTests(unittest.TestCase):
             fake_writer.close = Mock()
             fake_transport = Mock()
             fake_transport.abort = Mock()
+            fake_transport.close = Mock()
             fake_transport.get_extra_info = Mock(return_value=None)
             fake_writer.transport = fake_transport
 
             with patch('connection_manager.telnetlib3.open_connection', AsyncMock(return_value=(fake_reader, fake_writer))), \
                  patch.object(sess, '_read_until', AsyncMock(side_effect=[b'Username:', b'Password:', asyncio.TimeoutError()])), \
-                 patch.object(sess, '_is_socket_alive', return_value=True):
+                 patch.object(sess, '_is_socket_alive', return_value=True), \
+                 patch('connection_manager.host_is_down', return_value=None):
                 ok = await sess._connect_inner()
 
             self.assertFalse(ok)
             self.assertFalse(sess.connected)
             self.assertIsNone(sess.writer)
-            fake_transport.abort.assert_called_once()
+            fake_transport.close.assert_called_once()
+            fake_transport.abort.assert_not_called()
+
+        asyncio.run(run())
+
+    def test_set_socket_options_uses_graceful_fin_without_so_linger(self):
+        import socket
+        sess = _make_session()
+        sock = Mock()
+        sess._set_socket_options(sock)
+        calls = [c.args for c in sock.setsockopt.call_args_list]
+        self.assertIn((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1), calls)
+        self.assertFalse(any(opt == socket.SO_LINGER for _, opt, _ in calls))
+        if hasattr(socket, 'TCP_USER_TIMEOUT'):
+            self.assertIn((socket.IPPROTO_TCP, socket.TCP_USER_TIMEOUT, 60000), calls)
+
+    def test_reconnect_logs_out_and_closes_gracefully_even_when_host_is_down(self):
+        async def run():
+            sess = _make_session()
+            sess.connected = False
+            writer = sess.writer
+            reader = sess.reader
+            transport = Mock()
+            transport.abort = Mock()
+            transport.close = Mock()
+            writer.transport = transport
+            reader.read = AsyncMock()
+
+            with patch.object(sess, '_is_socket_alive', return_value=True), \
+                 patch('connection_manager.host_is_down', return_value='dead'):
+                ok = await sess.reconnect()
+
+            self.assertFalse(ok)
+            writer.write.assert_called_once_with(b'\r\nend\r\nexit\r\n')
+            reader.read.assert_not_awaited()
+            transport.close.assert_called_once()
+            transport.abort.assert_not_called()
+            self.assertIsNone(sess.writer)
+
+        asyncio.run(run())
+
+    def test_send_timeout_logs_out_and_closes_gracefully(self):
+        async def run():
+            sess = _make_session()
+            writer = sess.writer
+            transport = Mock()
+            transport.abort = Mock()
+            transport.close = Mock()
+            writer.transport = transport
+            sess.reader.at_eof = Mock(return_value=False)
+            sess.reader.read = AsyncMock(side_effect=asyncio.TimeoutError())
+
+            with patch.object(sess, '_is_socket_alive', return_value=True), \
+                 patch.object(sess, '_read_until', AsyncMock(side_effect=asyncio.TimeoutError())), \
+                 patch('connection_manager.host_is_down', return_value=None):
+                out = await sess.send('show clock', '#', 5, checked=False)
+
+            self.assertEqual(out, '')
+            self.assertEqual(
+                [c.args[0] for c in writer.write.call_args_list],
+                [b'show clock\r\n', b'\r\nend\r\nexit\r\n'],
+            )
+            transport.close.assert_called_once()
+            transport.abort.assert_not_called()
+            self.assertIsNone(sess.writer)
+
+        asyncio.run(run())
+
+    def test_health_apply_keeps_pool_while_session_reconnecting(self):
+        async def run():
+            cm = ConnectionManager.__new__(ConnectionManager)
+            cm._health = {'192.0.2.20': {
+                'dead': True, 'fails': 2, 'reason': 'timeout',
+                'since': 100.0, 'checked': 0.0,
+            }}
+            reconnecting = Mock(connected=False)
+            reconnecting._reconnect_lock = Mock()
+            reconnecting._reconnect_lock.locked = Mock(return_value=True)
+            cm._olt_pools = {'192.0.2.20': Mock(_closed=False, sessions=[reconnecting])}
+            cm._sio = None
+            cm._health_alert = Mock()
+            cm._close_pool_async = AsyncMock()
+            cm._schedule_restore = Mock()
+
+            with patch('connection_manager._mark_up'):
+                await cm._health_apply(
+                    '192.0.2.20',
+                    [{'kind': 'olt', 'name': 'OLT-R', 'host': '192.0.2.20'}],
+                    None,
+                )
+
+            cm._close_pool_async.assert_not_awaited()
+            cm._schedule_restore.assert_not_called()
 
         asyncio.run(run())
 

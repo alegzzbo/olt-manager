@@ -365,35 +365,39 @@ class OltSession:
             if hasattr(_socket, 'TCP_KEEPCNT'):
                 sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_KEEPCNT, 3)
             if hasattr(_socket, 'TCP_USER_TIMEOUT'):
-                sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_USER_TIMEOUT, 30000)
-            import struct
-            sock.setsockopt(_socket.SOL_SOCKET, _socket.SO_LINGER, struct.pack('ii', 1, 0))
+                # Allow kernel FIN_WAIT_1 retransmits across brief (~10-45s) network glitches
+                # while still reaping truly dead orphan sockets.
+                sock.setsockopt(_socket.IPPROTO_TCP, _socket.TCP_USER_TIMEOUT, 60000)
+            # Do NOT set SO_LINGER(1, 0): RST is never retransmitted, so during a network
+            # glitch it drops in transit and leaves the old VTY slot open in `who`.
             log.debug(f'OLT {self.host}[{self.index}] socket options set')
         except Exception as e:
             log.debug(f'OLT {self.host}[{self.index}] socket options error: {e}')
 
-    def _force_close_socket(self):
-        """Forcefully close underlying socket to prevent connection leaks."""
+    def _force_close_socket(self, *, abort: bool = False):
+        """Close underlying transport/socket cleanly (FIN by default) to prevent VTY leaks."""
         transport = self._get_transport()
         sock = self._get_raw_socket()
         if transport is not None:
-            # Abort asyncio transport first so epoll/selector removes the fd before closing it.
+            get_buf = getattr(transport, 'get_write_buffer_size', None)
+            buf_size = get_buf() if callable(get_buf) else 0
+            has_buffered = isinstance(buf_size, int) and buf_size > 0
             try:
-                if hasattr(transport, 'abort'):
+                if not abort and not has_buffered and hasattr(transport, 'close'):
+                    transport.close()
+                    log.info(f'OLT {self.host}[{self.index}] transport closed')
+                elif hasattr(transport, 'abort'):
                     transport.abort()
                     log.info(f'OLT {self.host}[{self.index}] transport aborted')
                 elif hasattr(transport, 'close'):
                     transport.close()
+                    log.info(f'OLT {self.host}[{self.index}] transport closed')
             except Exception as e:
-                log.debug(f'OLT {self.host}[{self.index}] transport abort error: {e}')
+                log.debug(f'OLT {self.host}[{self.index}] transport close error: {e}')
         elif sock is not None:
             try:
                 fd = sock.fileno() if hasattr(sock, 'fileno') else -1
-                log.info(f'OLT {self.host}[{self.index}] force-closing socket fd={fd}')
-                try:
-                    sock.shutdown(_socket.SHUT_RDWR)
-                except (OSError, _socket.error) as e:
-                    log.debug(f'OLT {self.host}[{self.index}] shutdown error: {e}')
+                log.info(f'OLT {self.host}[{self.index}] closing socket fd={fd}')
                 try:
                     sock.close()
                 except (OSError, _socket.error) as e:
@@ -401,6 +405,17 @@ class OltSession:
             except Exception as e:
                 log.debug(f'OLT {self.host}[{self.index}] force close error: {e}')
 
+        self._transport = None
+
+    def _close_writer_now(self, *, abort: bool = False) -> None:
+        self._force_close_socket(abort=abort)
+        if self.writer:
+            try:
+                self.writer.close()
+            except Exception:
+                pass
+        self.reader = None
+        self.writer = None
         self._transport = None
 
     def _is_socket_alive(self) -> bool:
@@ -466,10 +481,8 @@ class OltSession:
             self._fail_count += 1
             return False
         except asyncio.CancelledError:
-            self._force_close_socket()
+            self._close_writer_now(abort=True)
             self.connected = False
-            self.reader = None
-            self.writer = None
             raise
 
     async def _connect_inner(self):
@@ -528,17 +541,13 @@ class OltSession:
             return True
         except ConnectionRefusedError:
             log.warning(f'OLT {self.host}[{self.index}] connection refused')
-            self._force_close_socket()
-            self.reader = None
-            self.writer = None
+            self._close_writer_now()
             self.connected = False
             self._last_error = 'соединение отклонено (TCP/23)'
             self._fail_count += 1
             raise
         except asyncio.CancelledError:
-            self._force_close_socket()
-            self.reader = None
-            self.writer = None
+            self._close_writer_now(abort=True)
             self.connected = False
             raise
         except Exception as e:
@@ -548,7 +557,7 @@ class OltSession:
             self._fail_count += 1
             return False
 
-    async def _logout_live_socket(self) -> None:
+    async def _logout_live_socket(self, *, wait_eof: bool = True) -> None:
         """Send exit/quit on a still-live socket so the OLT frees its VTY slot
         immediately instead of keeping it in `who` until VTY idle timeout."""
         if not self.writer or not self._is_socket_alive():
@@ -558,8 +567,8 @@ class OltSession:
         try:
             self.writer.write(cmd)
             await asyncio.wait_for(self.writer.drain(), 0.4)
-            # Wait briefly for OLT EOF so SO_LINGER(1,0) on abort won't discard exit.
-            if self.reader is not None:
+            # Wait briefly for OLT EOF when reachable so logout completes cleanly.
+            if wait_eof and not host_is_down(self.host) and self.reader is not None:
                 deadline = asyncio.get_running_loop().time() + 0.4
                 confirm_sent = False
                 while True:
@@ -576,7 +585,7 @@ class OltSession:
         except Exception:
             pass
 
-    async def _cleanup_connection(self, *, logout: bool = True):
+    async def _cleanup_connection(self, *, logout: bool = True, abort: bool = False):
         """Thoroughly clean up any existing connection."""
         self.connected = False
         cur = asyncio.current_task()
@@ -591,19 +600,7 @@ class OltSession:
         if logout and not self._lock.locked():
             await self._logout_live_socket()
 
-        # Force close at socket/transport level
-        self._force_close_socket()
-
-        # Clean up writer/reader references
-        if self.writer:
-            try:
-                self.writer.close()
-            except Exception:
-                pass
-
-        self.reader = None
-        self.writer = None
-        self._transport = None
+        self._close_writer_now(abort=abort)
 
         # Small delay to let kernel clean up
         await asyncio.sleep(0.1)
@@ -657,7 +654,7 @@ class OltSession:
             if self.connected and self._is_socket_alive():
                 return True
             if not self.connected and self.writer is not None:
-                await self._cleanup_connection(logout=False)
+                await self._cleanup_connection(logout=True)
             if host_is_down(self.host):
                 return False
 
@@ -668,8 +665,9 @@ class OltSession:
             )
             log.info(f'OLT {self.host}[{self.index}] RECONNECT via: {caller}')
 
-            # Always clean up first, even if it takes time
-            await self._cleanup_connection()
+            # Always clean up first if anything remains
+            if self.writer is not None or self.connected:
+                await self._cleanup_connection(logout=True)
 
             for i in range(2):
                 try:
@@ -703,7 +701,7 @@ class OltSession:
         if self.connected and not self._is_socket_alive():
             log.warning(f'OLT {self.host}[{self.index}] socket dead before send')
             self.connected = False
-            self._force_close_socket()
+            self._close_writer_now()
 
         if not self.connected:
             if not await self.reconnect():
@@ -713,7 +711,7 @@ class OltSession:
         if self.reader and self.reader.at_eof():
             log.warning(f'OLT {self.host}[{self.index}] reader at EOF before send')
             self.connected = False
-            self._force_close_socket()
+            self._close_writer_now()
             if not await self.reconnect():
                 return _unreachable_msg(self.host, host_is_down(self.host) or 'не удалось подключиться')
 
@@ -776,14 +774,16 @@ class OltSession:
             except asyncio.TimeoutError:
                 # хвост вывода может прийти позже и испортить следующую команду -> чистый реконнект
                 self.connected = False
-                self._force_close_socket()
+                await self._logout_live_socket(wait_eof=False)
+                self._close_writer_now()
                 if checked:
                     raise TimeoutError('OLT не подтвердил запись; проверьте состояние порта')
                 return ''
             except Exception as e:
                 log.warning(f'OLT {self.host}[{self.index}] send error on {cmd!r}: {e}')
                 self.connected = False
-                self._force_close_socket()
+                await self._logout_live_socket(wait_eof=False)
+                self._close_writer_now()
                 if checked:
                     raise ConnectionError('Связь с OLT прервана; проверьте состояние порта') from e
                 _err = e
@@ -871,7 +871,7 @@ class OltSession:
                         now_m = _monotime.monotonic()
                         if self.writer is not None and not self._lock.locked():
                             log.info(f'OLT {self.host}[{self.index}] keepalive: stale socket, closing')
-                            await self._cleanup_connection(logout=False)
+                            await self._cleanup_connection(logout=True)
                         if (not self.connected and not self._lock.locked()
                                 and _keepalive_reconnect_enabled()
                                 and not host_is_down(self.host)
@@ -1438,6 +1438,13 @@ class ConnectionManager:
                 sessions = list(getattr(pool, 'sessions', ()) or ()) if pool else []
 
                 def _session_healthy(session):
+                    rlock = getattr(session, '_reconnect_lock', None)
+                    if rlock is not None and callable(getattr(rlock, 'locked', None)):
+                        try:
+                            if rlock.locked():
+                                return True
+                        except Exception:
+                            pass
                     if not bool(getattr(session, 'connected', False)):
                         return False
                     alive = getattr(session, '_is_socket_alive', None)
