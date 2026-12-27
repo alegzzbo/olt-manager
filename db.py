@@ -1104,7 +1104,7 @@ def load_settings_with_version() -> tuple[dict, int]:
             snapshot = _load_settings_from_db(status=st)
             if not st.get('db_ok'):
                 # Не закрепляем DEFAULT_SETTINGS в кэше при сбое БД: следующий вызов перечитает БД.
-                version = _settings_version
+                version = -1  # A fallback snapshot must never populate dependent caches.
             else:
                 _settings_cache = snapshot
                 _settings_version += 1
@@ -1173,12 +1173,16 @@ _USERS_TTL = 3.0           # сек; load_users() вызывается на ка
 _users_cache: tuple[float, dict] | None = None
 _users_epoch_seen: int | None = None
 _users_cache_lock = _threading.Lock()
+_user_cache: dict[str, tuple[float, dict]] = {}
+_users_generation = 0
 
 
 def _invalidate_users_cache() -> None:
-    global _users_cache
+    global _users_cache, _users_generation
     with _users_cache_lock:
+        _users_generation += 1
         _users_cache = None
+        _user_cache.clear()
 
 
 def _bump_users_epoch() -> None:
@@ -1190,52 +1194,90 @@ def _bump_users_epoch() -> None:
             _users_epoch_seen = epoch
 
 
-def load_users() -> dict:
+def load_users(*, username: str | None = None) -> dict:
+    """Optionally fetch just one user. Missing user maps to None, DB failure returns {}."""
     global _users_cache, _users_epoch_seen
     now = _time.monotonic()
     from cluster_state import get_epoch
     remote = get_epoch('users')
     with _users_cache_lock:
-        c = _users_cache
-        epoch_ok = remote is None or remote == _users_epoch_seen
-    if c and epoch_ok and now - c[0] < _USERS_TTL:
-        return copy.deepcopy(c[1])
+        if remote is not None and remote != _users_epoch_seen:
+            _users_cache = None
+            _user_cache.clear()
+            _users_epoch_seen = remote
+        generation = _users_generation
+        cached = _users_cache
+        if username is not None:
+            single = _user_cache.get(username)
+            if single and now - single[0] < _USERS_TTL:
+                return {username: copy.deepcopy(single[1])}
+    if cached and now - cached[0] < _USERS_TTL:
+        return copy.deepcopy(cached[1] if username is None else {username: cached[1].get(username)})
     try:
+        sql = 'SELECT username, password, role, prefs FROM app_users'
         with db_conn() as conn:
-            rows = fetchall(conn, 'SELECT username, password, role, prefs FROM app_users')
-        if rows:
-            users = {r['username']: {
-                        'password': r['password'],
-                        'role':     r['role'],
-                        'prefs':    json.loads(r.get('prefs') or '{}')
-                    } for r in rows}
-            with _users_cache_lock:
-                _users_cache = (now, copy.deepcopy(users))
-                _users_epoch_seen = remote
-            return users
+            rows = (fetchall(conn, sql) if username is None else
+                    fetchall(conn, sql + ' WHERE username=?', (username,)))
+        users = {r['username']: {
+            'password': r['password'], 'role': r['role'],
+            'prefs': json.loads(r.get('prefs') or '{}')
+        } for r in rows}
+        # Preserve case-sensitive account lookup even with MariaDB's default collation.
+        if username is not None and username not in users:
+            return {username: None}
+        with _users_cache_lock:
+            if generation == _users_generation and remote == _users_epoch_seen:
+                if username is None:
+                    _users_cache = (now, copy.deepcopy(users))
+                    _user_cache.clear()
+                else:
+                    _user_cache[username] = (now, copy.deepcopy(users[username]))
+        return users
     except Exception as e:
-        # fail closed: при ошибке БД НЕ подставляем admin/admin
         log.error(f'load_users DB error: {e}')
         return {}
-    return {}
 
 
-def save_users(users: dict) -> None:
-    """Upsert users via upsert_sql() — works on both SQLite and MariaDB."""
-    _invalidate_users_cache()
+def update_user(action: str, target: str, *, role: str, password: str) -> None:
+    """Check admin count and change just the requested row in one transaction."""
     with db_conn() as conn:
-        # Remove users no longer in the dict
-        if users:
-            placeholders = ','.join('?' * len(users))
-            execute(conn, f'DELETE FROM app_users WHERE username NOT IN ({placeholders})',
-                    list(users.keys()))
+        mariadb = db_type() == 'mariadb'
+        if not mariadb:
+            execute(conn, 'BEGIN IMMEDIATE')
+        if action == 'add':
+            # Let the unique key serialize concurrent inserts, including MariaDB collations.
+            if mariadb:
+                from pymysql.err import IntegrityError
+            else:
+                IntegrityError = sqlite3.IntegrityError
+            try:
+                execute(conn, 'INSERT INTO app_users (username,password,role,prefs) VALUES (?,?,?,?)',
+                        (target, password, role, '{}'))
+            except IntegrityError as exc:
+                if mariadb and exc.args[0] != 1062:
+                    raise
+                raise ValueError('Пользователь уже существует') from exc
         else:
-            execute(conn, 'DELETE FROM app_users')
-        sql = upsert_sql('app_users', ['username', 'password', 'role', 'prefs'], 'username')
-        for username, u in users.items():
-            prefs_str = json.dumps(u.get('prefs', {}), ensure_ascii=False)
-            execute(conn, sql, (username, u['password'], u.get('role', 'user'), prefs_str))
-    _invalidate_users_cache()      # и после коммита: параллельное чтение могло закэшировать старое
+            sql = 'SELECT username, role FROM app_users WHERE username=?'
+            if action in ('delete', 'change_role'):
+                sql += " OR role='admin' ORDER BY username"
+            rows = fetchall(conn, sql + (' FOR UPDATE' if mariadb else ''), (target,))
+            roles = {row['username']: row['role'] for row in rows}
+            if target not in roles:
+                raise KeyError(target)
+            if action == 'change_password':
+                execute(conn, 'UPDATE app_users SET password=? WHERE username=?', (password, target))
+            elif action in ('change_role', 'delete'):
+                if (action == 'delete' or role != 'admin') and roles[target] == 'admin':
+                    if sum(r == 'admin' for r in roles.values()) <= 1:
+                        raise ValueError('Нельзя удалить последнего администратора или снять его роль')
+                if action == 'delete':
+                    execute(conn, 'DELETE FROM app_users WHERE username=?', (target,))
+                else:
+                    execute(conn, 'UPDATE app_users SET role=? WHERE username=?', (role, target))
+            else:
+                raise ValueError('Неизвестное действие')
+    _invalidate_users_cache()
     _bump_users_epoch()
 
 

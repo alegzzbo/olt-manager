@@ -325,6 +325,22 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertEqual(detail['session_login'], query['login'])
         self.assertEqual([s['login'] for s in detail['sessions']], ['Аб_%+1'])
 
+    def test_subscriber_query_is_literal_and_mac_requires_a_mac_fragment(self):
+        with db_conn() as c:
+            iid = execute(c, "INSERT INTO incidents (dedup_key, olt, started_at, last_signal_at) "
+                             "VALUES ('test','OLT1','2026-03-01 10:00:00','2026-03-01 10:01:00')")
+            executemany(c, 'INSERT INTO incident_sessions (incident_id,skey,login,mac,onu,port) '
+                           'VALUES (?,?,?,?,?,?)', [
+                (iid, '1', 'other', 'AA:BB:CC:00:00:00', '', ''),
+                (iid, '2', 'Иван_%', '', 'gpon-onu_1/1/1:8', '1/1/1')])
+        for query, expected in [('ivan', []), ('AA-BB', ['other']), ('aabb.cc', ['other']),
+                                ('ИВА', ['Иван_%']), ('_%', ['Иван_%']), ('1/1/1:8', ['Иван_%'])]:
+            with self.subTest(query=query):
+                result = incidents.incident_page(subscriber=query)
+                self.assertEqual(result['total'], int(bool(expected)))
+                detail = incidents.get_incident(iid, subscriber=query)
+                self.assertEqual([s['login'] for s in detail['sessions']], expected)
+
     def test_incident_sort_api(self):
         from flask import Flask
         from routes.incidents import incidents_bp

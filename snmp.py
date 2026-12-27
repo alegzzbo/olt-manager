@@ -1600,6 +1600,7 @@ async def get_port_states_snmp(host: str, community: str, olt_port: str,
             'lead':    lead,
             'admin':   'disable' if (ad is not None and int(ad) != 1) else 'enable',
             'omcc':    '',
+            'phase_known': ph is not None and int(ph) in P['phase_map'],
             'phase':   _phase_cli(P['phase_map'].get(int(ph if ph is not None else P['phase_default']), 'unknown')),
             'channel': '',
             'sn':      sn_map.get(lead, ''),
@@ -1695,6 +1696,8 @@ def get_olt_tx_signals_snmp_sync(host: str, community: str, timeout: float = 10.
 
 def deleted_sn_note(cfg: dict, olt_port: str, nums: list | None) -> str:
     """' sns=1:SN,2:SN' для аудита удаления; читать ДО удаления. nums=None: весь порт."""
+    from olt_service.ownership import assert_flask_direct_olt_access_allowed
+    assert_flask_direct_olt_access_allowed()
     try:
         if not cfg.get('community') or not str(cfg.get('vendor', '')).startswith('zte'):
             return ''

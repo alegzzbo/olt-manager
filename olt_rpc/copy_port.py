@@ -6,6 +6,8 @@ import re
 import uuid
 from typing import Any, Callable
 
+from olt_rpc.onu_select import select_port_onus
+
 _OLT_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f]{1,128}$")
 _PORT_RE = re.compile(r"^gpon-olt_\d+/\d+/\d+$")
 _USER_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
@@ -66,17 +68,14 @@ def _read_port_sync(olt_name: str, olt_port: str, phase_filter: str,
               f"📡 Чтение состояния порта {olt_port} (SNMP)...")
         snmp_state_map = {}
         try:
-            states = snmp_first.port_states(cfg, olt_port)
+            states = snmp_first.port_states(cfg, olt_port, for_copy=True)
         except Exception as exc:
             log.warning("ONU read SNMP state lookup failed: %s", type(exc).__name__)
             states = []
         for state in states or []:
             try:
                 lead = int(state["idx"].rsplit(":", 1)[-1])
-                snmp_state_map[lead] = {
-                    "sn": state.get("sn", ""),
-                    "oper": "up" if state.get("phase") == "working" else "down",
-                }
+                snmp_state_map[lead] = state
             except (KeyError, TypeError, ValueError):
                 continue
 
@@ -102,30 +101,15 @@ def _read_port_sync(olt_name: str, olt_port: str, phase_filter: str,
             elif key in sn_map and state.get("sn"):
                 sn_map[key]["sn"] = state["sn"]
 
-        allowed_ids = set()
-        if snmp_state_map:
-            for lead, state in snmp_state_map.items():
-                phase = "working" if str(state.get("oper", "down")).lower() in ("up", "1") else "OffLine"
-                if phase_filter == "all" or phase != "working":
-                    allowed_ids.add(str(lead))
-        else:
-            state_outputs = olt_run(
+        state_raw = ""
+        if not states and phase_filter != "all":
+            outputs = olt_run(
                 olt_name, [(f"sh gpon onu state {olt_port}", prompt)], 30, cfg=cfg)
-            state_raw = state_outputs[0] if state_outputs else ""
-            for line in state_raw.splitlines():
-                match = re.match(
-                    r"\s*\d+/\d+/\d+:(\d+)\s+\S+\s+\S+\s+(\S+)", line)
-                if not match:
-                    continue
-                onu_id, phase = match.group(1), match.group(2).lower()
-                if phase_filter == "all" or (phase_filter == "not_working" and phase != "working"):
-                    allowed_ids.add(onu_id)
-        if not allowed_ids:
-            allowed_ids = set(sn_map)
-
+            state_raw = outputs[0] if outputs else ""
+        allowed_ids, warning = select_port_onus(phase_filter, sn_map, states, state_raw)
         selected = [(key, value) for key, value in sn_map.items() if key in allowed_ids]
         total = len(selected)
-        onus, errors = [], []
+        onus, errors = [], [warning] if warning else []
         _emit(relay, user, task_id, f"🔍 Читаем конфиги {total} ONU...")
         for index, (onu_id, info) in enumerate(selected, 1):
             _emit(relay, user, task_id, f"[{index}/{total}] {info['sn']}...")

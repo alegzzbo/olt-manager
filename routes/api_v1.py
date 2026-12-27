@@ -199,7 +199,7 @@ def _session_admin_required(f):
         if 'user' not in session:
             return err('Login required', 401)
         from db import load_users
-        u = load_users().get(session['user'], {})
+        u = load_users(username=session['user']).get(session['user']) or {}
         if u.get('role') != 'admin':
             return err('Admin role required', 403)
         return f(*args, **kwargs)

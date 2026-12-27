@@ -154,26 +154,15 @@ async def register_onu(params: dict, ledger: OperationLedger) -> dict:
     return result
 
 
-async def delete_onu(params: dict, ledger: OperationLedger) -> dict:
-    if not isinstance(params, dict):
-        raise ValueError("params must be an object")
-    olt = params.get("olt")
-    port = params.get("olt_port")
-    nums = params.get("onu_nums", [])
-    clear_all = params.get("clear_all", False)
-    user = params.get("user")
-    operation_id = params.get("operation_id")
-    if not isinstance(olt, str) or not olt.strip() or len(olt) > 128 or any(ord(c) < 32 for c in olt):
-        raise ValueError("valid OLT name is required")
-    if not isinstance(port, str) or not _OLT_PORT.fullmatch(port):
-        raise ValueError("invalid olt_port")
+def validate_delete_selection(nums, clear_all) -> list[int]:
+    """Reject ambiguous deletion targets before building any commands."""
     if not isinstance(clear_all, bool):
         raise ValueError("clear_all must be a boolean")
     if not isinstance(nums, list) or len(nums) > 64:
         raise ValueError("onu_nums must be a list of at most 64 ONU IDs")
     clean_nums = []
     for value in nums:
-        if isinstance(value, bool):
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
             raise ValueError("invalid ONU ID")
         try:
             number = int(value)
@@ -188,6 +177,23 @@ async def delete_onu(params: dict, ledger: OperationLedger) -> dict:
         raise ValueError("onu_nums must be empty when clear_all is true")
     if not clear_all and not clean_nums:
         raise ValueError("onu_nums must contain 1-64 ONU IDs unless clear_all is true")
+    return clean_nums
+
+
+async def delete_onu(params: dict, ledger: OperationLedger) -> dict:
+    if not isinstance(params, dict):
+        raise ValueError("params must be an object")
+    olt = params.get("olt")
+    port = params.get("olt_port")
+    nums = params.get("onu_nums", [])
+    clear_all = params.get("clear_all", False)
+    user = params.get("user")
+    operation_id = params.get("operation_id")
+    if not isinstance(olt, str) or not olt.strip() or len(olt) > 128 or any(ord(c) < 32 for c in olt):
+        raise ValueError("valid OLT name is required")
+    if not isinstance(port, str) or not _OLT_PORT.fullmatch(port):
+        raise ValueError("invalid olt_port")
+    clean_nums = validate_delete_selection(nums, clear_all)
     if not isinstance(user, str) or not user.strip() or len(user) > 128:
         raise ValueError("valid operator identity is required")
     if not isinstance(operation_id, str) or not _OPERATION_ID.fullmatch(operation_id):

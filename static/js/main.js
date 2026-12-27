@@ -1060,6 +1060,15 @@ function _isZteOlt(olt) {
   return !!known && ['zte','zte_c620'].includes(known.vendor || 'zte');
 }
 
+function _resetPortState() {
+  PORT.request++;
+  PORT.key = '';
+  PORT.states = [];
+  PORT.filtered = [];
+  hide('d-port-state-card');
+  document.getElementById('d-port-state-tbody').innerHTML = '';
+}
+
 function _portSync() {                           // keep PORT tab input/label in sync
   const m = _portAddr().match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
   const lbl = document.getElementById('d-port-label');
@@ -1068,6 +1077,9 @@ function _portSync() {                           // keep PORT tab input/label in
   const olt = gv('d-olt');
   const port = _parsePort(gv('d-onu'));
   const key = port && _isZteOlt(olt) ? `${olt}|${port}` : '';
+  if(PORT.key && PORT.key !== (port && olt ? olt + '|' + port : '')) {
+    _resetPortState();
+  }
   if(btn.dataset.key !== key) {
     btn.dataset.key = key;
     btn.disabled = false;
@@ -1183,6 +1195,7 @@ async function diagRun() {
   diagTab('onu', document.getElementById('dtab-onu'));
   try {
     const d = await POST('/diag/onu',{olt,onu_addr:onu});
+    if(olt !== gv('d-olt') || onu !== _normOnu(gv('d-onu'))) return;
     renderDiag(d);
     // Update port tab label
     const m = onu.match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
@@ -1344,6 +1357,7 @@ async function refreshCard(type) {
 
     if (type === 'signal') {
       const d = await POST('/diag/card/signal', body);
+      if(body.olt !== S.diagOlt || body.onu_addr !== S.diagOnu) return;
       S.diagSigData = d.signals || {};
       _renderSigsFull('d-sigs', S.diagSigData);
       show('d-sig-card', Object.keys(S.diagSigData).length > 0);
@@ -1353,6 +1367,7 @@ async function refreshCard(type) {
 
     else if (type === 'mac') {
       const d = await POST('/diag/card/mac', body);
+      if(body.olt !== S.diagOlt || body.onu_addr !== S.diagOnu) return;
       S.diagMacs = (d.macs||[]).map(m=>m.mac);
       const tbody = document.getElementById('d-mac-tbody');
       if(d.macs?.length) {
@@ -1383,6 +1398,7 @@ async function refreshCard(type) {
 
     else if (type === 'eth') {
       const d = await POST('/diag/card/eth', body);
+      if(body.olt !== S.diagOlt || body.onu_addr !== S.diagOnu) return;
       const eth = d.eth_ifaces || [];
       const ethEl = document.getElementById('d-eth-content');
       if(eth.length) {
@@ -1424,6 +1440,7 @@ async function refreshCard(type) {
 
     else if (type === 'info') {
       const d = await POST('/diag/card/info', body);
+      if(body.olt !== S.diagOlt || body.onu_addr !== S.diagOnu) return;
       S.diagInfoData = d.info || {};
       const SHOW_FIELDS = [
         'Type', 'Serial number', 'State', 'Admin state', 'Phase state',
@@ -1716,8 +1733,8 @@ function _showMacBrasPicker(macs) {
 
 // ── PORT TAB functions ─────────────────────────────────────────────────────
 
-const PORT = { states: [], filtered: [], summary: {}, timeFilter: null };
-const OLT_STATE = { states: [], filtered: [], summary: {} };
+const PORT = { key: '', request: 0, states: [], filtered: [], summary: {}, timeFilter: null };
+const OLT_STATE = { olt: '', request: 0, states: [], filtered: [], summary: {} };
 const OFFLINE_PHASES = new Set(['LOS','DyingGasp','OffLine','SFi','LoFi','LOSi','RogueDyingGasp']);
 // Phases that look "online" but ONU may never fully register
 const UNSTABLE_PHASES = new Set(['Logging','SyncMib','ConfiguringME','BISinit','DownloadPhase']);
@@ -1731,6 +1748,7 @@ function _phaseColor(p) {
 }
 
 async function diagPortState() {
+  const key = _portKeyNow(), seq = ++PORT.request;
   const _pf = document.getElementById('d-port-filter');
   if(_pf) _pf.value = 'all';
   PORT.timeFilter = null;
@@ -1741,6 +1759,8 @@ async function diagPortState() {
   if(btn) { btn._orig = btn.textContent; btn.textContent = '⏳'; btn.disabled = true; }
   try {
     const d = await POST('/diag/port_state',{olt:_portOlt(), onu_addr:_portAddr()});
+    if(key !== _portKeyNow() || seq !== PORT.request) return;
+    PORT.key = key;
     PORT.states  = d.states || [];
     PORT.summary = _stateSummary(PORT.states);
     diagPortStateFilter();
@@ -1749,17 +1769,6 @@ async function diagPortState() {
     termPrint('d-term-port', _summaryText(PORT.summary));
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
   finally { if(btn) { btn.textContent = btn._orig; btn.disabled = false; } }
-}
-
-// 'YYYY-MM-DD HH:MM:SS' → Date, null for '', 'N/A', garbage (Safari-safe)
-function _parseOnuTime(v) {
-  if(!v || typeof v !== 'string') return null;
-  const m = v.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
-  if(!m || m[1] === '0000') return null;
-  const d = new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +(m[6]||0));
-  if(d.getFullYear() !== +m[1] || d.getMonth() !== +m[2]-1 || d.getDate() !== +m[3] ||
-     d.getHours() !== +m[4] || d.getMinutes() !== +m[5] || d.getSeconds() !== +(m[6]||0)) return null;
-  return d;
 }
 
 // OLT lookup tolerant to case and '_' vs '-' (OLT_Gubernsky_MKD == olt-gubernsky-mkd), name or alias
@@ -2021,31 +2030,84 @@ async function portDeleteAll() {
 }
 
 async function _portDeleteRun(idxList, clearAll) {
-  // Extract olt port from current ONU address (gpon-onu_1/1/2:5 → gpon-olt_1/1/2)
-  const oltPort = _portAddr()?.replace('gpon-onu_', 'gpon-olt_').split(':')[0];
-  if(!oltPort) { toast('Не определён порт OLT', 'err'); return; }
-
-  // Extract ONU numbers from idx list (e.g. '1/1/2:5' → 5)
-  const onuNums = idxList.map(idx => {
-    const m = idx.match(/:(\d+)$/);
-    return m ? m[1] : null;
-  }).filter(Boolean);
-
-  if(!clearAll && !onuNums.length) { toast('Не удалось извлечь номера ONU', 'err'); return; }
+  const olt = gv('d-olt'), port = _parsePort(gv('d-onu'));
+  const key = olt + '|' + port;
+  if(!olt || !port || key !== PORT.key ||
+     idxList.some(idx => !idx.startsWith(port + ':') || !/^\d+\/\d+\/\d+:\d+$/.test(idx))) {
+    toast('Порт изменился. Загрузите его состояние заново', 'warn');
+    return;
+  }
+  const oltPort = 'gpon-olt_' + port;
+  const onuNums = idxList.map(idx => idx.split(':')[1]);
+  if(!clearAll && (!onuNums.length || onuNums.length > 64)) {
+    toast('Выберите от 1 до 64 ONU', 'warn');
+    return;
+  }
 
   const btnId = clearAll ? 'btn-port-del-all' : 'btn-port-del-sel';
   setBtnLoad(btnId, true, '⏳');
   try {
     const d = await POST('/diag/port_delete_onu', {
-      olt: _portOlt(), olt_port: oltPort,
+      olt, olt_port: oltPort,
       onu_nums: onuNums, clear_all: clearAll
     });
     if(d.error) { toast('Ошибка: '+d.error, 'err'); return; }
     toast(d.result || 'Готово', 'ok');
     // Reload port state
-    setTimeout(diagPortState, 800);
+    if(PORT.key === key) {
+      _resetPortState();
+      setTimeout(() => { if(key === _portKeyNow()) diagPortState(); }, 800);
+    }
   } catch(e) { toast('Ошибка: '+e.message, 'err'); }
   finally { setBtnLoad(btnId, false, clearAll ? '⚠️ Удалить всех (clear)' : '🗑 Удалить выбранные'); }
+}
+
+const STATE_TIME_BATCH = 256;
+
+// 'YYYY-MM-DD HH:MM:SS' → Date, null for '', 'N/A', garbage (Safari-safe)
+function _parseOnuTime(v) {
+  if(!v || typeof v !== 'string') return null;
+  const m = v.trim().match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?/);
+  if(!m || m[1] === '0000') return null;
+  const d = new Date(+m[1], +m[2]-1, +m[3], +m[4], +m[5], +(m[6]||0));
+  if(d.getFullYear() !== +m[1] || d.getMonth() !== +m[2]-1 || d.getDate() !== +m[3] ||
+     d.getHours() !== +m[4] || d.getMinutes() !== +m[5] || d.getSeconds() !== +(m[6]||0)) return null;
+  return d;
+}
+
+async function _fetchStateTimes(path, body, indices, progress, current = () => true) {
+  const times = {};
+  let next = 0, done = 0, got = 0, failed = 0, error = '';
+  async function worker() {
+    while(next < indices.length && current()) {
+      const idx_list = indices.slice(next, next + STATE_TIME_BATCH);
+      next += STATE_TIME_BATCH;
+      try {
+        const data = await POST(path, {...body, idx_list});
+        if(!data.times) throw new Error(data.error || 'Нет данных');
+        for(const idx of idx_list) {
+          const value = data.times[idx];
+          if(value === undefined) continue;
+          times[idx] = value;
+          const stamp = typeof value === 'string' ? value : value?.time;
+          if(_parseOnuTime(stamp)) got++;
+        }
+      } catch(e) {
+        failed++;
+        error = e.message;
+      }
+      done += idx_list.length;
+      if(current()) progress?.(done);
+    }
+  }
+  await Promise.all([worker(), worker()]);
+  return {times, got, failed, error, total:indices.length};
+}
+
+function _stateTimeToast({got, total, failed, error}) {
+  const detail = failed ? ' · Ошибок запросов: ' + failed + ' (' + error + ')' : '';
+  toast('Время получено для ' + got + ' из ' + total + ' ONU' + detail,
+        got === total && !failed ? 'ok' : 'warn');
 }
 
 async function diagPortStateTime() {
@@ -2055,19 +2117,21 @@ async function diagPortStateTime() {
   if(!offline.length){ toast('Нет offline ONU в текущем фильтре','warn'); return; }
   setBtnLoad('btn-port-time', true, '🕐');
   try {
-    const d = await POST('/diag/port_state_time',{
-      olt: _portOlt(), onu_addr: _portAddr(),
-      idx_list: offline.map(s => s.idx)
-    });
-    if(states !== PORT.states) return;
+    const key = _portKeyNow();
+    if(PORT.key && PORT.key !== key) return;
+    const current = () => states === PORT.states && key === _portKeyNow();
+    const d = await _fetchStateTimes('/diag/port_state_time',
+      {olt:_portOlt(), onu_addr:_portAddr()}, offline.map(s => s.idx),
+      n => setBtnLoad('btn-port-time', true, n + '/' + offline.length), current);
+    if(!current()) return;
     offline.forEach(s => {
       const t = d.times?.[s.idx];
+      if(t === undefined && d.failed) return;
       s._time = (typeof t === 'string' ? t : t?.time) || 'N/A';
       s._cause = t?.cause || '';
     });
     diagPortStateFilter();
-    const count = offline.filter(s => _parseOnuTime(s._time)).length;
-    toast(`Время получено для ${count} из ${offline.length} ONU`, count ? 'ok' : 'warn');
+    _stateTimeToast(d);
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
   finally { setBtnLoad('btn-port-time', false, '🕐 Время'); }
 }
@@ -2150,7 +2214,9 @@ async function diagPortSignals() {
   const btn = document.querySelector('button[onclick="diagPortSignals()"]');
   if(btn) { btn._orig = btn.textContent; btn.textContent = '⏳'; btn.disabled = true; }
   try {
+    const key = _portKeyNow();
     const d = await POST('/diag/port_signals',{olt:_portOlt(), onu_addr:_portAddr()});
+    if(key !== _portKeyNow()) return;
     S.portSigsData = d.entries || [];
     renderPortSigsTable();
     show('d-port-sigs-card'); S.portKey = _portKeyNow();
@@ -2164,7 +2230,9 @@ async function diagPortInterface() {
   if(!_portOlt()||!_portAddr()){ toast('Сначала выполните диагностику','warn'); return; }
   diagTab('port', document.getElementById('dtab-port'));
   try {
+    const key = _portKeyNow();
     const d = await POST('/diag/port_interface',{olt:_portOlt(), onu_addr:_portAddr()});
+    if(key !== _portKeyNow()) return;
     const st = d.stats||{};
     const fBps = v => v !== undefined && v !== null ? fmtBps(v) : '—';
     const fPps = v => v !== undefined && v !== null ? `${v} pps` : '—';
@@ -2214,10 +2282,23 @@ const _oltAdmin = {olt:'', ports:[], request:0};
 const _oltAdminLabel = '📡 Состояние GPON';
 let _oltVlanRequest = 0;
 
+function _resetOltState() {
+  OLT_STATE.request++;
+  OLT_STATE.olt = '';
+  OLT_STATE.states = [];
+  OLT_STATE.filtered = [];
+  OLT_STATE.summary = {};
+  document.getElementById('d-olt-state-tbody').innerHTML = '';
+  document.getElementById('d-olt-state-summary').textContent = '';
+  document.getElementById('d-olt-time-th')?.classList.add('h');
+  setBtnLoad('btn-olt-state', false, '🔄 Загрузить');
+}
+
 function _syncOltTools(reset = false) {
   const olt = gv('d-olt');
   const supported = _isZteOlt(olt);
   const changed = _oltAdmin.olt !== olt || !supported;
+  if(OLT_STATE.olt && OLT_STATE.olt !== olt) _resetOltState();
   show('d-olt-vlan-form', !olt || supported);
   if(changed) {
     _oltVlanRequest++;
@@ -2313,12 +2394,17 @@ function renderOltAdmin() {
 async function diagOltStateAll() {
   const olt = gv('d-olt');
   if(!olt){ toast('Выберите OLT','warn'); return; }
+  if(OLT_STATE.olt !== olt) _resetOltState();
+  const seq = ++OLT_STATE.request;
+  const current = () => seq === OLT_STATE.request && olt === gv('d-olt');
+  OLT_STATE.olt = olt;
   setBtnLoad('btn-olt-state', true, '🔄 Загрузить');
   diagTab('olt', document.getElementById('dtab-olt'));
   termClear('d-term-olt');
   termPrint('d-term-olt', '⏳ Запрос...');
   try {
     const r = await POST('/diag/olt_state_all', {olt});
+    if(!current()) return;
     if(r.error) throw new Error(r.error);
 
     // Direct response (no SSE)
@@ -2336,6 +2422,10 @@ async function diagOltStateAll() {
     await new Promise((resolve, reject) => {
       const onProg = (ev) => {
         if(ev.task_id !== task_id) return;
+        if(!current()) {
+          window._sock?.off('olt_state_progress', onProg);
+          return resolve();
+        }
         if(ev.msg) termPrint('d-term-olt', ev.msg);
         if(ev.done) {
           window._sock?.off('olt_state_progress', onProg);
@@ -2352,7 +2442,7 @@ async function diagOltStateAll() {
       setTimeout(() => { window._sock?.off('olt_state_progress', onProg); resolve(); }, 120000);
     });
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
-  finally { setBtnLoad('btn-olt-state', false, '🔄 Загрузить'); }
+  finally { if(current()) setBtnLoad('btn-olt-state', false, '🔄 Загрузить'); }
 }
 
 function diagOltStateFilter() {
@@ -2389,6 +2479,7 @@ function diagOltStateFilter() {
   }).join('');
 
   const s=OLT_STATE.summary, f2=filtered.length;
+  if(!OLT_STATE.olt) return;
   document.getElementById('d-olt-state-summary').textContent =
     `Всего:${s.total} Online:${s.working} LOS:${s.los} DyingGasp:${s.dying} Offline:${s.offline} Disabled:${s.disabled}` +
     (f2!==s.total ? `  (показано: ${f2})` : '');
@@ -2431,10 +2522,10 @@ async function diagOltStateTime() {
   const olt = gv('d-olt');
   if(!olt){ toast('Выберите OLT','warn'); return; }
   if(!OLT_STATE.states.length){ toast('Сначала загрузите список ONU','warn'); return; }
-  // Только по текущему отфильтрованному списку, как на вкладке PORT
-  const source = (OLT_STATE.filtered && OLT_STATE.filtered.length)
-    ? OLT_STATE.filtered
-    : OLT_STATE.states;
+  const states = OLT_STATE.states;
+  const current = () => states === OLT_STATE.states && olt === gv('d-olt') && olt === OLT_STATE.olt;
+  if(!current()) { toast('Обновите список ONU', 'warn'); return; }
+  const source = OLT_STATE.filtered;
   const offlineIdx = source
     .filter(s => OFFLINE_PHASES.has(s.phase))
     .map(s => s.idx)
@@ -2442,14 +2533,14 @@ async function diagOltStateTime() {
   if(!offlineIdx.length){ toast('Нет оффлайн ONU в текущем фильтре','ok'); return; }
   setBtnLoad('btn-olt-state-time', true, '⏱ Загрузка...');
   try {
-    const d = await POST('/diag/olt_state_time', {olt, idx_list: offlineIdx});
-    const times = d.times || {};
-    OLT_STATE.states.forEach(s => {
-      if(times[s.idx] !== undefined) s.time = times[s.idx];
+    const d = await _fetchStateTimes('/diag/olt_state_time', {olt}, offlineIdx,
+      n => setBtnLoad('btn-olt-state-time', true, n + '/' + offlineIdx.length), current);
+    if(!current()) return;
+    states.forEach(s => {
+      if(d.times[s.idx] !== undefined) s.time = d.times[s.idx];
     });
     diagOltStateFilter();
-    document.getElementById('d-olt-time-th')?.classList.remove('h');
-    toast(`Время загружено для ${offlineIdx.length} ONU`, 'ok');
+    _stateTimeToast(d);
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
   finally { setBtnLoad('btn-olt-state-time', false, '⏱ +Время'); }
 }
@@ -7036,11 +7127,13 @@ function _incMarkSeen(key) {
   return false;
 }
 
+let _incExactLogin = false;
 function incFromBras(value) {
   const login = value.trim();
   if(!login) return toast('Введите логин абонента', 'warn');
   nav('inc', document.querySelector(".ni[onclick*=\"nav('inc'\"]"));
   for(const key of ['inc-filter', 'inc-date-from', 'inc-date-to']) gv2(key, '');
+  _incExactLogin = true;
   gv2('inc-login', login);
   return incTab(0, true);
 }
@@ -7048,6 +7141,7 @@ function incFromBras(value) {
 async function _incOpenFromToast(id, archive = false) {
   const navEl = document.querySelector(".ni[onclick*=\"nav('inc'\"]");
   if(navEl) nav('inc', navEl);
+  _incExactLogin = false;
   gv2('inc-login', '');
   if(archive) {
     for(const key of ['inc-filter', 'inc-date-from', 'inc-date-to']) document.getElementById(key).value = '';
@@ -7223,7 +7317,7 @@ function incRender(){
   const prevFilter = document.getElementById('inc-sess-filter')?.value || '';
   if(!_incList.length){
     const filtered = ['inc-filter','inc-date-from','inc-date-to'].some(id => document.getElementById(id).value.trim());
-    el.innerHTML = gv('inc-login').trim() ? '<div class="empty">По заданным фильтрам нет аварий с записью RADIUS для этого логина</div>'
+    el.innerHTML = gv('inc-login').trim() ? '<div class="empty">По заданным фильтрам нет аварий с подходящей сессией RADIUS</div>'
                  : filtered ? '<div class="empty">По фильтру ничего не найдено</div>'
                             : '<div class="empty"><div class="ei">✅</div>Нет аварий</div>';
     _incMountCard(prevFilter);
@@ -7261,7 +7355,7 @@ async function incLoad(page, checkArchive = false){
   const search = document.getElementById('inc-filter').value.trim();
   if(search) params.set('search', search);
   const login = gv('inc-login').trim();
-  if(login) params.set('login', login);
+  if(login) params.set(_incExactLogin ? 'login' : 'subscriber', login);
   if(page !== undefined && (login || _incList[0]?.login_recovered != null)){
     // Never leave another subscriber's results under a new login while loading.
     _incList = [];
@@ -7472,7 +7566,7 @@ async function incOpen(id, opts = {}){
     ? (document.getElementById('inc-sess-filter')?.value || '') : '';
   const params = new URLSearchParams();
   if(pendingPage) params.set('pending_page', pendingPage);
-  else if(login) params.set('login', login);
+  else if(login) params.set(_incExactLogin ? 'login' : 'subscriber', login);
   const i = await GET('/incidents/'+id + (params.toString() ? '?' + params : ''));
   if(seq !== _incOpenSeq) return;
   _incCurr = i;

@@ -28,7 +28,7 @@ function diagnostics(html = template) {
       constructor(...args) { super(...(args.length ? args : [now])); }
     },
   });
-  vm.runInContext(script + '\nthis.port = PORT; this.state = S;', context);
+  vm.runInContext(script + '\nthis.port = PORT; this.oltState = OLT_STATE; this.state = S;', context);
   return {context, element};
 }
 
@@ -195,4 +195,79 @@ test('OLT shows VLAN fields and raw output, escaping device text', async () => {
   assert.match(element('d-olt-vlan-title').textContent, /VLAN 1415 · PPPOE · OLT/);
   assert.match(element('d-olt-vlan-details').innerHTML, /&lt;test&gt;.*untagged.*tagged.*vport-1\/1\/1.3-5,7-8:1\nsg1/s);
   assert.match(element('d-term-olt').textContent, /show vlan 1415\nvlanid:1415/);
+});
+
+test('PORT never deletes a selection from another OLT or port', async () => {
+  const {context: ui, element} = diagnostics();
+  element('d-olt').value = 'lab';
+  element('d-onu').value = '1/1/2';
+  ui.port.key = 'lab|1/1/1';
+  const sent = [];
+  ui.toast = () => {};
+  ui.fetch = async (_, options) => {
+    sent.push(JSON.parse(options.body));
+    return {ok:true, headers:{get:()=> 'application/json'}, json:async()=>({ok:true})};
+  };
+  ui.setTimeout = () => {};
+  await ui._portDeleteRun(['1/1/1:5'], false);
+  ui.port.key = 'lab|1/1/2';
+  await ui._portDeleteRun(['1/1/1:5'], false);
+  element('d-olt').value = 'other';
+  await ui._portDeleteRun(['1/1/2:5'], false);
+  assert.deepEqual(sent, []);
+  element('d-olt').value = 'lab';
+  await ui._portDeleteRun(['1/1/2:5'], false);
+  assert.deepEqual(sent, [{olt:'lab', olt_port:'gpon-olt_1/1/2', onu_nums:['5'], clear_all:false}]);
+});
+
+test('PORT ignores a response received after the operator changed ports', async () => {
+  const {context: ui, element} = diagnostics();
+  element('d-olt').value = 'lab';
+  element('d-onu').value = '1/1/1';
+  ui.diagTab = () => {};
+  ui.fetch = async () => {
+    element('d-onu').value = '1/1/2';
+    return {ok:true, headers:{get:()=> 'application/json'},
+            json:async()=>({states:[{idx:'1/1/1:5'}]})};
+  };
+  await ui.diagPortState();
+  assert.equal(ui.port.states.length, 0);
+  assert.equal(ui.port.key, '');
+});
+
+test('OLT time batches retain partial results and respect an empty filter', async () => {
+  const {context: ui, element} = diagnostics();
+  element('d-olt').value = ui.oltState.olt = 'lab';
+  element('d-olt-filter').value = 'all';
+  const rows = Array.from({length:257}, (_,i) => ({idx:'1/1/1:'+(i+1), phase:'LOS'}));
+  ui.oltState.states = rows;
+  const sizes = [];
+  let severity;
+  ui.toast = (_,level) => { severity = level; };
+  ui.fetch = async (_, options) => {
+    const {idx_list} = JSON.parse(options.body);
+    sizes.push(idx_list.length);
+    if(idx_list.length === 1) throw Error('timeout');
+    return {ok:true, headers:{get:()=> 'application/json'},
+            json:async()=>({times:{'1/1/1:1':'2026-03-01 10:00:00'}})};
+  };
+  await ui.diagOltStateTime();
+  assert.deepEqual(sizes, []);
+  ui.oltState.filtered = rows;
+  await ui.diagOltStateTime();
+  assert.deepEqual(sizes, [256, 1]);
+  assert.equal(rows[0].time, '2026-03-01 10:00:00');
+  assert.equal(severity, 'warn');
+  assert.equal(element('btn-olt-state-time').disabled, false);
+});
+
+test('OLT selection clears rows of the previous station', () => {
+  const {context: ui, element} = diagnostics();
+  element('d-olt').value = 'new';
+  ui.oltState.olt = 'previous';
+  ui.oltState.states = [{idx:'1/1/1:1', phase:'LOS'}];
+  element('d-olt-state-tbody').innerHTML = '<tr><td>previous</td></tr>';
+  ui._syncOltTools();
+  assert.equal(element('d-olt-state-tbody').innerHTML, '');
+  assert.equal(ui.oltState.states.length, 0);
 });

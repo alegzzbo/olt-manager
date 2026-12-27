@@ -214,16 +214,58 @@ class AppSecurityTests(unittest.TestCase):
     def test_last_admin_cannot_be_demoted_or_deleted(self):
         users = {'admin': {**self.USERS['bob'], 'role': 'admin'},
                  'root2': {**self.USERS['bob'], 'role': 'admin'}}
-        saved = []
-        with patch('auth.load_users', side_effect=lambda: {k: dict(v) for k, v in users.items()}), \
-             patch('auth.save_users', side_effect=saved.append), \
-             patch('auth.audit', create=True):
+        with patch('auth.load_users', return_value=users), \
+             patch('auth.update_user') as update:
             self.login(username='admin', password='secret123')
             post = lambda **b: self.client.post('/api/auth/users', json=b, headers=self.XHR)
             self.assertEqual(post(action='delete', username='admin').status_code, 400)   # admin
             self.assertEqual(post(action='delete', username='root2').status_code, 200)   # есть второй
+            update.assert_called_once_with('delete', 'root2', role='user', password='')
             users.pop('root2')
             self.assertEqual(post(action='change_role', username='admin', role='user').status_code, 400)
+
+
+class UserTransactionTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch('db.DB_PATH', os.path.join(directory, 'users.db')))
+        self.enterContext(patch('db.get_db', side_effect=db._connect_sqlite))
+        db._invalidate_users_cache()
+        self.addCleanup(db._invalidate_users_cache)
+        with db.db_conn() as conn:
+            conn.executescript(db._SCHEMA_SQLITE)
+
+    def test_parallel_adds_and_targeted_updates_preserve_other_fields(self):
+        from concurrent.futures import ThreadPoolExecutor
+        barrier = threading.Barrier(2)
+
+        def add(name):
+            barrier.wait(timeout=5)
+            db.update_user('add', name, role='user', password='hash')
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(add, ['a', 'b']))
+        self.assertEqual(set(db.load_users()), {'a', 'b'})
+        with self.assertRaises(ValueError):
+            db.update_user('add', 'a', role='admin', password='other')
+        db.set_user_pref('a', 'theme', 'light')
+        db.update_user('change_role', 'a', role='installer', password='')
+        db.update_user('change_password', 'b', role='user', password='new')
+        a = db.load_users(username='a')
+        self.assertEqual(set(a), {'a'})
+        self.assertEqual(a['a']['prefs']['theme'], 'light')
+        self.assertEqual(a['a']['role'], 'installer')
+        self.assertEqual(db.load_users(username='b')['b']['password'], 'new')
+        db.update_user('delete', 'a', role='user', password='')
+        self.assertIsNone(db.load_users(username='a')['a'])
+
+    def test_last_admin_is_checked_inside_transaction(self):
+        db.update_user('add', 'root', role='admin', password='hash')
+        for action in ('change_role', 'delete'):
+            with self.assertRaises(ValueError):
+                db.update_user(action, 'root', role='user', password='')
+        self.assertEqual(db.load_users()['root']['role'], 'admin')
 
 
 class SessionTimeoutTests(unittest.TestCase):

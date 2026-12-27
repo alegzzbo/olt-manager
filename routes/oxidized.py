@@ -344,8 +344,7 @@ def _run_manual_sync(url: str, models: set, force: bool):
         details.append({'olt': name, 'onus': cnt, 'ip': olt_ip})
 
     log.info(f'Oxidized sync done: updated={updated} skipped={skipped} errors={errors}')
-    # Как и фоновая синхронизация: имена/IP/новые OLT в настройках.
-    _sync_olts_from_nodes(nodes, models, settings)
+    # Manual refresh updates the config cache only. Inventory changes belong to auto-sync.
     return jsonify({
         'ok': True,
         'updated': updated, 'skipped': skipped, 'errors': errors,

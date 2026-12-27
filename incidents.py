@@ -1697,43 +1697,35 @@ def _incident_order(archive: bool, sort: str, order: str) -> str:
     return ', '.join(parts)
 
 
-def _login_filter(c, login):
-    """Partial search by login, MAC, ONU or port (case-insensitive).
-    MAC is matched ignoring separators (:, -, .) in both stored value and query."""
-    # Escape LIKE wildcards in user input
-    escaped = login.replace('%', r'\%').replace('_', r'\_')
-    like_pattern = f'%{escaped}%'
-    # Normalized MAC pattern: remove non-hex chars from user input
-    mac_clean = re.sub(r'[^0-9a-fA-F]', '', login)
-    mac_like = f'%{mac_clean}%' if mac_clean else like_pattern
+def _login_filter(c, login, subscriber=''):
+    """Keep exact RADIUS lookup separate from the UI's literal substring search."""
+    maria = db_type() == 'mariadb'
+    if login:
+        if maria:
+            return 'login = ? AND BINARY LOWER(login) = BINARY LOWER(?)', (login, login)
+        if login.isascii():
+            return 'login = ? COLLATE NOCASE', (login,)
+        c.create_function('inc_lower', 1, str.lower)
+        return 'inc_lower(login) = ?', (login.lower(),)
 
-    if db_type() == 'mariadb':
-        # Compare folded bytes too: the default collation can ignore accents.
-        # Normalize stored MAC: REPLACE(REPLACE(REPLACE(LOWER(mac),':',''),'-',''),'.','')
-        norm_mac = 'REPLACE(REPLACE(REPLACE(LOWER(mac),":",""),"-",""),".","")'
-        return (f'(LOWER(login) LIKE LOWER(?) ESCAPE "\\" '
-                f'OR {norm_mac} LIKE LOWER(?) ESCAPE "\\" '
-                f'OR LOWER(onu) LIKE LOWER(?) ESCAPE "\\" '
-                f'OR LOWER(port) LIKE LOWER(?) ESCAPE "\\")',
-                (like_pattern, mac_like, like_pattern, like_pattern))
-    if login.isascii():
-        norm_mac = 'REPLACE(REPLACE(REPLACE(LOWER(mac),":",""),"-",""),".","")'
-        return (f'(login LIKE ? COLLATE NOCASE '
-                f'OR {norm_mac} LIKE ? COLLATE NOCASE '
-                f'OR onu LIKE ? COLLATE NOCASE '
-                f'OR port LIKE ? COLLATE NOCASE)',
-                (like_pattern, mac_like, like_pattern, like_pattern))
-    c.create_function('inc_lower', 1, str.lower)
-    norm_mac = 'REPLACE(REPLACE(REPLACE(inc_lower(mac),":",""),"-",""),".","")'
-    return (f'(inc_lower(login) LIKE ? '
-            f'OR {norm_mac} LIKE ? '
-            f'OR inc_lower(onu) LIKE ? '
-            f'OR inc_lower(port) LIKE ?)',
-            (like_pattern, mac_like, like_pattern, like_pattern))
+    lower = 'LOWER' if maria else 'inc_lower'
+    if not maria:
+        c.create_function('inc_lower', 1, str.lower)
+    fields = ['login', 'onu', 'port']
+    predicates = [f'INSTR({lower}({field}), ?) > 0' for field in fields]
+    values = [subscriber.lower()] * len(fields)
+    # Only normalize a plausible MAC fragment, never strip letters from a login.
+    if re.fullmatch(r'[0-9a-fA-F]+(?:[.:-][0-9a-fA-F]+)*', subscriber):
+        fragment = re.sub(r'[.:-]', '', subscriber).lower()
+        if 2 <= len(fragment) <= 12:
+            mac = "REPLACE(REPLACE(REPLACE(LOWER(mac), ':', ''), '-', ''), '.', '')"
+            predicates.append(f'INSTR({mac}, ?) > 0')
+            values.append(fragment)
+    return '(' + ' OR '.join(predicates) + ')', tuple(values)
 
 
 def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', date_to='',
-                  sort='', order='desc', by_closure=False, search='', login='') -> dict:
+                  sort='', order='desc', by_closure=False, search='', login='', subscriber='') -> dict:
     ordering = _incident_order(archive, sort, order)
     date_field = 'closed_at' if archive and by_closure else 'started_at'
     where = 'status NOT IN (?,?,?)' if archive else 'status IN (?,?) AND parent_id=0'
@@ -1763,10 +1755,10 @@ def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', 
         if db_type() != 'mariadb' and (search or sort in ('title', 'close_reason')):
             # SQLite's built-in LOWER only handles ASCII.
             c.create_function('inc_lower', 1, str.lower)
-        login = login.strip()
+        login, subscriber = login.strip(), subscriber.strip()
         prefix, source, columns = '', 'incidents', 'incidents.*'
-        if login:
-            predicate, values = _login_filter(c, login)
+        if login or subscriber:
+            predicate, values = _login_filter(c, login, subscriber)
             # Walk from matching sessions to their parents before pagination.
             # A pending Stop takes priority when OLT and port alerts overlap.
             prefix = f'''WITH RECURSIVE hits(iid, restored) AS (
@@ -1803,7 +1795,8 @@ def _descendants(c, iid: int) -> list[int]:
     return out
 
 
-def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '') -> dict | None:
+def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
+                 subscriber: str = '') -> dict | None:
     with db_conn() as c:
         r = fetchone(c, 'SELECT * FROM incidents WHERE id=?', (inc_id,))
         if not r:
@@ -1816,9 +1809,9 @@ def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '') -> dict
         # Pick an unresolved row first for duplicate keys, before paging.
         session_filter = 'AND recovered=0' if pending_page else ''
         session_args = tuple(ids)
-        login = login.strip()
-        if login:
-            predicate, values = _login_filter(c, login)
+        login, subscriber = login.strip(), subscriber.strip()
+        if login or subscriber:
+            predicate, values = _login_filter(c, login, subscriber)
             session_filter += ' AND ' + predicate
             session_args += values
         grouped = (f'SELECT COALESCE(MIN(CASE WHEN recovered=0 THEN id END), MIN(id)) AS sid '
@@ -1834,8 +1827,8 @@ def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '') -> dict
                            f'WHERE incident_id IN ({ph}) ORDER BY ts DESC LIMIT 300', tuple(ids))
         kids = fetchall(c, 'SELECT * FROM incidents WHERE parent_id=? ORDER BY id', (inc_id,))
     d = _row(r)
-    if login:
-        d['session_login'] = login
+    if login or subscriber:
+        d['session_login'] = login or subscriber
     if pending_page:
         d.update(pending_page=pending_page, pending_total=count, pending_per_page=limit)
     d.update(alerts=alerts, sessions=sessions, logs=logs, children=[_row(k) for k in kids])

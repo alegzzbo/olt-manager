@@ -698,6 +698,11 @@ class CrashRestartAcceptanceTests(unittest.TestCase):
         )
         self.assertEqual([row[0] for row in redis.acked], ["xack", "xdel"])
 
+    def test_flask_unit_does_not_require_connection_service_runtime_directory(self):
+        unit = (ROOT / "deploy" / "olt-man.service.example").read_text(encoding="utf-8")
+        self.assertIn("ReadWritePaths=/opt/olt-man\n", unit)
+        self.assertNotIn("/run/olt-connection", unit)
+
     def test_connection_service_systemd_policy_supports_restart_and_drain(self):
         unit = (ROOT / "deploy" / "olt-connection.service.example").read_text(encoding="utf-8")
         self.assertIn("ExecStart=/opt/olt-man/venv/bin/python -m olt_connection_service", unit)

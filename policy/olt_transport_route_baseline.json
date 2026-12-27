@@ -374,6 +374,14 @@
     {
       "path": "routes/diag.py",
       "scope": "port_delete_onu",
+      "category": "snmp_transport_or_helper",
+      "symbol": "snmp.deleted_sn_note",
+      "ordinal": 1,
+      "line_at_baseline": 332
+    },
+    {
+      "path": "routes/diag.py",
+      "scope": "port_delete_onu",
       "category": "olt_write",
       "symbol": "olt_driver.olt_run_write",
       "ordinal": 1,
@@ -650,30 +658,6 @@
       "symbol": "snmp_first.community_of",
       "ordinal": 1,
       "line_at_baseline": 1229
-    },
-    {
-      "path": "routes/diag.py",
-      "scope": "olt_state_time",
-      "category": "snmp_transport_or_helper",
-      "symbol": "snmp.detect_platform_sync",
-      "ordinal": 1,
-      "line_at_baseline": 1234
-    },
-    {
-      "path": "routes/diag.py",
-      "scope": "olt_state_time",
-      "category": "snmp_transport_or_helper",
-      "symbol": "snmp.get_olt_offline_info_snmp_sync",
-      "ordinal": 1,
-      "line_at_baseline": 1235
-    },
-    {
-      "path": "routes/diag.py",
-      "scope": "olt_state_time",
-      "category": "snmp_transport_or_helper",
-      "symbol": "snmp._decode_port_ifindex",
-      "ordinal": 1,
-      "line_at_baseline": 1236
     },
     {
       "path": "routes/diag.py",

@@ -1,6 +1,8 @@
 """Shared ONU selection for live and Oxidized copy-source reads."""
 from __future__ import annotations
 
+import re
+
 NO_STATE_WARNING = "Нет данных о состоянии ONU. По фильтру not_working ничего не выбрано."
 # Match OFFLINE_PHASES in static/js/main.js. Keep the legacy not_working API value.
 _OFFLINE_PHASES = frozenset({
@@ -44,3 +46,14 @@ def select_onu_ids(phase_filter: str, sn_ids, pairs) -> tuple[set[str], str]:
     if unknown:
         return selected, f"Пропущено ONU с неопределённым состоянием: {len(unknown)}."
     return selected, ""
+
+
+def select_port_onus(phase_filter, sn_map, states, state_raw=""):
+    """Keep the original phases, including duplicate observations, for selection."""
+    if states:
+        pairs = [(str(row["idx"]).rsplit(":", 1)[-1], row.get("phase"))
+                 for row in states if isinstance(row, dict) and row.get("idx")]
+    else:
+        pairs = re.findall(r"^[ \t]*\d+/\d+/\d+:(\d+)[ \t]+\S+[ \t]+\S+[ \t]+(\S+)",
+                           state_raw, re.MULTILINE)
+    return select_onu_ids(phase_filter, sn_map, pairs)

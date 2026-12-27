@@ -27,6 +27,7 @@
 sh scripts/check_olt_transport_policy.sh
 venv/bin/python -B -m unittest discover -s tests -v
 node --check static/js/main.js
+node --test tests/test_diag_ui.js tests/test_state_time.js
 git diff --check
 ```
 
@@ -35,10 +36,11 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install flask flask-socketio telnetlib3 cryptography requests
 .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
 node --check static/js/main.js
+node --test tests/test_diag_ui.js tests/test_state_time.js
 git diff --check
 ```
 
-При отсутствии `config.py` тесты загружают пример конфигурации. `tests/test_mac_snmp.py` — отдельная ручная проверка с сетевым доступом к OLT. Автоматические тесты можно запускать без доступа к устройствам.
+Автоматические тесты загружают пример конфигурации и используют временную БД. `tests/test_mac_snmp.py` — отдельная ручная проверка с сетевым доступом к OLT. Автоматические тесты можно запускать без доступа к устройствам.
 
 При правках переноса проверьте команды для C320 и C620, включая режим `untagged` и секцию `vport`. При правках импорта проверьте загрузку с UTF-8 BOM, сохранение номера дома и повтор после ошибки. API проверяйте через Flask test client и заглушки опроса. При правках маршрутов, транспорта или RPC обязательно прогоняйте [scripts/check_olt_transport_policy.sh](scripts/check_olt_transport_policy.sh).
 
