@@ -20,6 +20,7 @@ auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
 DEFAULT_SESSION_MINUTES = 24 * 60
 MAX_SESSION_MINUTES = 30 * DEFAULT_SESSION_MINUTES
 SESSION_MODES = ('idle', 'absolute')
+ALLOWED_THEMES = ('dark', 'marine', 'light', 'amber', 'paper', 'graphite')
 
 
 def session_policy():
@@ -410,7 +411,7 @@ def prefs_set():
     allowed = {'theme'}
     if key not in allowed:
         return jsonify({'error': f'Unknown pref key: {key}'}), 400
-    if key == 'theme' and (not isinstance(val, str) or val not in ('dark', 'marine', 'light', 'amber')):
+    if key == 'theme' and (not isinstance(val, str) or val not in ALLOWED_THEMES):
         return jsonify({'error': 'Invalid theme value'}), 400
     set_user_pref(session['user'], key, val)
     return jsonify({'ok': True})

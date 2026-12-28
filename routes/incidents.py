@@ -50,7 +50,14 @@ def list_():
                 raise ValueError()
         if start and end and start > end:
             raise ValueError()
-    except ValueError:
+        offsets = {key: int(request.args[key]) for key in ('from_offset', 'to_offset') if key in request.args}
+        if any(abs(value) > 14 * 60 for value in offsets.values()):
+            raise ValueError()
+        if start and 'from_offset' in offsets:
+            inc._date_bound(start, '00:00:00', offsets['from_offset'])
+        if end and 'to_offset' in offsets:
+            inc._date_bound(end, '23:59:59', offsets['to_offset'])
+    except (ValueError, OverflowError, OSError):
         return jsonify({'error': 'Некорректный диапазон дат'}), 400
     try:
         page = max(1, int(request.args.get('page', 1)))
@@ -64,6 +71,7 @@ def list_():
             login=request.args.get('login', ''), subscriber=request.args.get('subscriber', ''),
             sort=request.args.get('sort', ''), order=request.args.get('order', 'desc'),
             by_closure=request.args.get('date_field') == 'closed_at',
+            **offsets,
         )
     except inc.IncidentSortError as exc:
         return jsonify({'error': str(exc)}), 400
@@ -73,12 +81,23 @@ def list_():
 @incidents_bp.get('/api/incidents/<int:iid>')
 @login_required
 def get_(iid):
+    state = request.args.get('session_state', 'all')
+    if state not in inc.SESSION_STATES or ('pending_page' in request.args and state not in ('all', 'pending')):
+        return jsonify({'error': 'Некорректный фильтр абонентов'}), 400
     try:
         page = max(1, int(request.args['pending_page'])) if 'pending_page' in request.args else 0
+        session_page = max(1, int(request.args.get('session_page', 1)))
+        per_page = int(request.args['session_per_page']) if 'session_per_page' in request.args else None
+        offset = int(request.args['session_offset']) if 'session_offset' in request.args else None
+        if offset is not None and abs(offset) > 14 * 60:
+            return jsonify({'error': 'Некорректное смещение времени'}), 400
     except ValueError:
-        return jsonify({'error': 'Некорректная страница абонентов'}), 400
+        return jsonify({'error': 'Некорректный номер или размер страницы абонентов'}), 400
     d = inc.get_incident(iid, pending_page=page, login=request.args.get('login', ''),
-                         subscriber=request.args.get('subscriber', ''))
+                         subscriber=request.args.get('subscriber', ''),
+                         session_state=state, session_page=session_page, session_per_page=per_page,
+                         session_search=request.args.get('session_search', ''),
+                         session_port=request.args.get('session_port', ''), session_offset=offset)
     return (jsonify(d), 200) if d else (jsonify({'error': 'Не найдено'}), 404)
 
 
@@ -101,5 +120,8 @@ def close_(iid):
 @incidents_bp.post('/api/incidents/<int:iid>/refresh')
 @login_required
 def refresh_(iid):
-    return (jsonify({'ok': True}), 200) if inc.refresh_incident(iid) else (
-        jsonify({'error': 'Авария не найдена или закрыта'}), 404)
+    try:
+        found = inc.refresh_incident(iid)
+    except inc.IncidentRefreshError as exc:
+        return jsonify({'error': str(exc)}), 409
+    return (jsonify({'ok': True}), 200) if found else (jsonify({'error': 'Авария не найдена'}), 404)

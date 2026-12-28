@@ -32,6 +32,95 @@ function diagnostics(html = template) {
   return {context, element};
 }
 
+test('incident Stop offsets render defaults, preserve zero and reject invalid minutes', () => {
+  const view = diagnostics();
+  view.context._incCfgRender({});
+  const html = view.element('cfg-inc-body').innerHTML;
+  assert.match(html, /id="inc-c-stop_before_min" value="2"/);
+  assert.match(html, /id="inc-c-stop_after_min" value="5"/);
+  const {context: ui, element} = diagnostics(html);
+  ui.toast = () => {};
+  const settings = {};
+  element('inc-c-stop_before_min').value = '0';
+  for(const value of ['', '-1', '3.5', '1441']){
+    element('inc-c-stop_after_min').value = value;
+    assert.equal(ui._incCfgCollect(settings), false);
+  }
+  element('inc-c-stop_after_min').value = '7';
+  assert.equal(ui._incCfgCollect(settings), true);
+  assert.equal(settings.incidents.stop_before_min, 0);
+  assert.equal(settings.incidents.stop_after_min, 7);
+  view.context._incCfgRender(settings);
+  assert.match(view.element('cfg-inc-body').innerHTML, /id="inc-c-stop_before_min" value="0"/);
+});
+
+test('incident timestamps use browser time, preserve UTC and measure elapsed time across offset changes', () => {
+  const {context: ui} = diagnostics();
+  const row = {stopped_at:'2026-12-28 00:00:00', stopped_at_utc:'2026-12-28T10:03:25Z', recovered:0};
+  const d = new Date(row.stopped_at_utc);
+  const pad = n => String(n).padStart(2, '0');
+  const local = `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:25`;
+  assert.equal(ui._incTime(row,'stopped_at'), local);
+  assert.match(ui._incTimeHtml(row,'stopped_at'), /UTC · 2026-12-28T10:03:25Z/);
+  ui.incident = {sessions:[row]};
+  vm.runInContext('_incCurr = incident', ui);
+  let copied;
+  ui.cpText = text => { copied = text; };
+  ui.incCopySession(0);
+  assert.ok(copied.includes('Отключение: '+local));
+  assert.equal(ui._incOutageDuration({recovered:1, stopped_at:'2026-10-25 02:56:30', started_at:'2026-10-25 02:05:00',
+    stopped_at_utc:'2026-10-25T00:56:30Z', started_at_utc:'2026-10-25T01:05:00Z'}), '00:08:30');
+});
+
+test('incident recovery shows separate ratios and filters for ONU and RADIUS', async () => {
+  const {context: ui, element} = diagnostics('<div id="inc-sess-tables"></div><input id="inc-sess-filter"><select id="inc-sess-port"></select>');
+  ui.incident = {
+    id:819, sessions_total:194, sessions_restored:193, onu_recovered:192, sessions_recovered:191,
+    session_counts:{all:194, none:1, onu_only:2, start_only:1, both:190, pending:3, mixed:0},
+    session_state:'start_only', session_page:1, session_login:'user', session_per_page:10,
+    session_ports:['gpon-olt_1/1/1', 'gpon-olt_1/1/2'], affected_ports:[],
+    sessions:[{login:'user2', recovered:1, onu_up:0}],
+  };
+  const summary = ui._incRecovery(ui.incident);
+  assert.match(summary, /193\/194 \(99%\)/);
+  assert.match(summary, /Подъём ONU: 192\/194 \(98%\)/);
+  assert.match(summary, /RADIUS Start: 191\/194 \(98%\)/);
+  const filters = ui._incSessionFilters(ui.incident);
+  assert.match(filters, /aria-pressed="true"\s+onclick="incSessionPage\(1,'start_only'\)">Только Start <b>1/);
+  assert.match(filters, /Без Start <b>3/);
+  assert.doesNotMatch(filters, /Разные подтверждения/);
+  const card = ui._incCardHtml(ui.incident);
+  for(const status of ['closed','recovered']){
+    const archive = ui._incCardHtml({...ui.incident, status});
+    assert.match(archive, /incRefresh\(819\)/);
+    assert.doesNotMatch(archive, /incClose\(819\)/);
+  }
+  assert.doesNotMatch(card, /193\/194|Подъём ONU: 192/);
+  assert.ok(card.indexOf('inc-sess-groups') < card.indexOf('inc-sess-tables'));
+  assert.match(card, /Все порты/);
+  assert.match(card, /1–1 из 1/);
+  const empty = ui._incCardHtml({...ui.incident, session_counts:{all:0,start_only:0}, session_search:'abc', sessions:[]});
+  assert.match(empty, /Нет совпадений/);
+  assert.match(empty, /value="abc"/);
+  assert.match(empty, /Сбросить/);
+  vm.runInContext('_incCurr = incident', ui);
+  element('inc-sess-filter').value = 'user2';
+  element('inc-sess-port').value = 'gpon-olt_1/1/2';
+  ui._incRenderSessions();
+  const rows = element('inc-sess-tables').innerHTML;
+  assert.match(rows, /Только Start/);
+  assert.doesNotMatch(rows, /user1/);
+  assert.match(rows, /incCopySession\(0\)/);
+  ui.URLSearchParams = URLSearchParams;
+  ui._incMountCard = () => {};
+  let url;
+  ui.api = async (method, path) => { url = path; return ui.incident; };
+  await ui.incSessionPage(2);
+  assert.equal(url, '/incidents/819?session_per_page=10&session_search=user2&session_port=gpon-olt_1%2F1%2F2&session_state=start_only&session_page=2&subscriber=user');
+  await ui.incSessionPage(1, 'all', null, true);
+  assert.equal(url, '/incidents/819?session_per_page=10&subscriber=user');
+});
+
 test('BRAS places outer VLAN after Interface and leaves a dash when unavailable', () => {
   const {context: ui, element} = diagnostics();
   const header = template.match(/<table id="bras-tbl">([\s\S]*?)<\/thead>/)[1];
@@ -368,4 +457,93 @@ test('OLT selection clears rows of the previous station', () => {
   ui._syncOltTools();
   assert.equal(element('d-olt-state-tbody').innerHTML, '');
   assert.equal(ui.oltState.states.length, 0);
+});
+
+function themeHarness(initial = 'dark') {
+  const attrs = {};
+  const listeners = new Map();
+  const store = new Map(initial ? [['theme', initial]] : []);
+  const writes = [];
+  const toasts = [];
+  const meta = {content: 'light dark'};
+  const sel = {tagName: 'SELECT', value: initial || 'dark'};
+  const context = vm.createContext({
+    window: {
+      addEventListener(type, fn) {
+        if(!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+    },
+    setInterval() {},
+    fetch: async () => ({ok: false, status: 500, headers: {get: () => 'application/json'}, json: async () => ({})}),
+    localStorage: {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, v); writes.push([k, v]); },
+    },
+    document: {
+      getElementById: id => (id === 'btn-theme' ? sel : null),
+      addEventListener() {},
+      querySelector: s => (s.includes('color-scheme') ? meta : null),
+      documentElement: {setAttribute: (k, v) => { attrs[k] = v; }},
+    },
+  });
+  vm.runInContext(script + '\nthis.state = S;', context);
+  context.toast = (msg, kind) => toasts.push({msg, kind});
+  const emitStorage = event => {
+    for(const fn of listeners.get('storage') || []) fn(event);
+  };
+  return {ui: context, attrs, store, writes, toasts, meta, sel, emitStorage};
+}
+
+test('paper theme ignores immediate stale-tab dark bounce-back storage event', () => {
+  const h = themeHarness('dark');
+  h.ui.fetch = async () => ({ok: true, headers: {get: () => 'application/json'}, json: async () => ({ok: true})});
+  h.ui.themeSelect('paper');
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.equal(h.sel.value, 'paper');
+  assert.equal(h.meta.content, 'light');
+  assert.deepEqual(h.writes, [['theme', 'paper']]);
+
+  h.emitStorage({key: 'theme', oldValue: 'paper', newValue: 'dark'});
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.equal(h.sel.value, 'paper');
+  assert.equal(h.meta.content, 'light');
+  assert.equal(h.ui.state.theme, 'paper');
+  assert.deepEqual(h.writes, [['theme', 'paper']]);
+});
+
+test('storage listener ignores unknown themes and applies valid themes without writing back', () => {
+  const h = themeHarness('paper');
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.deepEqual(h.writes, []);
+
+  h.emitStorage({key: 'theme', oldValue: 'paper', newValue: 'future-theme'});
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.equal(h.sel.value, 'paper');
+  assert.deepEqual(h.writes, []);
+
+  h.emitStorage({key: 'theme', oldValue: 'paper', newValue: 'marine'});
+  assert.equal(h.attrs['data-theme'], 'marine');
+  assert.equal(h.sel.value, 'marine');
+  assert.equal(h.meta.content, 'dark');
+  assert.deepEqual(h.writes, []);
+});
+
+test('slow themeLoad does not overwrite theme selected while /auth/prefs is in flight', async () => {
+  const h = themeHarness('dark');
+  let resolvePrefs;
+  h.ui.fetch = (url, opts = {}) => {
+    if(url === '/api/auth/prefs' && (!opts.method || opts.method === 'GET')) {
+      return new Promise(resolve => { resolvePrefs = resolve; });
+    }
+    return Promise.resolve({ok: true, headers: {get: () => 'application/json'}, json: async () => ({ok: true})});
+  };
+  const loadPromise = h.ui.themeLoad();
+  h.ui.themeSelect('paper');
+  resolvePrefs({ok: true, headers: {get: () => 'application/json'}, json: async () => ({theme: 'dark'})});
+  await loadPromise;
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.equal(h.sel.value, 'paper');
+  assert.equal(h.meta.content, 'light');
+  assert.equal(h.ui.state.theme, 'paper');
 });
