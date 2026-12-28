@@ -11,6 +11,7 @@ _RE_ONU = re.compile(r'gpon-onu_(\d+/\d+/\d+):(\d+)')
 _RE_PORT_PATH = re.compile(r'(\d+/\d+/\d+)')
 _RE_FRAC = re.compile(r'(\.\d{1,6})\d*(Z|[+-]\d\d:\d\d)$')
 _FMT = '%Y-%m-%d %H:%M:%S'
+_QUERY_LIMIT = 5000
 
 
 def to_utc_iso(local_str: str) -> str:
@@ -55,7 +56,7 @@ def enabled(cfg: dict) -> bool:
     return url.startswith(('http://', 'https://'))
 
 
-def run_query(cfg: dict, query: str, start: str, end: str, limit: int = 5000) -> list[dict]:
+def run_query(cfg: dict, query: str, start: str, end: str, limit: int = _QUERY_LIMIT) -> list[dict]:
     import requests
     from urlguard import validate_url
     url = (cfg.get('vlogs_url') or '').strip().rstrip('/')
@@ -75,10 +76,10 @@ def run_query(cfg: dict, query: str, start: str, end: str, limit: int = 5000) ->
     out = []
     for line in r.text.splitlines():
         if line.strip():
-            try:
-                out.append(json.loads(line))
-            except ValueError:
-                pass
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError('Некорректная запись VictoriaLogs')
+            out.append(row)
     return out
 
 
@@ -187,15 +188,36 @@ def parse_session(cfg: dict, rec: dict, *, event_time: datetime.datetime | None 
     }
 
 
+def _radius_records(cfg: dict, query: str, start: str, end: str):
+    """Split saturated intervals before using the result to replace stored sessions."""
+    records = run_query(cfg, query, start, end)
+    if len(records) < _QUERY_LIMIT:
+        yield from records
+        return
+    left = datetime.datetime.strptime(start, _FMT)
+    right = datetime.datetime.strptime(end, _FMT)
+    seconds = int((right - left).total_seconds())
+    if seconds < 2:
+        raise ValueError('Достигнут лимит VictoriaLogs за одну секунду')
+    mid = (left + datetime.timedelta(seconds=seconds // 2)).strftime(_FMT)
+    # A boundary event may be returned twice. Reconciliation is by key and timestamp.
+    yield from _radius_records(cfg, query, start, mid)
+    yield from _radius_records(cfg, query, mid, end)
+
+
 def fetch_sessions(cfg: dict, names: list[str], port: str, kind: str,
-                   start: str, end: str, iface: bool = False, *, all_events: bool = False) -> list[dict]:
+                   start: str, end: str, iface: bool = False, *, all_events: bool = False,
+                   complete: bool = False) -> list[dict]:
     """По умолчанию последнее событие на ключ. Для сверки нужны все события по времени."""
     val = cfg['vl_stop_value'] if kind == 'stop' else cfg['vl_start_value']
-    recs = run_query(cfg, radius_query(cfg, names, port, val, iface), start, end)
+    query = radius_query(cfg, names, port, val, iface)
+    recs = _radius_records(cfg, query, start, end)
     events = []
     for rec in recs:
         dt = _event_time(rec.get('_time'))
         if dt is None:
+            if complete:
+                raise ValueError('В записи RADIUS отсутствует корректное время')
             continue
         session = parse_session(cfg, rec, event_time=dt)
         if session:

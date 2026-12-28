@@ -36,6 +36,7 @@ RECOVERY_ONU = 'Восстановлено OLT Manager по RADIUS и состо
 RECOVERY_ONU_SNMP = 'Восстановлено OLT Manager по состоянию ONU (SNMP)'
 RECOVERY_ALERT = 'Восстановлено по алерту VictoriaLogs'
 _STOP_CATCHUP_SEC = 300
+_ARCHIVED = ('recovered', 'closed')
 _lock = threading.RLock()           # дополняется cluster_state.dist_lock при нескольких воркерах
 
 
@@ -293,7 +294,7 @@ DEFAULTS = {
     # общее
     'notify_health': 0,     # 1 — слать в Telegram/webhook падение/восстановление OLT и BRAS
     'notify_delay_sec': 15, 'enrich_throttle_sec': 120, 'recheck_sec': 120,
-    'enrich_before_min': 2, 'syslog_before_min': 10,
+    'syslog_before_min': 10,
     # VictoriaLogs (схема docs/victorialogs-guide.md; legacy Agent-Circuit-Id поддержан при пустом vl_f_node)
     'vlogs_url': '', 'vlogs_user': '', 'vlogs_password': '', 'vlogs_timeout': 20,
     'vl_radius_filter': 'log_source:radius_accounting circuit_node:*',
@@ -344,7 +345,7 @@ def cfg() -> dict:
         if d[k] > 1:                       # в UI вводят проценты
             d[k] /= 100
     for k in ('mass_min', 'window_min', 'notify_delay_sec', 'enrich_throttle_sec',
-              'recheck_sec', 'enrich_before_min', 'syslog_before_min',
+              'recheck_sec', 'syslog_before_min',
               'rca_window_min', 'rca_port_min', 'rca_olt_min'):
         d[k] = int(d[k])
     if isinstance(d['topology'], str):
@@ -867,7 +868,7 @@ def _olt_names(olt: str, ocfg: dict | None) -> list[str]:
     return list(dict.fromkeys(n for n in names if n))
 
 
-def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None:
+def enrich(iid: int, force: bool = False, allow_recovered: bool = False, *, load_stops: bool = True) -> None:
     """Доступность OLT, причины отключения (SNMP), Radius Stop-сессии и Syslog."""
     c = cfg()
     inc = _get(iid)
@@ -877,7 +878,7 @@ def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None
     if not force and inc['analyzed_at'] and inc['analyzed_at'] > _ago(c['enrich_throttle_sec']):
         return
     if inc['scope'] == 'switch':
-        return _enrich_switch(inc, c)
+        return _enrich_switch(inc, c, load_stops=load_stops)
     from olt_driver import get_olt_config
     from incident_vlogs import enabled
     olt = inc['olt']
@@ -892,7 +893,7 @@ def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None
     if inc['status'] == 'recovered' and already_enriched:
         if enabled(c):
             try:
-                term = _enrich_vlogs(inc, ocfg, c)
+                term = _enrich_vlogs(inc, ocfg, c, load_stops=load_stops)
                 term.pop('_dg', 0)
             except Exception as e:
                 err = f'VictoriaLogs: {e}'[:250]
@@ -940,7 +941,7 @@ def enrich(iid: int, force: bool = False, allow_recovered: bool = False) -> None
 
     if enabled(c):
         try:
-            term = _enrich_vlogs(inc, ocfg, c)
+            term = _enrich_vlogs(inc, ocfg, c, load_stops=load_stops)
             dg_syslog = term.pop('_dg', 0)
         except Exception as e:
             vlogs_error = f'VictoriaLogs: {e}'[:250]
@@ -1021,7 +1022,29 @@ def _sw_names(name: str) -> list[str]:
     return list(dict.fromkeys([name, *al]))
 
 
-def _enrich_switch(inc: dict, c: dict) -> None:
+def _radius_window(inc: dict) -> tuple[str, str, str, str]:
+    """Bounds for first Stop, last qualifying Stop, repeated Stops and Starts."""
+    origin = inc['started_at']
+    begin = _shift(origin, -120)
+    stop_end = start_end = _now()
+    if inc['status'] in _ARCHIVED:
+        closed = inc['closed_at']
+        if not closed or closed < origin:
+            raise ValueError('Некорректное время закрытия аварии')
+        stop_end = min(stop_end, closed)
+        start_end = min(start_end, _shift(closed, 1800))
+    return begin, min(_shift(origin, _STOP_CATCHUP_SEC), stop_end), stop_end, start_end
+
+
+def _initial_stops(inc: dict, c: dict, names: list[str]) -> None:
+    import incident_vlogs as vl
+    begin, end, _, _ = _radius_window(inc)
+    rows = vl.fetch_sessions(c, names, inc['port'], 'stop', begin, end,
+                             iface=inc['scope'] == 'switch', all_events=True)
+    _store_sessions(inc['id'], [s for s in rows if begin <= s['ts'] <= end])
+
+
+def _enrich_switch(inc: dict, c: dict, *, load_stops: bool = True) -> None:
     """Коммутатор (FTTH, нет в OLTman): доступность, Radius Stop-сессии, syslog."""
     import incident_vlogs as vl
     name, iid = inc['olt'], inc['id']
@@ -1035,8 +1058,8 @@ def _enrich_switch(inc: dict, c: dict) -> None:
             t0 = datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
             start = (t0 - datetime.timedelta(minutes=c['syslog_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
             end = _vlogs_window_end(inc, post_recovery_min=5)
-            _store_sessions(iid, vl.fetch_sessions(
-                c, _sw_names(name), inc['port'], 'stop', start, end, iface=True))
+            if load_stops:
+                _initial_stops(inc, c, _sw_names(name))
             logs = vl.fetch_syslog(c, hosts, start, end, 300)
             def _sw_tx(cn):
                 rows = fetchall(cn, 'SELECT cause, COUNT(*) AS n FROM incident_sessions '
@@ -1082,14 +1105,13 @@ def _sync_incident_logs(cn, iid: int, logs: list[dict]) -> None:
                     [(iid, ts, host, msg) for ts, host, msg in want])
 
 
-def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict) -> dict:
+def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict, *, load_stops: bool = True) -> dict:
     import incident_vlogs as vl
     names = _olt_names(inc['olt'], ocfg)
     t0 = datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
     end = _vlogs_window_end(inc, post_recovery_min=5)
-    start = (t0 - datetime.timedelta(minutes=c['enrich_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
-    sessions = vl.fetch_sessions(c, names, inc['port'], 'stop', start, end)
-    _store_sessions(inc['id'], sessions)
+    if load_stops:
+        _initial_stops(inc, c, names)
 
     hosts = names + ([ocfg['host']] if ocfg and ocfg.get('host') else [])
     s_start = (t0 - datetime.timedelta(minutes=c['syslog_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
@@ -1123,6 +1145,18 @@ def _advance_stops(cn, iid: int, latest: dict) -> bool:
     return bool(updates)
 
 
+def _insert_sessions(cn, iid: int, by_key: dict) -> None:
+    from db import executemany
+    if not by_key:
+        return
+    params = [(iid, key, s['login'][:128], s['mac'][:32], s['onu'][:64], s['port'][:64],
+               s['cause'][:64], s['ts'], s.get('sn', '')[:32]) for key, s in sorted(by_key.items())]
+    verb = 'INSERT IGNORE INTO' if db_type() == 'mariadb' else 'INSERT OR IGNORE INTO'
+    sql = (f'{verb} incident_sessions (incident_id,skey,login,mac,onu,port,cause,'
+           'stopped_at,sn) VALUES (?,?,?,?,?,?,?,?,?)')
+    executemany(cn, sql, params)
+
+
 def _store_sessions(iid: int, sessions: list[dict]) -> None:
     if not sessions:
         return
@@ -1131,14 +1165,9 @@ def _store_sessions(iid: int, sessions: list[dict]) -> None:
         key = s['skey'][:190]
         if key not in by_key or s['ts'] > by_key[key]['ts']:
             by_key[key] = s
-    params = [(iid, key, s['login'][:128], s['mac'][:32], s['onu'][:64], s['port'][:64],
-               s['cause'][:64], s['ts'], s.get('sn', '')[:32]) for key, s in sorted(by_key.items())]
-    verb = 'INSERT IGNORE INTO' if db_type() == 'mariadb' else 'INSERT OR IGNORE INTO'
-    sql = (f'{verb} incident_sessions (incident_id,skey,login,mac,onu,port,cause,'
-           'stopped_at,sn) VALUES (?,?,?,?,?,?,?,?,?)')
-    from db import executemany
+
     def _tx(cn):
-        executemany(cn, sql, params)
+        _insert_sessions(cn, iid, by_key)
         if _advance_stops(cn, iid, by_key):
             _save_totals(cn, iid)
     _run_tx(_tx)
@@ -1299,13 +1328,48 @@ def _shift(ts: str, sec: int) -> str:
     return (datetime.datetime.strptime(ts, fmt) + datetime.timedelta(seconds=sec)).strftime(fmt)
 
 
+def _same_line(row: dict, event: dict) -> bool:
+    if any(row.get(k) and event.get(k) and row[k] != event[k] for k in ('sn', 'port')):
+        return False
+    return not (row.get('onu', '').startswith('gpon-onu_') and event.get('onu', '').startswith('gpon-onu_')
+                and row['onu'] != event['onu'])
+
+
+def _radius_events(inc: dict, c: dict, ocfg: dict | None, *, complete: bool = False):
+    """Derive membership before reducing the events to a single outage per subscriber."""
+    import incident_vlogs as vl
+    begin, cutoff, stop_end, start_end = _radius_window(inc)
+    switch = inc['scope'] == 'switch'
+    names = _sw_names(inc['olt']) if switch else _olt_names(inc['olt'], ocfg)
+    options = dict(iface=switch, all_events=True, complete=complete)
+    stops = vl.fetch_sessions(c, names, inc['port'], 'stop', begin, stop_end, **options)
+    members, stopped_ids = {}, set()
+    has_history = False
+    for event in stops:
+        if not begin <= event['ts'] <= stop_end:
+            continue
+        has_history = True
+        key = event['skey'][:190]
+        if event['ts'] <= cutoff:
+            members[key] = event
+        if event.get('sid'):
+            stopped_ids.add((key, event['sid']))
+    latest = members.copy()
+    for event in stops:
+        key = event['skey'][:190]
+        if key in members and cutoff < event['ts'] <= stop_end and _same_line(members[key], event):
+            latest[key] = event
+    starts = {}
+    for event in vl.fetch_sessions(c, names, inc['port'], 'start', begin, start_end, **options):
+        if begin <= event['ts'] <= start_end:
+            starts.setdefault(event['skey'][:190], []).append(event)
+    return latest, starts, stopped_ids, has_history
+
+
 def _matching_start(row: dict, candidates: list[dict], stop: dict | None, stopped_ids: set) -> str:
     """Keep the Start on the same line. A delayed Stop may follow a different session's Start."""
     for event in reversed(candidates):
-        if any(row[k] and event.get(k) and row[k] != event[k] for k in ('sn', 'port')):
-            continue
-        if (row['onu'].startswith('gpon-onu_') and event.get('onu', '').startswith('gpon-onu_')
-                and row['onu'] != event['onu']):
+        if not _same_line(row, event):
             continue
         sid = event.get('sid')
         if sid and (row['skey'], sid) in stopped_ids:
@@ -1352,21 +1416,14 @@ def check_recovery(iid: int, allow_recovered: bool = False) -> None:
         ocfg = None if is_sw else get_olt_config(inc['olt'])
     except ValueError:
         ocfg = None
-    t0 = datetime.datetime.strptime(inc['started_at'], '%Y-%m-%d %H:%M:%S')
-    start = (t0 - datetime.timedelta(minutes=c['enrich_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
-    end = _vlogs_window_end(inc, post_recovery_min=30)
-    names = _sw_names(inc['olt']) if is_sw else _olt_names(inc['olt'], ocfg)
-    starts = {}
-    for event in vl.fetch_sessions(c, names, inc['port'], 'start', start, end, iface=is_sw, all_events=True):
-        starts.setdefault(event['skey'][:190], []).append(event)
-    # A subscriber can disconnect again after a confirmed Start. Recheck
-    # known keys even when there are no new subscribers to enrich.
-    stop_end = _vlogs_window_end(inc, post_recovery_min=5)
-    stops = vl.fetch_sessions(c, names, inc['port'], 'stop', start, stop_end, iface=is_sw, all_events=True)
-    latest = {s['skey'][:190]: s for s in stops}
-    stopped_ids = {(s['skey'][:190], s['sid']) for s in stops if s.get('sid')}
-    onu_changed = False if is_sw else _check_onu(iid, inc['olt'], ocfg)
+    latest, starts, stopped_ids, _ = _radius_events(inc, c, ocfg)
+    onu_changed = False if is_sw or inc['status'] in _ARCHIVED else _check_onu(iid, inc['olt'], ocfg)
     def _rec_tx(cn):
+        added = {}
+        if latest:
+            known = {r['skey'] for r in fetchall(cn, 'SELECT skey FROM incident_sessions WHERE incident_id=?', (iid,))}
+            added = {k: v for k, v in latest.items() if k not in known}
+            _insert_sessions(cn, iid, added)
         advanced = _advance_stops(cn, iid, latest) if latest else False
         rows = fetchall(cn, 'SELECT id,skey,stopped_at,sn,port,onu FROM incident_sessions '
                             'WHERE incident_id=? AND recovered=0 ORDER BY id', (iid,))
@@ -1380,7 +1437,7 @@ def check_recovery(iid: int, allow_recovered: bool = False) -> None:
             from db import executemany
             executemany(cn, 'UPDATE incident_sessions SET recovered=1, started_at=? '
                             'WHERE id=? AND stopped_at=? AND recovered=0', updates)
-        return _save_totals(cn, iid), advanced, bool(updates)
+        return _save_totals(cn, iid), advanced or bool(added), bool(updates)
     pct, advanced, new_starts = _run_tx(_rec_tx)
     changed = advanced or new_starts or onu_changed
     _apply_recovery_status(iid, pct, check_onus=True)
@@ -1996,22 +2053,115 @@ def close_incident(inc_id: int, user: str, reason: str = '') -> bool:
     return True
 
 
+class IncidentRefreshError(RuntimeError):
+    """Failure before committing a complete RADIUS snapshot."""
+
+
+def _replace_sessions(cn, inc, events):
+    from db import executemany
+    iid = inc['id']
+    latest, starts, stopped_ids, has_history = events
+    old = {r['skey']: r for r in fetchall(cn, 'SELECT * FROM incident_sessions WHERE incident_id=?', (iid,))}
+    if not has_history and old:
+        raise IncidentRefreshError(f'В VictoriaLogs нет истории Stop для аварии #{iid}. Данные не изменены.')
+    rows, causes = [], {}
+    for key, stop in sorted(latest.items()):
+        row = dict(stop, skey=key, stopped_at=stop['ts'])
+        ts = _matching_start(row, starts.get(key, []), stop, stopped_ids)
+        # A current SNMP poll cannot reconstruct an archived outage.
+        prev = old.get(key)
+        if (not prev or prev['stopped_at'] != stop['ts'] or not _same_line(prev, stop)
+                or prev['onu'] != stop['onu'] or prev['port'] != stop['port']):
+            prev = {}
+        elif prev['onu_up'] and (prev['onu_up_at'] < stop['ts']
+                                or (inc['closed_at'] and prev['onu_up_at'] > inc['closed_at'])):
+            prev = {}
+        cause = stop['cause'][:64]
+        if cause or inc['scope'] == 'switch':
+            causes[cause or '—'] = causes.get(cause or '—', 0) + 1
+        rows.append((iid, key, stop['login'][:128], stop['mac'][:32], stop['onu'][:64], stop['port'][:64],
+                     cause, stop['ts'], stop.get('sn', '')[:32], int(bool(ts)), ts,
+                     prev.get('onu_down', 0), prev.get('onu_up', 0), prev.get('onu_up_at', '')))
+    execute(cn, 'DELETE FROM incident_sessions WHERE incident_id=?', (iid,))
+    if rows:
+        executemany(cn, 'INSERT INTO incident_sessions (incident_id,skey,login,mac,onu,port,cause,stopped_at,'
+                        'sn,recovered,started_at,onu_down,onu_up,onu_up_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+    execute(cn, 'UPDATE incidents SET term_json=? WHERE id=?',
+            (json.dumps({'terminate': causes}, ensure_ascii=False), iid))
+
+
+def _refresh_snapshot(cn, iid, *, lock=False):
+    ids = _descendants(cn, iid)
+    ph = ','.join('?' * len(ids))
+    suffix = ' FOR UPDATE' if lock and db_type() == 'mariadb' else ''
+    nodes = fetchall(cn, f'SELECT id,parent_id,scope,olt,port,started_at,closed_at,status,last_signal_at '
+                         f'FROM incidents WHERE id IN ({ph}) ORDER BY id' + suffix, tuple(ids))
+    sessions = fetchall(cn, f'SELECT id,stopped_at,started_at,recovered,onu_down,onu_up,onu_up_at FROM incident_sessions '
+                            f'WHERE incident_id IN ({ph}) ORDER BY id' + suffix, tuple(ids))
+    return ids, {n['id']: n for n in nodes}, sessions
+
+
 def refresh_incident(inc_id: int) -> bool:
-    """Ручное «обновить»: обогащение + сверка Start (оператор из карточки)."""
-    inc = _get(inc_id)
-    if not inc or inc['status'] not in (*DEDUP, 'recovered'):
-        return False
+    """Read the entire tree first. Replace session rows and counts in one transaction."""
+    import incident_vlogs as vl
+    from olt_driver import get_olt_config
     with db_conn() as c:
-        kids = _descendants(c, inc_id)
-    for i in reversed(kids):
-        child = _get(i)
-        if not child:
-            continue
-        if child['status'] in DEDUP:
-            _safe(enrich)(i, True)
-            _safe(check_recovery)(i)
-        elif child['status'] == 'recovered':
-            if not child['sessions_total'] or not child['analyzed_at'] or child['olt_reach'] in ('', 'unknown_service'):
-                _safe(enrich)(i, True, allow_recovered=True)
-            _safe(check_recovery)(i, allow_recovered=True)
+        snapshot = _refresh_snapshot(c, inc_id)
+    ids, nodes, _ = snapshot
+    if inc_id not in nodes:
+        return False
+    settings = cfg()
+    if not vl.enabled(settings):
+        if nodes[inc_id]['status'] in _ARCHIVED:
+            raise IncidentRefreshError('Для пересчёта архива настройте VictoriaLogs. Данные не изменены.')
+        for iid in reversed(ids):
+            if nodes[iid]['status'] in DEDUP:
+                _safe(enrich)(iid, True)
+                _safe(check_recovery)(iid)
+        return True
+
+    events, configs = {}, {}
+    try:
+        for iid, node in nodes.items():
+            if node['scope'] == 'rca':
+                continue
+            try:
+                ocfg = None if node['scope'] == 'switch' else get_olt_config(node['olt'])
+            except ValueError:
+                ocfg = None
+            configs[iid] = ocfg
+            events[iid] = _radius_events(node, settings, ocfg, complete=True)
+    except Exception as exc:
+        log.warning('incident #%s: RADIUS refresh failed: %s', inc_id, exc)
+        raise IncidentRefreshError('Не удалось получить все события VictoriaLogs. Данные не изменены.') from exc
+
+    def _tx(cn):
+        if _refresh_snapshot(cn, inc_id, lock=True) != snapshot:
+            raise IncidentRefreshError('Данные аварии изменились во время сверки. Повторите обновление.')
+        for iid in reversed(ids):
+            if iid in events:
+                _replace_sessions(cn, nodes[iid], events[iid])
+            _save_totals(cn, iid)
+        parent = nodes[inc_id]['parent_id']
+        while parent:
+            _save_totals(cn, parent)
+            parent = fetchone(cn, 'SELECT parent_id FROM incidents WHERE id=?', (parent,))['parent_id']
+    _run_tx(_tx)
+
+    for iid in reversed(ids):
+        node = nodes[iid]
+        if node['status'] in DEDUP:
+            if node['scope'] == 'rca':
+                _rollup(iid)
+                continue
+            _safe(enrich)(iid, True, load_stops=False)
+            if configs[iid]:
+                _safe(_check_onu)(iid, node['olt'], configs[iid])
+            pct = _run_tx(lambda cn: _save_totals(cn, iid))
+            if pct < 0 and node['scope'] == 'switch' and _all_resolved(iid):
+                pct = 100
+            _apply_recovery_status(iid, pct, check_onus=True)
+            if node['parent_id']:
+                _rollup(node['parent_id'])
+        _emit_update(iid)
     return True

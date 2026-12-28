@@ -68,6 +68,11 @@ test('incident recovery shows separate ratios and filters for ONU and RADIUS', a
   assert.match(filters, /Без Start <b>3/);
   assert.doesNotMatch(filters, /Разные подтверждения/);
   const card = ui._incCardHtml(ui.incident);
+  for(const status of ['closed','recovered']){
+    const archive = ui._incCardHtml({...ui.incident, status});
+    assert.match(archive, /incRefresh\(819\)/);
+    assert.doesNotMatch(archive, /incClose\(819\)/);
+  }
   assert.doesNotMatch(card, /193\/194|Подъём ONU: 192/);
   assert.ok(card.indexOf('inc-sess-groups') < card.indexOf('inc-sess-tables'));
   assert.match(card, /Все порты/);

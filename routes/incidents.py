@@ -120,5 +120,8 @@ def close_(iid):
 @incidents_bp.post('/api/incidents/<int:iid>/refresh')
 @login_required
 def refresh_(iid):
-    return (jsonify({'ok': True}), 200) if inc.refresh_incident(iid) else (
-        jsonify({'error': 'Авария не найдена или закрыта'}), 404)
+    try:
+        found = inc.refresh_incident(iid)
+    except inc.IncidentRefreshError as exc:
+        return jsonify({'error': str(exc)}), 409
+    return (jsonify({'ok': True}), 200) if found else (jsonify({'error': 'Авария не найдена'}), 404)

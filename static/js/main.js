@@ -7655,7 +7655,7 @@ function _incCardHtml(i, search = i.session_search || ''){
     </div>
     <div style="margin-top:8px;display:flex;gap:8px">
       <button class="btn bg bsm" onclick="incDiag(${i.id})">🔍 Диагностика</button>
-      ${['active','partial','merged','recovered'].includes(i.status) ? `<button class="btn bg bsm" onclick="incRefresh(${i.id})">🔄 Обновить данные</button>` : ''}
+      ${['active','partial','merged','recovered','closed'].includes(i.status) ? `<button class="btn bg bsm" title="Пересчитать состав абонентов, Stop и Start по VictoriaLogs" onclick="incRefresh(${i.id})">🔄 Обновить данные</button>` : ''}
       ${['active','partial'].includes(i.status) ? `<button class="btn be bsm" onclick="incClose(${i.id})">Закрыть аварию</button>` : ''}
     </div>
     ${i.session_login ? `<div class="ct" style="margin-top:12px">Абонент · ${E(i.session_login)}
