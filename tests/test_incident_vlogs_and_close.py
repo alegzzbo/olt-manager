@@ -129,6 +129,62 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
             ids = vl.fetch_stop_ids(cfg, ['OLT1'], '', '2026-12-22 10:00:00', '2026-12-22 11:00:00')
         self.assertEqual(ids, {('u1', 'old')})
 
+    def test_latest_stop_replaces_prior_start_and_onu_evidence(self):
+        cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.invalid')
+        base = dict(radius_user='subscriber', circuit_port='1/1/5', circuit_llid='26', circuit_device_id='SN1')
+        first = dict(base, session_id='old', _time='2026-12-28T12:52:15+03:00')
+        second = dict(base, session_id='again', _time='2026-12-28T10:03:25.035319645Z', session_time='588')
+        starts = [dict(base, session_id='again', _time='2026-12-28T09:53:36Z')]
+        stops = [first]
+        def query(_cfg, q, *_args, **_kw):
+            return stops if '"status":="Stop"' in q else starts
+
+        with db_conn() as c:
+            iid = execute(c, "INSERT INTO incidents (dedup_key,olt,status,started_at,last_signal_at) "
+                             "VALUES ('test','OLT','partial',?,?)", (incidents._now(), incidents._now()))
+            execute(c, "INSERT INTO incident_sessions (incident_id,skey,login) VALUES (?,'other','other')", (iid,))
+        with patch('incidents.cfg', return_value=cfg), patch('incidents._emit_update'), \
+             patch('olt_driver.get_olt_config', return_value=None), patch('incident_vlogs.run_query', side_effect=query):
+            def subscriber():
+                return incidents.get_incident(iid, login='subscriber')['sessions'][0]
+            incidents._store_sessions(iid, [vl.parse_session(cfg, first)])
+            with db_conn() as c:
+                execute(c, "UPDATE incident_sessions SET onu_up=1,onu_up_at=?,onu_down=1 "
+                           "WHERE incident_id=? AND skey='subscriber'", (incidents._now(), iid))
+                incidents._save_totals(c, iid)
+            incidents.check_recovery(iid)
+            self.assertEqual(subscriber()['started_at_utc'], '2026-12-28T09:53:36Z')
+            stops.insert(0, second)
+            incidents.check_recovery(iid)
+            row = subscriber()
+            self.assertEqual(row['stopped_at_utc'], '2026-12-28T10:03:25Z')
+            self.assertEqual((row['recovered'], row['started_at'], row['onu_up'], row['onu_up_at']), (0, '', 0, ''))
+            self.assertEqual(incidents.get_incident(iid)['pending'], 2)
+            self.assertEqual(incidents.get_incident(iid)['status'], 'active')
+            by_time = incidents.get_incident(iid, session_search='2026-12-28 13:03:25', session_offset=180)
+            self.assertEqual([s['login'] for s in by_time['sessions']], ['subscriber'])
+            # A late response with older rows cannot roll the outage back.
+            incidents._store_sessions(iid, [vl.parse_session(cfg, first)])
+            self.assertEqual(subscriber()['stopped_at_utc'], '2026-12-28T10:03:25Z')
+            starts.extend([dict(base, session_id='again', _time='2026-12-28T10:04:00Z'),
+                           dict(base, session_id='other-line', circuit_llid='27', _time='2026-12-28T10:04:01Z')])
+            incidents.check_recovery(iid)
+            self.assertFalse(subscriber()['recovered'])
+            starts.append(dict(base, session_id='new', _time='2026-12-28T13:05:12+03:00'))
+            incidents.check_recovery(iid)
+            self.assertEqual(subscriber()['started_at_utc'], '2026-12-28T10:05:12Z')
+            latest = vl.fetch_sessions(cfg, ['OLT'], '', 'stop', '', '')
+            incidents._store_sessions(iid, latest)
+            self.assertEqual(latest[0]['sid'], 'again')
+            self.assertEqual(subscriber()['started_at_utc'], '2026-12-28T10:05:12Z')
+
+    def test_browser_date_boundaries_and_absolute_session_times(self):
+        self.assertEqual(vl.to_utc_iso(incidents._date_bound('2026-12-28', '00:00:00', 180)),
+                         '2026-12-27T21:00:00Z')
+        self.assertEqual(vl.to_utc_iso(incidents._date_bound('2026-12-28', '23:59:59', -300)),
+                         '2026-12-29T04:59:59Z')
+        self.assertEqual(vl.to_local('2026-12-28T13:03:25+03:00'), vl.to_local('2026-12-28T10:03:25Z'))
+
     def test_auto_enrichment_populates_logins_and_recovery_from_vlogs(self):
         cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.svc.ccs.ru', vlogs_user='oltman',
                    vlogs_password='pw', notify_delay_sec=0)

@@ -32,6 +32,24 @@ function diagnostics(html = template) {
   return {context, element};
 }
 
+test('incident timestamps use browser time, preserve UTC and measure elapsed time across offset changes', () => {
+  const {context: ui} = diagnostics();
+  const row = {stopped_at:'2026-12-28 00:00:00', stopped_at_utc:'2026-12-28T10:03:25Z', recovered:0};
+  const d = new Date(row.stopped_at_utc);
+  const pad = n => String(n).padStart(2, '0');
+  const local = `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:25`;
+  assert.equal(ui._incTime(row,'stopped_at'), local);
+  assert.match(ui._incTimeHtml(row,'stopped_at'), /UTC · 2026-12-28T10:03:25Z/);
+  ui.incident = {sessions:[row]};
+  vm.runInContext('_incCurr = incident', ui);
+  let copied;
+  ui.cpText = text => { copied = text; };
+  ui.incCopySession(0);
+  assert.ok(copied.includes('Отключение: '+local));
+  assert.equal(ui._incOutageDuration({recovered:1, stopped_at:'2026-10-25 02:56:30', started_at:'2026-10-25 02:05:00',
+    stopped_at_utc:'2026-10-25T00:56:30Z', started_at_utc:'2026-10-25T01:05:00Z'}), '00:08:30');
+});
+
 test('incident recovery shows separate ratios and filters for ONU and RADIUS', async () => {
   const {context: ui, element} = diagnostics('<div id="inc-sess-tables"></div><input id="inc-sess-filter"><select id="inc-sess-port"></select>');
   ui.incident = {

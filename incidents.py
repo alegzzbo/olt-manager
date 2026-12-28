@@ -1106,25 +1106,42 @@ def _enrich_vlogs(inc: dict, ocfg: dict | None, c: dict) -> dict:
     return {'terminate': term, '_dg': dg}
 
 
+def _advance_stops(cn, iid: int, latest: dict) -> bool:
+    """Move existing subscribers forward only. Evidence belongs to one outage."""
+    from db import executemany
+    rows = fetchall(cn, 'SELECT id,skey,stopped_at FROM incident_sessions WHERE incident_id=? ORDER BY id', (iid,))
+    updates = []
+    for row in rows:
+        s = latest.get(row['skey'])
+        if s and s['ts'] > row['stopped_at']:
+            updates.append((s['ts'], s['login'][:128], s['mac'][:32], s['onu'][:64],
+                            s['port'][:64], s['cause'][:64], s.get('sn', '')[:32], row['id'], s['ts']))
+    if updates:
+        executemany(cn, 'UPDATE incident_sessions SET stopped_at=?,login=?,mac=?,onu=?,port=?,cause=?,sn=?,'
+                        "recovered=0,started_at='',onu_down=0,onu_up=0,onu_up_at='' WHERE id=? AND stopped_at<?",
+                    updates)
+    return bool(updates)
+
+
 def _store_sessions(iid: int, sessions: list[dict]) -> None:
     if not sessions:
         return
-    by_key: dict[str, tuple] = {}
+    by_key = {}
     for s in sessions:
         key = s['skey'][:190]
-        if key not in by_key:
-            by_key[key] = (
-                iid, key, s['login'][:128], s['mac'][:32], s['onu'][:64],
-                s['port'][:64], s['cause'][:64], s['ts'], s.get('sn', '')[:32],
-            )
-    params = [by_key[k] for k in sorted(by_key)]
-    if not params:
-        return
+        if key not in by_key or s['ts'] > by_key[key]['ts']:
+            by_key[key] = s
+    params = [(iid, key, s['login'][:128], s['mac'][:32], s['onu'][:64], s['port'][:64],
+               s['cause'][:64], s['ts'], s.get('sn', '')[:32]) for key, s in sorted(by_key.items())]
     verb = 'INSERT IGNORE INTO' if db_type() == 'mariadb' else 'INSERT OR IGNORE INTO'
     sql = (f'{verb} incident_sessions (incident_id,skey,login,mac,onu,port,cause,'
            'stopped_at,sn) VALUES (?,?,?,?,?,?,?,?,?)')
     from db import executemany
-    _run_tx(lambda cn: executemany(cn, sql, params))
+    def _tx(cn):
+        executemany(cn, sql, params)
+        if _advance_stops(cn, iid, by_key):
+            _save_totals(cn, iid)
+    _run_tx(_tx)
 
 
 # ─── ЭТАП 3: ВОССТАНОВЛЕНИЕ ─────────────────────────────────────────────────
@@ -1206,7 +1223,7 @@ def _check_onu(iid: int, olt: str, ocfg: dict | None) -> bool:
                 if not st:
                     continue
                 if st['phase'] != 'working':
-                    down.append((r['id'],))
+                    down.append((r['id'], r['stopped_at']))
                     continue
                 dropped = bool(r['onu_down'])
                 if not dropped and r['stopped_at']:
@@ -1214,16 +1231,16 @@ def _check_onu(iid: int, olt: str, ocfg: dict | None) -> bool:
                     dropped = bool(t) and (_shift(r['stopped_at'], -ONU_DROP_WINDOW_SEC) <= t
                                            <= _shift(r['stopped_at'], ONU_DROP_WINDOW_SEC))
                 if dropped:
-                    up.append((_now(), r['id']))
+                    up.append((_now(), r['id'], r['stopped_at']))
         except Exception as e:
             log.warning(f'incident #{iid}: ONU state {port}: {e}')
     if down or up:
         def _tx(cn):
             from db import executemany
             if down:
-                executemany(cn, 'UPDATE incident_sessions SET onu_down=1 WHERE id=?', down)
+                executemany(cn, 'UPDATE incident_sessions SET onu_down=1 WHERE id=? AND stopped_at=?', down)
             if up:
-                executemany(cn, 'UPDATE incident_sessions SET onu_up=1, onu_up_at=? WHERE id=?', up)
+                executemany(cn, 'UPDATE incident_sessions SET onu_up=1, onu_up_at=? WHERE id=? AND stopped_at=?', up)
         _run_tx(_tx)
     return bool(up)
 
@@ -1282,6 +1299,25 @@ def _shift(ts: str, sec: int) -> str:
     return (datetime.datetime.strptime(ts, fmt) + datetime.timedelta(seconds=sec)).strftime(fmt)
 
 
+def _matching_start(row: dict, candidates: list[dict], stop: dict | None, stopped_ids: set) -> str:
+    """Keep the Start on the same line. A delayed Stop may follow a different session's Start."""
+    for event in reversed(candidates):
+        if any(row[k] and event.get(k) and row[k] != event[k] for k in ('sn', 'port')):
+            continue
+        if (row['onu'].startswith('gpon-onu_') and event.get('onu', '').startswith('gpon-onu_')
+                and row['onu'] != event['onu']):
+            continue
+        sid = event.get('sid')
+        if sid and (row['skey'], sid) in stopped_ids:
+            continue
+        if event['ts'] >= row['stopped_at']:
+            return event['ts']
+        if (sid and stop and stop.get('sid') and stop['ts'] == row['stopped_at']
+                and event['ts'] >= _shift(row['stopped_at'], -START_BEFORE_STOP_SEC)):
+            return event['ts']
+    return ''
+
+
 def check_recovery(iid: int, allow_recovered: bool = False) -> None:
     """Сверка Start RADIUS и проверка ONU абонентов без Start."""
     c = cfg()
@@ -1320,41 +1356,41 @@ def check_recovery(iid: int, allow_recovered: bool = False) -> None:
     start = (t0 - datetime.timedelta(minutes=c['enrich_before_min'])).strftime('%Y-%m-%d %H:%M:%S')
     end = _vlogs_window_end(inc, post_recovery_min=30)
     names = _sw_names(inc['olt']) if is_sw else _olt_names(inc['olt'], ocfg)
-    starts = {s['skey']: s for s in vl.fetch_sessions(
-        c, names, inc['port'], 'start', start, end, iface=is_sw)}
-    # BRAS может прислать Start новой сессии раньше, чем Stop старой.
-    with db_conn() as cn:
-        pending = fetchall(cn, 'SELECT skey, stopped_at FROM incident_sessions '
-                               'WHERE incident_id=? AND recovered=0', (iid,))
-    early = {r['skey'] for r in pending
-             if (s := starts.get(r['skey'])) and s.get('sid') and r['stopped_at']
-             and _shift(r['stopped_at'], -START_BEFORE_STOP_SEC) <= s['ts'] < r['stopped_at']}
-    if early:
-        stopped = vl.fetch_stop_ids(c, names, inc['port'], start, end, iface=is_sw)
-        early = {k for k in early if (k, starts[k]['sid']) not in stopped}
+    starts = {}
+    for event in vl.fetch_sessions(c, names, inc['port'], 'start', start, end, iface=is_sw, all_events=True):
+        starts.setdefault(event['skey'][:190], []).append(event)
+    # A subscriber can disconnect again after a confirmed Start. Recheck
+    # known keys even when there are no new subscribers to enrich.
+    stop_end = _vlogs_window_end(inc, post_recovery_min=5)
+    stops = vl.fetch_sessions(c, names, inc['port'], 'stop', start, stop_end, iface=is_sw, all_events=True)
+    latest = {s['skey'][:190]: s for s in stops}
+    stopped_ids = {(s['skey'][:190], s['sid']) for s in stops if s.get('sid')}
     onu_changed = False if is_sw else _check_onu(iid, inc['olt'], ocfg)
     def _rec_tx(cn):
-        rows = fetchall(cn, 'SELECT id, skey, stopped_at, recovered FROM incident_sessions '
-                            'WHERE incident_id=? ORDER BY id', (iid,))
+        advanced = _advance_stops(cn, iid, latest) if latest else False
+        rows = fetchall(cn, 'SELECT id,skey,stopped_at,sn,port,onu FROM incident_sessions '
+                            'WHERE incident_id=? AND recovered=0 ORDER BY id', (iid,))
         updates = []
         for r in rows:
-            s = starts.get(r['skey'])
-            if s and not r['recovered'] and (not r['stopped_at'] or s['ts'] >= r['stopped_at']
-                                             or r['skey'] in early):
-                updates.append((s['ts'], r['id']))
+            key = r['skey']
+            ts = _matching_start(r, starts.get(key, []), latest.get(key), stopped_ids)
+            if ts:
+                updates.append((ts, r['id'], r['stopped_at']))
         if updates:
             from db import executemany
-            executemany(cn, 'UPDATE incident_sessions SET recovered=1, started_at=? WHERE id=?', updates)
-        return _save_totals(cn, iid), bool(updates)
-    pct, changed = _run_tx(_rec_tx)
-    changed = changed or onu_changed
+            executemany(cn, 'UPDATE incident_sessions SET recovered=1, started_at=? '
+                            'WHERE id=? AND stopped_at=? AND recovered=0', updates)
+        return _save_totals(cn, iid), advanced, bool(updates)
+    pct, advanced, new_starts = _run_tx(_rec_tx)
+    changed = advanced or new_starts or onu_changed
     _apply_recovery_status(iid, pct, check_onus=True)
     if inc['status'] == 'recovered' and changed:
         inc_now = _get(iid) or inc
         _emit_update(iid, **_inc_event_meta(inc_now))
     if inc['parent_id']:
         _rollup(inc['parent_id'])
-    if changed and pct < 100 and (inc['status'] == 'partial' or inc['parent_id']):
+    if changed and pct < 100 and (inc['status'] == 'partial' or inc['parent_id'] or
+                                  (advanced and inc['status'] == 'active' and pct == 0)):
         _emit_update(iid)
 
 
@@ -1376,6 +1412,9 @@ def _apply_recovery_status(iid: int, pct: int, *, check_onus: bool = False) -> N
         return
     if check_onus and _check_onu_recovery(inc):
         return
+    elif inc['status'] == 'partial' and not _done(inc):
+        _run_tx(lambda cn: execute(cn, "UPDATE incidents SET status='active' WHERE id=? AND status='partial' "
+                                  "AND sessions_restored=0 AND sessions_recovered=0", (iid,)))
     elif (pct > 0 or _done(inc) > 0) and inc['status'] == 'active':
         _run_tx(lambda cn: execute(cn, "UPDATE incidents SET status='partial' WHERE id=? AND status='active'", (iid,)))
         inc_now = _get(iid) or inc
@@ -1697,7 +1736,7 @@ def _incident_order(archive: bool, sort: str, order: str) -> str:
     return ', '.join(parts)
 
 
-def _login_filter(c, login, subscriber='', *, session_details=False):
+def _login_filter(c, login, subscriber='', *, time_search=None):
     """Keep exact RADIUS lookup separate from the UI's literal substring search."""
     maria = db_type() == 'mariadb'
     if login:
@@ -1712,10 +1751,14 @@ def _login_filter(c, login, subscriber='', *, session_details=False):
     if not maria:
         c.create_function('inc_lower', 1, str.lower)
     fields = ['login', 'onu', 'port']
-    if session_details:
-        fields.extend(['mac', 'cause', 'stopped_at', 'started_at', 'onu_up_at'])
+    if time_search is not None:
+        fields.extend(['mac', 'cause'])
     predicates = [f'INSTR({lower}({field}), ?) > 0' for field in fields]
     values = [subscriber.lower()] * len(fields)
+    if time_search is not None:
+        for field in ('stopped_at', 'started_at', 'onu_up_at'):
+            predicates.append(f'INSTR({field}, ?) > 0')
+            values.append(time_search)
     # Only normalize a plausible MAC fragment, never strip letters from a login.
     if re.fullmatch(r'[0-9a-fA-F]+(?:[.:-][0-9a-fA-F]+)*', subscriber):
         fragment = re.sub(r'[.:-]', '', subscriber).lower()
@@ -1726,18 +1769,27 @@ def _login_filter(c, login, subscriber='', *, session_details=False):
     return '(' + ' OR '.join(predicates) + ')', tuple(values)
 
 
+def _date_bound(day: str, clock: str, offset: int | None) -> str:
+    value = f'{day} {clock}'
+    if offset is None:
+        return value
+    zone = datetime.timezone(datetime.timedelta(minutes=offset))
+    return datetime.datetime.fromisoformat(value).replace(tzinfo=zone).astimezone().strftime('%Y-%m-%d %H:%M:%S')
+
+
 def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', date_to='',
-                  sort='', order='desc', by_closure=False, search='', login='', subscriber='') -> dict:
+                  sort='', order='desc', by_closure=False, search='', login='', subscriber='',
+                  from_offset=None, to_offset=None) -> dict:
     ordering = _incident_order(archive, sort, order)
     date_field = 'closed_at' if archive and by_closure else 'started_at'
     where = 'status NOT IN (?,?,?)' if archive else 'status IN (?,?) AND parent_id=0'
     args = list(DEDUP if archive else ACTIVE)
     if date_from:
         where += f' AND {date_field} >= ?'
-        args.append(date_from + ' 00:00:00')
+        args.append(_date_bound(date_from, '00:00:00', from_offset))
     if date_to:
         where += f' AND {date_field} <= ?'
-        args.append(date_to + ' 23:59:59')
+        args.append(_date_bound(date_to, '23:59:59', to_offset))
     search = search.strip()
     if re.fullmatch(r'#[0-9]+', search):
         where += ' AND id = ?'
@@ -1810,7 +1862,8 @@ SESSION_STATES = {
 
 def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
                  subscriber: str = '', session_state: str = 'all', session_page: int = 1,
-                 session_per_page: int | None = None, session_search: str = '', session_port: str = '') -> dict | None:
+                 session_per_page: int | None = None, session_search: str = '', session_port: str = '',
+                 session_offset: int | None = None) -> dict | None:
     with db_conn() as c:
         r = fetchone(c, 'SELECT * FROM incidents WHERE id=?', (inc_id,))
         if not r:
@@ -1848,7 +1901,15 @@ def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
             predicates.append('port=?')
             session_args += (session_port,)
         if session_search:
-            predicate, values = _login_filter(c, '', session_search, session_details=True)
+            needle = session_search
+            clock = re.fullmatch(r'(?:(\d{4}-\d\d-\d\d) )?(\d\d:\d\d(?::\d\d)?)', needle)
+            if clock and session_offset is not None:
+                try:
+                    local = _date_bound(clock[1] or r['started_at'][:10], clock[2], session_offset)
+                    needle = (local if clock[1] else local[11:])[:len(needle)]
+                except (ValueError, OverflowError, OSError):
+                    pass
+            predicate, values = _login_filter(c, '', session_search, time_search=needle)
             predicates.append(predicate)
             session_args += values
         if predicates:
@@ -1878,9 +1939,24 @@ def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
     d.update(session_search=session_search, session_port=session_port, session_ports=[p['port'] for p in ports])
     if session_state == 'pending':
         d.update(pending_page=session_page, pending_total=count, pending_per_page=limit)
+    for session in sessions:
+        _add_utc(session, 'stopped_at', 'started_at', 'onu_up_at')
+    for line in logs:
+        _add_utc(line, 'ts')
     d.update(alerts=alerts, sessions=sessions, logs=logs, children=[_row(k) for k in kids])
     d['title'] = _title(r)
     return d
+
+
+def _add_utc(row: dict, *fields: str) -> None:
+    """Keep local API values for existing clients and supply instants to the browser."""
+    from incident_vlogs import to_utc_iso
+    for key in fields:
+        if row.get(key):
+            try:
+                row[key + '_utc'] = to_utc_iso(row[key])
+            except (TypeError, ValueError, OverflowError, OSError):
+                continue
 
 
 def _row(r: dict) -> dict:
@@ -1890,6 +1966,9 @@ def _row(r: dict) -> dict:
     d['cause'] = json.loads(d['cause_json']) if d.get('cause_json') else None
     d['terminate'] = json.loads(d['term_json']).get('terminate') if d.get('term_json') else None
     d['rca'] = json.loads(d['rca_json']) if d.get('rca_json') else None
+    _add_utc(d, 'started_at', 'closed_at')
+    for line in ((d['rca'] or {}).get('evidence') or {}).get('syslog') or []:
+        _add_utc(line, 'ts')
     d['title'] = _title(r)
     for k in ('cause_json', 'term_json', 'rca_json'):
         d.pop(k, None)

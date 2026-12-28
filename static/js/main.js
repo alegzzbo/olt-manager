@@ -222,7 +222,12 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     sock.on('bad_signal', d => _notifyBadSignal(d));
     sock.on('incident_new', d => _incNotify(d));
-    sock.on('incident_update', d => { _incScheduleLoad(); _incStatusNotify(d); });
+    sock.on('incident_update', d => {
+      // Another Stop may change the times without changing any totals.
+      if(_incCurr && d.id === _incCurr.id) _incCurr.needsReload = true;
+      _incScheduleLoad();
+      _incStatusNotify(d);
+    });
     sock.on('incident_closed', () => _incScheduleLoad());
 
     // Make sock accessible for manual reconnect if needed
@@ -7351,6 +7356,18 @@ function _incBadges(i){
   }
   return h || '—';
 }
+function _incTime(row, field){
+  const utc = row[field + '_utc'];
+  const d = utc && new Date(utc);
+  if(!d || !Number.isFinite(d.getTime())) return row[field] || '';
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function _incTimeHtml(row, field){
+  const utc = row[field + '_utc'];
+  const label = E(_incTime(row, field) || '—');
+  return utc ? `<time datetime="${E(utc)}" title="UTC · ${E(utc)}">${label}</time>` : label;
+}
 function _incRatio(count, total){
   return `${count || 0}/${total} (${Math.floor((count || 0) * 100 / total)}%)`;
 }
@@ -7361,7 +7378,7 @@ function _incRecovery(i){
       <div>Подъём ONU: ${_incRatio(i.onu_recovered, i.sessions_total)}</div>
       <div>RADIUS Start: ${_incRatio(i.sessions_recovered, i.sessions_total)}</div>`;
   }
-  if(i.status === 'recovered') return i.closed_at ? E(i.closed_at) : 'Восстановлена';
+  if(i.status === 'recovered') return i.closed_at ? _incTimeHtml(i, 'closed_at') : 'Восстановлена';
   return 'Нет данных RADIUS';
 }
 function _incStatus(i){
@@ -7422,7 +7439,7 @@ function incRender(){
   el.innerHTML = `<div class="tw"><table><thead><tr>${_incHeaders()}${subscriber ? '<th>Абонент · RADIUS</th>' : ''}<th></th></tr></thead><tbody>` +
     _incList.map(i => `<tr data-inc-id="${i.id}" class="${_incCurr && _incCurr.id === i.id ? 'sel' : ''}" style="cursor:pointer" onclick="incOpen(${i.id})">
       <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
-      <td>${E(i.started_at)}</td>${_incArchive ? `<td>${E(i.closed_at || '—')}</td>` : ''}<td>${i.peak_stops}</td>
+      <td>${_incTimeHtml(i,'started_at')}</td>${_incArchive ? `<td>${_incTimeHtml(i,'closed_at')}</td>` : ''}<td>${i.peak_stops}</td>
       <td>${_incRecovery(i)}</td><td>${_incPending(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_incStatus(i)}</td>
       ${subscriber ? `<td>${i.login_recovered ? '<span class="badge bok2">Есть Start</span>' : '<span class="badge bwarn2">Нет подтверждения Start</span>'}</td>` : ''}
       <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
@@ -7455,7 +7472,11 @@ async function incLoad(page, checkArchive = false){
   if(_incArchive) params.set('date_field', document.getElementById('inc-date-field').value);
   for (const [key,id] of [['from','inc-date-from'],['to','inc-date-to']]) {
     const v = document.getElementById(id)?.value;
-    if(v) params.set(key,v);
+    if(v){
+      params.set(key,v);
+      const local = new Date(v + (key === 'from' ? 'T00:00:00' : 'T23:59:59'));
+      params.set(key+'_offset', -local.getTimezoneOffset());
+    }
   }
   try {
     const d = await GET('/incidents?' + params);
@@ -7472,7 +7493,7 @@ async function incLoad(page, checkArchive = false){
     for(const id of ['inc-pag-top','inc-pag']) renderPag(id, d.page, pages, incGoPage);
     incRender();
     const current = _incCurr && _incList.find(i => i.id === _incCurr.id);
-    if(current && (['pending','status','needs_attention','sessions_total','onu_recovered','sessions_restored'].some(k => current[k] !== _incCurr[k])
+    if(current && (_incCurr.needsReload || ['pending','status','needs_attention','sessions_total','onu_recovered','sessions_restored'].some(k => current[k] !== _incCurr[k])
         || (_incCurr.session_login && !_incCurr.session_search && !_incCurr.session_port &&
             current.login_recovered !== Number(_incCurr.session_counts?.pending === 0)))){
       await incSessionPage(_incCurr.session_page);
@@ -7501,13 +7522,16 @@ async function incDiag(id){
 function _incOutageDuration(s) {
   const end = s.recovered ? s.started_at : s.onu_up ? s.onu_up_at : '';
   if(!s.stopped_at || !end) return '';
-  // Both timestamps use the server's wall clock. Ignore the browser's time zone.
+  // Fall back to the original wall-clock fields on older servers.
   const timestamp = value => {
     const iso = value.replace(' ', 'T') + '.000Z';
     const ms = Date.parse(iso);
     return Number.isFinite(ms) && new Date(ms).toISOString() === iso ? ms : NaN;
   };
-  const seconds = (timestamp(end) - timestamp(s.stopped_at)) / 1000;
+  const endUtc = s.recovered ? s.started_at_utc : s.onu_up_at_utc;
+  const seconds = s.stopped_at_utc && endUtc
+    ? (Date.parse(endUtc) - Date.parse(s.stopped_at_utc)) / 1000
+    : (timestamp(end) - timestamp(s.stopped_at)) / 1000;
   if(!Number.isFinite(seconds) || seconds < 0) return '';
   const days = Math.floor(seconds / 86400);
   const clock = [Math.floor(seconds / 3600) % 24, Math.floor(seconds / 60) % 60, seconds % 60]
@@ -7518,12 +7542,13 @@ function _incOutageDuration(s) {
 function incCopySession(index) {
   const s = _incCurr?.sessions?.[index];
   if(!s) return;
-  const restored = s.recovered ? (s.started_at || 'время неизвестно') : 'не подтверждено (нет Start RADIUS)';
+  const restored = s.recovered ? (_incTime(s,'started_at') || 'время неизвестно') : 'не подтверждено (нет Start RADIUS)';
   cpText([
     s.login ? `Логин: ${s.login}` : `MAC: ${s.mac || 'нет данных'}`,
-    `Отключение: ${s.stopped_at || 'время неизвестно'}`,
-    `Восстановление ONU: ${s.onu_up ? s.onu_up_at : 'не подтверждено'}`,
+    `Отключение: ${_incTime(s,'stopped_at') || 'время неизвестно'}`,
+    `Восстановление ONU: ${s.onu_up ? _incTime(s,'onu_up_at') : 'не подтверждено'}`,
     `Восстановление сессии: ${restored}`,
+    ...(s.stopped_at_utc ? [`Часовой пояс: ${Intl.DateTimeFormat().resolvedOptions().timeZone}`] : []),
     `Длительность перерыва: ${_incOutageDuration(s) || 'неизвестна'}`,
     `Причина отключения (RADIUS): ${s.cause || 'не указана'}`,
   ].join('\n'));
@@ -7595,7 +7620,7 @@ function _incRenderSessions() {
     const [label, badge] = _incSessionGroups[key];
     return `<tr><td>${mainHtml}${macHtml}</td><td>${E(x.onu||x.port)}</td>
       <td><span class="badge ${badge}" title="${E(_incSessionHints[key])}">${label}</span></td><td>${E(x.cause)}</td>
-      <td>${E(x.stopped_at || '—')}</td><td>${E(x.onu_up && x.onu_up_at || '—')}</td><td>${E(x.recovered && x.started_at || '—')}</td>
+      <td>${_incTimeHtml(x,'stopped_at')}</td><td>${x.onu_up ? _incTimeHtml(x,'onu_up_at') : '—'}</td><td>${x.recovered ? _incTimeHtml(x,'started_at') : '—'}</td>
       <td>${_incOutageDuration(x) || '—'}</td>
       <td><button type="button" class="btn bg bsm" onclick="incCopySession(${index})"
         title="Скопировать данные об отключении абонента ${E(main)}">📋 Копировать</button></td></tr>`;
@@ -7612,13 +7637,13 @@ function _incCardHtml(i, search = i.session_search || ''){
   const ev = i.rca?.evidence;
   const closedLabel = i.status === 'recovered' ? 'Восстановлена' : 'Закрыта';
   const closedInfo = i.closed_at
-    ? `${closedLabel}: <b>${E(i.closed_at)}</b>` +
+    ? `${closedLabel}: <b>${_incTimeHtml(i,'closed_at')}</b>` +
       (i.closed_by ? ` (${E(i.closed_by)})` : '') +
       (i.close_reason ? ` · <b>Причина закрытия:</b> ${E(i.close_reason)}` : '')
     : '';
   return `<div class="card"><div class="ct">Авария #${i.id} — ${E(i.title)}<button class="btn bg bsm bic" style="margin-left:auto" title="Свернуть" onclick="incCollapse()">✕</button></div>
     <div style="font-size:12px;line-height:1.8">
-      ${_incStatus(i)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
+      ${_incStatus(i)} · Начало: ${_incTimeHtml(i,'started_at')} ${i.started_at_utc ? E(Intl.DateTimeFormat().resolvedOptions().timeZone) : ''} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
       ${i.needs_attention ? '<b style="color:var(--err)">Истёк таймаут Alertmanager. Проверка восстановления продолжается.</b><br>' : ''}
       ${i.cause_note ? `<b style="color:var(--${(i.cause_tag || i.olt_reach === 'down' || i.olt_reach === 'unknown_service') ? 'err' : 'warn'})">${E(i.cause_note)}</b><br>` : ''}
       ${i.olt_reach ? 'Доступность узла: <b>'+E({up:'в сети',down:'НЕ ОТВЕЧАЕТ',unknown_olt:'OLT нет в настройках'}[i.olt_reach]||i.olt_reach)+'</b><br>' : ''}
@@ -7639,8 +7664,8 @@ function _incCardHtml(i, search = i.session_search || ''){
     ${_incSessionFilters(i, search)}
     ${sess.length ? '<div id="inc-sess-tables"></div>' : ''}
     ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id}, {toggle: false})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}
-    ${ev && ev.syslog?.length ? `<div class="ct" style="margin-top:12px">Syslog коммутатора</div><div style="font-size:11px;font-family:monospace">${ev.syslog.map(l=>E(l.ts+' '+l.msg)).join('<br>')}</div>` : ''}
-    ${i.logs?.length ? `<div class="ct" style="margin-top:12px">Syslog оборудования (${i.logs.length})</div><div style="font-size:11px;font-family:monospace;max-height:260px;overflow:auto">${i.logs.map(l=>E(l.ts+' '+l.host+' '+l.msg)).join('<br>')}</div>` : ''}
+    ${ev && ev.syslog?.length ? `<div class="ct" style="margin-top:12px">Syslog коммутатора</div><div style="font-size:11px;font-family:monospace">${ev.syslog.map(l=>_incTimeHtml(l,'ts')+' '+E(l.msg)).join('<br>')}</div>` : ''}
+    ${i.logs?.length ? `<div class="ct" style="margin-top:12px">Syslog оборудования (${i.logs.length})</div><div style="font-size:11px;font-family:monospace;max-height:260px;overflow:auto">${i.logs.map(l=>_incTimeHtml(l,'ts')+' '+E(l.host+' '+l.msg)).join('<br>')}</div>` : ''}
   </div>`;
 }
 function _incMountCard(focus){
@@ -7686,7 +7711,14 @@ async function incOpen(id, opts = {}){
   }
   const seq = ++_incOpenSeq;
   const params = new URLSearchParams({session_per_page:sessionSize});
-  if(sessionSearch.trim()) params.set('session_search', sessionSearch.trim());
+  const query = sessionSearch.trim();
+  if(query){
+    params.set('session_search', query);
+    if(/^(?:\d{4}-\d\d-\d\d )?\d\d:\d\d(?::\d\d)?$/.test(query)){
+      const local = query.includes(' ') ? new Date(query.replace(' ', 'T')) : new Date(_incCurr?.started_at_utc);
+      if(Number.isFinite(local.getTime())) params.set('session_offset', -local.getTimezoneOffset());
+    }
+  }
   if(sessionPort) params.set('session_port', sessionPort);
   if(sessionState !== 'all') params.set('session_state', sessionState);
   if(sessionPage > 1) params.set('session_page', sessionPage);

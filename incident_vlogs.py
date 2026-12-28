@@ -18,12 +18,19 @@ def to_utc_iso(local_str: str) -> str:
     return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-def to_local(ts: str) -> str:
+def _event_time(ts: str) -> datetime.datetime | None:
+    if not isinstance(ts, str):
+        return None
     ts = _RE_FRAC.sub(r'\1\2', ts or '').replace('Z', '+00:00')
     try:
-        return datetime.datetime.fromisoformat(ts).astimezone().strftime(_FMT)
-    except ValueError:
-        return ''
+        return datetime.datetime.fromisoformat(ts).astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def to_local(ts: str) -> str:
+    dt = _event_time(ts)
+    return dt.astimezone().strftime(_FMT) if dt else ''
 
 
 def q(s: str) -> str:
@@ -137,7 +144,7 @@ def radius_query(cfg: dict, names: list[str], port: str, status_value: str,
     return ' '.join(parts)
 
 
-def parse_session(cfg: dict, rec: dict) -> dict | None:
+def parse_session(cfg: dict, rec: dict, *, event_time: datetime.datetime | None = None) -> dict | None:
     login = _first_nonempty(rec, cfg.get('vl_f_login'), 'radius_user', 'User-Name')
     mac = _first_nonempty(rec, cfg.get('vl_f_mac'), 'client_mac', 'Calling-Station-Id').lower()
     key = (login or mac).lower()
@@ -176,23 +183,27 @@ def parse_session(cfg: dict, rec: dict) -> dict | None:
         'port': norm_port,
         'cause': cause,
         'sid': _first_nonempty(rec, 'session_id', 'Acct-Session-Id'),
-        'ts': to_local(rec.get('_time', '')),
+        'ts': event_time.astimezone().strftime(_FMT) if event_time else to_local(rec.get('_time', '')),
     }
 
 
 def fetch_sessions(cfg: dict, names: list[str], port: str, kind: str,
-                   start: str, end: str, iface: bool = False) -> list[dict]:
-    """kind: 'stop' | 'start'. Возвращает уникальные сессии (первое событие на ключ)."""
+                   start: str, end: str, iface: bool = False, *, all_events: bool = False) -> list[dict]:
+    """По умолчанию последнее событие на ключ. Для сверки нужны все события по времени."""
     val = cfg['vl_stop_value'] if kind == 'stop' else cfg['vl_start_value']
     recs = run_query(cfg, radius_query(cfg, names, port, val, iface), start, end)
-    seen: dict = {}
-    for r in sorted(recs, key=lambda r: r.get('_time', '')):
-        s = parse_session(cfg, r)
-        if s and s['skey'] not in seen:
-            seen[s['skey']] = s
-        elif s and kind == 'start':
-            seen[s['skey']] = s       # для Start берём самый поздний
-    return list(seen.values())
+    events = []
+    for rec in recs:
+        dt = _event_time(rec.get('_time'))
+        if dt is None:
+            continue
+        session = parse_session(cfg, rec, event_time=dt)
+        if session:
+            events.append((dt, session))
+    events.sort(key=lambda pair: pair[0])
+    if all_events:
+        return [s for _, s in events]
+    return list({s['skey']: s for _, s in events}.values())
 
 
 def fetch_stop_ids(cfg: dict, names: list[str], port: str, start: str, end: str,

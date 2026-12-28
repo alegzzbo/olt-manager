@@ -194,7 +194,8 @@ class AlertmanagerWebhookTests(unittest.TestCase):
             self.assertFalse(incidents.list_incidents(True))
             detail = incidents.get_incident(iid, pending_page=1)
             self.assertEqual({s['login'] for s in detail['sessions']}, {f'user{i}' for i in range(182, 204)})
-            fetch.return_value = [dict(skey=str(i), ts='2020-01-02 01:00:00') for i in range(182, 204)]
+            starts = [dict(skey=str(i), ts='2020-01-02 01:00:00') for i in range(182, 204)]
+            fetch.side_effect = lambda *a, **kw: starts if a[3] == 'start' else []
             incidents.check_recovery(iid)
             row, = incidents.list_incidents(True)
             self.assertEqual((row['status'], row['needs_attention'], row['pending']), ('recovered', 0, 0))
