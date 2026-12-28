@@ -17,7 +17,7 @@ sudo -u olt-man /opt/olt-man/venv/bin/pip install -r /opt/olt-man/requirements-d
 sudo install -o olt-man -g olt-man -m 640 /opt/olt-man/config.py.example /opt/olt-man/config.py
 ```
 
-3. Скопируйте `/opt/olt-man/.env.example` в `/opt/olt-man/.env` и заполните параметры БД и секреты (приложение также читает `.env` напрямую при ручном запуске). Минимальный пример для SQLite:
+3. При обновлении сохраните прежние секреты. Если ключ Fernet хранился в БД, [перенесите его в окружение](docs/ADMIN_GUIDE.md#ключ-шифрования-при-установке-и-обновлении). При новой установке скопируйте `/opt/olt-man/.env.example` в `/opt/olt-man/.env` и заполните параметры БД и секреты. Минимальный пример для SQLite:
 
 ```ini
 OLT_DB_TYPE=sqlite

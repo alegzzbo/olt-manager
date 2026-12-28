@@ -72,9 +72,9 @@ def main():
     # 3. Test encryption key
     test = encrypt_value('test_password_123')
     if not test.startswith('enc:'):
-        print('❌ Шифрование не работает — проверьте OLT_ENCRYPT_KEY или ключ в БД')
+        print('❌ Шифрование не работает — проверьте OLT_ENCRYPT_KEY')
         sys.exit(1)
-    print(f'✓ Шифрование работает (ключ {"из env" if os.environ.get("OLT_ENCRYPT_KEY") else "из БД"})')
+    print('✓ Шифрование работает (OLT_ENCRYPT_KEY)')
 
     # 4. Inspect RAW DB values so already-encrypted DB is truly a no-op
     raw_before = _load_raw_settings()

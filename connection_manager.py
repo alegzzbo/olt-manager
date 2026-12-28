@@ -196,7 +196,9 @@ class BrasClient:
 
     async def disconnect(self) -> None:
         self.connected = False
-        if self._ka_task:
+        # A reconnect initiated by keepalive must survive its own disconnect.
+        # Keep the task reachable so an external shutdown can still cancel it.
+        if self._ka_task and self._ka_task is not asyncio.current_task():
             self._ka_task.cancel()
             self._ka_task = None
         if self.writer:
@@ -237,7 +239,7 @@ class BrasClient:
                 self._last_used = _monotime.monotonic()
                 return result
         except Exception as e:
-            log.warning(f'BRAS {self.name} send error: {e}')
+            log.warning(f'BRAS {self.name} send error: {type(e).__name__}')
             self.connected = False
             if not _retry and await self.reconnect():
                 return await self.send(cmd, timeout, prompt, _retry=True)
@@ -263,14 +265,20 @@ class BrasClient:
                         continue
                     try:
                         self.writer.write('\r')
-                        await asyncio.wait_for(self.reader.read(256), 1.0)
-                        self._last_used = _monotime.monotonic()
+                        if await asyncio.wait_for(self.reader.read(256), 1.0):
+                            self._last_used = _monotime.monotonic()
+                        else:
+                            need_reconnect = True  # EOF
                     except Exception:
                         need_reconnect = True
                 if need_reconnect:
                     await self.reconnect()
+                    return  # connect() starts a new keepalive on success
         except asyncio.CancelledError:
             pass
+        finally:
+            if self._ka_task is asyncio.current_task():
+                self._ka_task = None
 
 
 # ─── PROMPT MATCHING ─────────────────────────────────────────────────────────
@@ -286,15 +294,20 @@ def _prompt_hit(buf: bytes, prompt_b: bytes) -> bool:
     символом приглашения (эхо самой команды такой символ не содержит).
     """
     tail = buf.rstrip(b' \t\r\n\x00')
-    if tail.endswith(prompt_b):
+    if not prompt_b:
+        return False
+    # A TCP chunk may end exactly at the mode token in the command echo.
+    # Only complete prompts (including login prompts) can match by suffix.
+    token = prompt_b.lower()
+    if token not in (b'pon-onu-mng', b'gpon-onu-mng', b'config', b'yes/no') and tail.endswith(prompt_b):
         return True
     if prompt_b[-1:] in (b'#', b'>'):
         return False
     last = tail.rsplit(b'\n', 1)[-1].rstrip()
     # Вопрос подтверждения ([yes/no]:) заканчивается на : ? ]; приглашение режима — на # или >.
     # Эхо команды, оборванное на ':' посреди чанка («pon-onu-mng gpon-onu_1/1/3:»), не считается.
-    if b'yes/no' in prompt_b.lower():
-        return prompt_b.lower() in last.lower() and last.endswith((b':', b'?', b']'))
+    if b'yes/no' in token:
+        return token in last.lower() and last.endswith((b':', b'?', b']'))
     return prompt_b in last and last.endswith((b'#', b'>'))
 
 
@@ -445,8 +458,8 @@ class OltSession:
         while True:
             remaining = deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
-                log.warning(f'OLT {self.host}[{self.index}] prompt {prompt!r} not seen in {timeout}s; '
-                            f'tail={buf[-200:]!r}')
+                log.warning(f'OLT {self.host}[{self.index}] prompt timeout after {timeout}s, '
+                            f'received {len(buf)} bytes')
                 raise asyncio.TimeoutError(f"Prompt {prompt!r} not seen in {timeout}s")
             try:
                 chunk = await asyncio.wait_for(self.reader.read(4096), min(2.0, remaining))
@@ -780,7 +793,7 @@ class OltSession:
                     raise TimeoutError('OLT не подтвердил запись; проверьте состояние порта')
                 return ''
             except Exception as e:
-                log.warning(f'OLT {self.host}[{self.index}] send error on {cmd!r}: {e}')
+                log.warning(f'OLT {self.host}[{self.index}] send error: {type(e).__name__}')
                 self.connected = False
                 await self._logout_live_socket(wait_eof=False)
                 self._close_writer_now()
@@ -981,8 +994,8 @@ class OltPool:
             _t0 = _monotime.monotonic()
             result = await sess.send(cmd, prompt, timeout, checked=checked, drain=(idx == 0))
             _dt = _monotime.monotonic() - _t0
-            if _dt > 2.0:       # видно, какая команда тормозит (регистрация, write и т.п.)
-                log.info(f'OLT {self.host} slow cmd {cmd[:80]!r}: {_dt:.1f}s')
+            if _dt > 2.0:
+                log.info(f'OLT {self.host} slow command {idx + 1}/{len(commands)}: {_dt:.1f}s')
             if checked:
                 check_write_reply(result)
             results.append(result)

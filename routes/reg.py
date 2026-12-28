@@ -176,8 +176,8 @@ def _uncfg_list(olt_name: str):
             log.warning(f'uncfg SNMP failed, telnet fallback: {e}')
     outs = olt_run(olt_name, [(vcmd(cfg, 'uncfg'), cfg['prompt'])], 30)
     raw = outs[0] if outs else ''
-    log.info(f'uncfg telnet raw ({olt_name}): {raw[:500]!r}')
     onus = parse_uncfg_onus(raw)
+    log.info(f'uncfg Telnet ({olt_name}): {len(onus)} ONU')
     for o in onus:
         o['suggested_type'] = resolve_onu_type(o.get('model', ''), model_map, vendor)
     return onus, 'telnet'
@@ -372,7 +372,7 @@ def _detect_core(olt_name: str, sn: str) -> dict:
                                [('show pon onu-profile gpon remote', cfg['prompt'])], 15)
             raw_out  = outs[0] if outs else ''
             profiles = _parse_profiles(raw_out)
-            log.info(f'detect {olt_name}: telnet profiles={profiles[:5]}, raw={raw_out[:200]!r}')
+            log.info(f'detect {olt_name}: Telnet profiles={len(profiles)}')
             # Don't save to DB — no vlan data yet, would cause stale empty cache
         result['profiles'] = profiles
 

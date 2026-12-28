@@ -494,7 +494,7 @@ def vlan_by_name(olt_name: str, wanted: str = 'PPPOE', telnet_cmd: str | tuple |
                     if len(ids) > 1:
                         log.warning(f'vlan_by_name {olt_name}: several VLANs named {wanted!r}: {ids}, using {ids[0]}')
                     break
-                log.info(f'vlan_by_name {olt_name}: {wanted!r} not found via {tcmd!r}; head={raw[:200]!r}')
+                log.info(f'vlan_by_name {olt_name}: VLAN not found via Telnet')
         except Exception as e:
             log.warning(f'vlan_by_name {olt_name}: telnet: {e}')
     _vlan_cache[key] = (_time.monotonic(), _VLAN_TTL_OK if res[0] else _VLAN_TTL_MISS, res)

@@ -3,7 +3,7 @@ Encryption for sensitive settings (OLT passwords, BRAS passwords, Zabbix token).
 
 Key management:
   1. OLT_ENCRYPT_KEY env variable (base64 Fernet key) — production
-  2. Auto-generated key stored in DB (app_settings key='_enc_key') — development fallback
+  2. Existing app_settings._enc_key — legacy decryption only
 
 Generate a key for production:
     python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
@@ -28,32 +28,33 @@ def _allow_plaintext() -> bool:
 
 
 _fernet_cache = None
+_fernet_source = None
 _fernet_lock = __import__('threading').Lock()
 
 
-def _get_fernet():
-    global _fernet_cache
-    if _fernet_cache is not None:
-        return _fernet_cache
+def _get_fernet(*, for_write=False):
+    global _fernet_cache, _fernet_source
+    source = os.environ.get('OLT_ENCRYPT_KEY', '').strip()
+    if for_write and not source:
+        return None  # never encrypt new values with the legacy DB key
     with _fernet_lock:
-        if _fernet_cache is None:
-            _f = _get_fernet_uncached()
-            if _f is not None:      # None не кэшируем: повторим попытку при следующем вызове
-                _fernet_cache = _f
-            return _f
+        if _fernet_cache is None or _fernet_source != source:
+            _fernet_cache = _get_fernet_uncached(source)
+            _fernet_source = source
         return _fernet_cache
 
 
-def _get_fernet_uncached():
+def _get_fernet_uncached(key_b64=None):
     """Get Fernet instance. Lazy-initialized."""
     try:
         from cryptography.fernet import Fernet
     except ImportError:
-        log.warning('cryptography not installed — settings stored unencrypted')
+        log.warning('cryptography not installed — settings encryption unavailable')
         return None
 
     # 1. Try env variable
-    key_b64 = os.environ.get('OLT_ENCRYPT_KEY', '').strip()
+    if key_b64 is None:
+        key_b64 = os.environ.get('OLT_ENCRYPT_KEY', '').strip()
     if key_b64:
         try:
             return Fernet(key_b64.encode() if isinstance(key_b64, str) else key_b64)
@@ -63,27 +64,17 @@ def _get_fernet_uncached():
             log.error(f'OLT_ENCRYPT_KEY invalid ({e}); шифрование отключено до исправления ключа')
             return None
 
-    # 2. Try key from DB
+    # 2. Read legacy data until the administrator moves the key out of the DB.
     try:
         from cluster_state import dist_lock
-        from db import db_conn, fetchone, execute, upsert_sql
-        # NOTE: must use db_conn() (which commits on success), not a raw
-        # get_db() connection — a bare connection is never committed, so the
-        # freshly generated key was silently discarded on every call and a
-        # *new* key was minted (and lost) on every single encrypt/decrypt,
-        # making previously-encrypted values permanently undecryptable.
+        from db import db_conn, fetchone
         with dist_lock('enc_key_init', ttl_sec=15, wait_sec=10.0):
             with db_conn() as db:
                 row = fetchone(db, "SELECT value FROM app_settings WHERE `key`='_enc_key'")
                 if row:
+                    log.warning('Используется старый ключ БД только для чтения. '
+                                'Перенесите его в OLT_ENCRYPT_KEY.')
                     return Fernet(row['value'].encode())
-                # Generate new key and store it
-                key = Fernet.generate_key()
-                execute(db, upsert_sql('app_settings', ['key', 'value'], 'key'),
-                        ('_enc_key', key.decode()))
-            log.info('crypto: generated new encryption key stored in DB. '
-                     'Set OLT_ENCRYPT_KEY env var for production security.')
-            return Fernet(key)
     except Exception as e:
         log.warning(f'crypto: key from DB failed: {e}')
 
@@ -94,7 +85,7 @@ def encrypt_value(value: str) -> str:
     """Encrypt a string value. Returns 'enc:<base64>' or original if crypto unavailable."""
     if not value or value.startswith(_PREFIX):
         return value
-    f = _get_fernet()
+    f = _get_fernet(for_write=True)
     if not f:
         return value
     try:
@@ -160,7 +151,7 @@ def encrypt_settings(s: dict, strict: bool = False) -> dict:
         if bad:
             raise CryptoUnavailable(
                 'Шифрование недоступно (проверьте OLT_ENCRYPT_KEY и пакет cryptography): '
-                'секреты не сохранены. Для разработки: OLT_ALLOW_PLAINTEXT_SECRETS=1')
+                'секреты не сохранены.')
     return out
 
 
