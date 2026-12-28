@@ -79,11 +79,14 @@ def get_(iid):
     try:
         page = max(1, int(request.args['pending_page'])) if 'pending_page' in request.args else 0
         session_page = max(1, int(request.args.get('session_page', 1)))
+        per_page = int(request.args['session_per_page']) if 'session_per_page' in request.args else None
     except ValueError:
-        return jsonify({'error': 'Некорректная страница абонентов'}), 400
+        return jsonify({'error': 'Некорректный номер или размер страницы абонентов'}), 400
     d = inc.get_incident(iid, pending_page=page, login=request.args.get('login', ''),
                          subscriber=request.args.get('subscriber', ''),
-                         session_state=state, session_page=session_page)
+                         session_state=state, session_page=session_page, session_per_page=per_page,
+                         session_search=request.args.get('session_search', ''),
+                         session_port=request.args.get('session_port', ''))
     return (jsonify(d), 200) if d else (jsonify({'error': 'Не найдено'}), 404)
 
 

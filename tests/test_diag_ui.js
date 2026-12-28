@@ -33,12 +33,13 @@ function diagnostics(html = template) {
 }
 
 test('incident recovery shows separate ratios and filters for ONU and RADIUS', async () => {
-  const {context: ui, element} = diagnostics('<div id="inc-sess-tables"></div><input id="inc-sess-filter">');
+  const {context: ui, element} = diagnostics('<div id="inc-sess-tables"></div><input id="inc-sess-filter"><select id="inc-sess-port"></select>');
   ui.incident = {
     id:819, sessions_total:194, sessions_restored:193, onu_recovered:192, sessions_recovered:191,
     session_counts:{all:194, none:1, onu_only:2, start_only:1, both:190, pending:3, mixed:0},
-    session_state:'start_only', session_page:1, session_login:'user',
-    sessions:[{login:'user1', recovered:0, onu_up:1}, {login:'user2', recovered:1, onu_up:0}],
+    session_state:'start_only', session_page:1, session_login:'user', session_per_page:10,
+    session_ports:['gpon-olt_1/1/1', 'gpon-olt_1/1/2'], affected_ports:[],
+    sessions:[{login:'user2', recovered:1, onu_up:0}],
   };
   const summary = ui._incRecovery(ui.incident);
   assert.match(summary, /193\/194 \(99%\)/);
@@ -48,19 +49,31 @@ test('incident recovery shows separate ratios and filters for ONU and RADIUS', a
   assert.match(filters, /aria-pressed="true"\s+onclick="incSessionPage\(1,'start_only'\)">Только Start <b>1/);
   assert.match(filters, /Без Start <b>3/);
   assert.doesNotMatch(filters, /Разные подтверждения/);
+  const card = ui._incCardHtml(ui.incident);
+  assert.doesNotMatch(card, /193\/194|Подъём ONU: 192/);
+  assert.ok(card.indexOf('inc-sess-groups') < card.indexOf('inc-sess-tables'));
+  assert.match(card, /Все порты/);
+  assert.match(card, /1–1 из 1/);
+  const empty = ui._incCardHtml({...ui.incident, session_counts:{all:0,start_only:0}, session_search:'abc', sessions:[]});
+  assert.match(empty, /Нет совпадений/);
+  assert.match(empty, /value="abc"/);
+  assert.match(empty, /Сбросить/);
   vm.runInContext('_incCurr = incident', ui);
   element('inc-sess-filter').value = 'user2';
+  element('inc-sess-port').value = 'gpon-olt_1/1/2';
   ui._incRenderSessions();
   const rows = element('inc-sess-tables').innerHTML;
   assert.match(rows, /Только Start/);
   assert.doesNotMatch(rows, /user1/);
-  assert.match(rows, /incCopySession\(1\)/);
+  assert.match(rows, /incCopySession\(0\)/);
   ui.URLSearchParams = URLSearchParams;
   ui._incMountCard = () => {};
   let url;
   ui.api = async (method, path) => { url = path; return ui.incident; };
   await ui.incSessionPage(2);
-  assert.equal(url, '/incidents/819?session_state=start_only&session_page=2&subscriber=user');
+  assert.equal(url, '/incidents/819?session_per_page=10&session_search=user2&session_port=gpon-olt_1%2F1%2F2&session_state=start_only&session_page=2&subscriber=user');
+  await ui.incSessionPage(1, 'all', null, true);
+  assert.equal(url, '/incidents/819?session_per_page=10&subscriber=user');
 });
 
 test('BRAS places outer VLAN after Interface and leaves a dash when unavailable', () => {

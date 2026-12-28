@@ -358,7 +358,25 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertEqual([s['login'] for s in detail['sessions']], ['user190'])
         self.assertEqual(client.get(url + '?session_state=unknown').status_code, 400)
         self.assertEqual(client.get(url + '?session_page=abc').status_code, 400)
+        self.assertEqual(client.get(url + '?session_per_page=abc').status_code, 400)
         self.assertEqual(client.get(url + '?session_state=both&pending_page=1').status_code, 400)
+        with db_conn() as c:
+            execute(c, "UPDATE incident_sessions SET port='gpon-olt_1/1/1' WHERE incident_id=?", (iid,))
+            execute(c, "UPDATE incident_sessions SET port='gpon-olt_1/1/2', mac='abcd.0000.1234', cause='Питание' "
+                       "WHERE incident_id=? AND login='user189'", (iid,))
+        page = client.get(url + '?session_per_page=10&session_page=20').json
+        self.assertEqual((page['session_page'], page['session_per_page'], len(page['sessions'])), (20, 10, 4))
+        self.assertIn('user189', [s['login'] for s in page['sessions']])
+        for search in ('USER189', 'ab:cd:00', 'питание'):
+            detail = client.get(url, query_string=dict(session_per_page=10, session_page=20,
+                                session_port='gpon-olt_1/1/2', session_search=search, session_state='both')).json
+            self.assertEqual([s['login'] for s in detail['sessions']], ['user189'])
+            self.assertEqual(detail['session_page'], 1)
+            self.assertEqual(detail['session_counts']['all'], 1)
+            self.assertEqual(detail['session_ports'], ['gpon-olt_1/1/1', 'gpon-olt_1/1/2'])
+        empty = client.get(url + '?session_search=user189&session_port=gpon-olt_1/1/1').json
+        self.assertEqual(empty['session_counts']['all'], 0)
+        self.assertEqual(len(empty['session_ports']), 2)
 
     def test_subscriber_query_is_literal_and_mac_requires_a_mac_fragment(self):
         with db_conn() as c:

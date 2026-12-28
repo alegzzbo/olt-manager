@@ -1697,7 +1697,7 @@ def _incident_order(archive: bool, sort: str, order: str) -> str:
     return ', '.join(parts)
 
 
-def _login_filter(c, login, subscriber=''):
+def _login_filter(c, login, subscriber='', *, session_details=False):
     """Keep exact RADIUS lookup separate from the UI's literal substring search."""
     maria = db_type() == 'mariadb'
     if login:
@@ -1712,6 +1712,8 @@ def _login_filter(c, login, subscriber=''):
     if not maria:
         c.create_function('inc_lower', 1, str.lower)
     fields = ['login', 'onu', 'port']
+    if session_details:
+        fields.extend(['mac', 'cause', 'stopped_at', 'started_at', 'onu_up_at'])
     predicates = [f'INSTR({lower}({field}), ?) > 0' for field in fields]
     values = [subscriber.lower()] * len(fields)
     # Only normalize a plausible MAC fragment, never strip letters from a login.
@@ -1807,7 +1809,8 @@ SESSION_STATES = {
 
 
 def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
-                 subscriber: str = '', session_state: str = 'all', session_page: int = 1) -> dict | None:
+                 subscriber: str = '', session_state: str = 'all', session_page: int = 1,
+                 session_per_page: int | None = None, session_search: str = '', session_port: str = '') -> dict | None:
     with db_conn() as c:
         r = fetchone(c, 'SELECT * FROM incidents WHERE id=?', (inc_id,))
         if not r:
@@ -1836,6 +1839,20 @@ def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
                        ', CASE WHEN MIN(recovered)=0 AND MIN(onu_up)=0 AND MIN(recovered+onu_up)>0 '
                        f'THEN 1 ELSE 0 END AS mixed FROM {matching} GROUP BY skey')
             source = f'incident_sessions JOIN ({grouped}) AS selected ON id=sid'
+        # Narrow the displayed rows only after deduplication. Keep the port
+        # selector available even when no rows match the other filters.
+        ports = fetchall(c, f"SELECT DISTINCT port FROM {source} WHERE port<>'' ORDER BY port", session_args)
+        session_search, session_port = session_search.strip(), session_port.strip()
+        predicates = []
+        if session_port:
+            predicates.append('port=?')
+            session_args += (session_port,)
+        if session_search:
+            predicate, values = _login_filter(c, '', session_search, session_details=True)
+            predicates.append(predicate)
+            session_args += values
+        if predicates:
+            source = f"(SELECT * FROM {source} WHERE {' AND '.join(predicates)}) AS filtered_sessions"
         totals = ', '.join(f'COUNT(CASE WHEN {condition} THEN 1 END) AS n_{key}'
                            for key, condition in SESSION_STATES.items())
         counts = fetchone(c, f'SELECT {totals} FROM {source}', session_args)
@@ -1843,6 +1860,8 @@ def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
         if pending_page:
             session_state, session_page = 'pending', pending_page
         limit = 100 if session_state == 'pending' else 1000
+        if session_per_page is not None and not pending_page:
+            limit = max(1, min(session_per_page, limit))
         count = counts[session_state]
         session_page = max(1, min(session_page, (count + limit - 1) // limit))
         offset = (session_page - 1) * limit
@@ -1856,6 +1875,7 @@ def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
     if login or subscriber:
         d['session_login'] = login or subscriber
     d.update(session_state=session_state, session_counts=counts, session_page=session_page, session_per_page=limit)
+    d.update(session_search=session_search, session_port=session_port, session_ports=[p['port'] for p in ports])
     if session_state == 'pending':
         d.update(pending_page=session_page, pending_total=count, pending_per_page=limit)
     d.update(alerts=alerts, sessions=sessions, logs=logs, children=[_row(k) for k in kids])

@@ -70,6 +70,12 @@ tr.inc-detail-row:hover > td{background:var(--bg);color:var(--txt2);cursor:defau
 .inc-sort{background:none;border:0;padding:0;cursor:pointer;font:inherit;letter-spacing:inherit;text-transform:inherit;color:inherit}
 .inc-sort:hover,.inc-sort:focus-visible,th[aria-sort] .inc-sort{color:var(--acc)}
 tr.inc-detail-row .card{margin-bottom:0}
+.inc-sess-tools{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:10px;font-size:11px}
+.inc-sess-tools .fc{width:auto;padding:5px 8px;font-size:11px}
+#inc-sess-filter{flex:1 1 270px;min-width:160px;max-width:360px}
+.inc-sess-range{margin-left:auto;color:var(--txt2);white-space:nowrap}
+#inc-sess-pag{margin-top:0}
+#inc-sess-tables th{position:sticky;top:0;background:var(--s2);z-index:1}
 .mono{font-family:var(--mono)}
 /* BADGES */
 .badge{display:inline-block;padding:2px 6px;border-radius:4px;font-size:10px;font-weight:600}
