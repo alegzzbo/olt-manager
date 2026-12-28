@@ -22,3 +22,7 @@ __pycache__/
 .vscode/
 .idea/
 *.swp
+
+# Local AI agent skills
+.agents/
+skills-lock.json
