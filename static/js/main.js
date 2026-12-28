@@ -2,7 +2,8 @@
 // THEME
 // ════════════════════════════════════
 
-const THEMES = ['dark', 'marine', 'light', 'amber'];
+const THEMES = ['dark', 'marine', 'light', 'amber', 'paper'];
+const LIGHT_THEMES = ['light', 'paper'];
 
 // ════════════════════════════════════
 // STATE
@@ -23,13 +24,13 @@ function themeApply(t) {
   const theme = THEMES.includes(t) ? t : 'dark';
   document.documentElement.setAttribute('data-theme', theme);
   const meta = document.querySelector('meta[name="color-scheme"]');
-  if(meta) meta.content = theme === 'light' ? 'light' : 'dark';
+  if(meta) meta.content = LIGHT_THEMES.includes(theme) ? 'light' : 'dark';
   try { localStorage.setItem('theme', theme); } catch(e) {}
   if(typeof S !== 'undefined') S.theme = theme;
   const el = document.getElementById('btn-theme');
   if(el) {
     if(el.tagName === 'SELECT') el.value = theme;
-    else el.textContent = theme === 'light' ? '☀️' : theme === 'marine' ? '🌊' : theme === 'amber' ? '🍂' : '🌙';
+    else el.textContent = theme === 'light' ? '☀️' : theme === 'marine' ? '🌊' : theme === 'amber' ? '🍂' : theme === 'paper' ? '📜' : '🌙';
   }
 }
 

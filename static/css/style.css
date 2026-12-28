@@ -250,6 +250,58 @@ tr.inc-detail-row .card{margin-bottom:0}
 [data-theme="amber"] .binfo2{background:rgba(245,158,11,.12);border-color:rgba(245,158,11,.28)}
 [data-theme="amber"] .pb.act{font-weight:600}
 
+/* ── Paper theme ("Бумага") — warm daylight ─────────────────── */
+[data-theme="paper"]{
+  color-scheme:light;
+  --bg:#f2ece1;--s1:#faf7f0;--s2:#ebe3d4;--s3:#dfd4c1;
+  --b1:#c9bca6;--b2:#96876f;
+  --acc:#15616d;--acc-txt:#ffffff;--acc2:#2a7f8a;
+  --ok:#166d3b;--warn:#9a4e06;--err:#b4232c;
+  --txt:#1f1c17;--txt2:#4a4337;--txt3:#695f50;
+  --ok-dim:rgba(22,109,59,.10);
+}
+[data-theme="paper"] body,[data-theme="paper"] .shell{background:var(--bg)}
+[data-theme="paper"] .hdr{background:linear-gradient(90deg,#faf7f0 0%,#f5efe3 100%);border-bottom-color:var(--b1);box-shadow:0 1px 0 rgba(31,28,23,.05)}
+[data-theme="paper"] .side{background:#f6f1e7;border-right-color:var(--b1)}
+[data-theme="paper"] .main{background:radial-gradient(920px 500px at 90% -10%,rgba(255,250,240,.75),transparent 62%),radial-gradient(700px 420px at 10% 108%,rgba(21,97,109,.05),transparent 58%),var(--bg)}
+[data-theme="paper"] .logo-ic{color:var(--acc-txt);box-shadow:0 2px 8px rgba(21,97,109,.25)}
+[data-theme="paper"] .card{background:var(--s1);border-color:var(--b1);box-shadow:0 1px 2px rgba(31,28,23,.05),0 6px 18px rgba(74,67,55,.06)}
+[data-theme="paper"] .stat{background:linear-gradient(180deg,#fffdf9 0%,var(--s1) 100%);border-color:var(--b1);box-shadow:0 1px 2px rgba(31,28,23,.04)}
+[data-theme="paper"] .ni:hover{background:var(--s2);color:var(--txt)}
+[data-theme="paper"] .ni.act{background:rgba(21,97,109,.11);color:var(--acc);border-color:rgba(21,97,109,.30);box-shadow:inset 3px 0 0 var(--acc);font-weight:600}
+[data-theme="paper"] .stab:hover{color:var(--txt);background:rgba(235,227,212,.55)}
+[data-theme="paper"] .stab.act{color:var(--acc);border-bottom-color:var(--acc);font-weight:600}
+[data-theme="paper"] .bp{font-weight:600}
+[data-theme="paper"] .bp:hover:not(:disabled):not(.loading){background:#0f4c57}
+[data-theme="paper"] .btn.bg{background:#fffdf9;border-color:#91836c;color:var(--txt2)}
+[data-theme="paper"] .btn.bg:hover:not(:disabled):not(.loading){background:var(--s2);border-color:#695f50;color:var(--txt)}
+[data-theme="paper"] .fc{background:#fffdf9;border-color:#91836c;color:var(--txt)}
+[data-theme="paper"] .fc:focus{border-color:var(--acc);box-shadow:0 0 0 2px rgba(21,97,109,.18)}
+[data-theme="paper"] .theme-sel{background:#fffdf9;border-color:#91836c;color:var(--txt)}
+[data-theme="paper"] .theme-sel:hover{border-color:var(--acc)}
+[data-theme="paper"] .edit-lines{background:#fffdf9;border-color:#91836c;color:var(--txt)}
+[data-theme="paper"] .tw{border-color:var(--b1);background:var(--s1)}
+[data-theme="paper"] thead tr{background:var(--s2)}
+[data-theme="paper"] td{border-bottom-color:rgba(201,188,166,.65)}
+[data-theme="paper"] tr:hover td{background:rgba(235,227,212,.85);color:var(--txt)}
+[data-theme="paper"] tr.sel td{background:rgba(21,97,109,.12);color:var(--txt)}
+[data-theme="paper"] .term{color-scheme:dark;background:#1b1915;border-color:#4a4337;color:#7ce39c;scrollbar-color:#695f50 transparent}
+[data-theme="paper"] .term .ti{color:#c7beae}
+[data-theme="paper"] .term .tw2{color:#fbbf24}
+[data-theme="paper"] .term .te{color:#fb7185}
+[data-theme="paper"] .term .ta{color:#67d1de}
+[data-theme="paper"] .mbk{background:rgba(31,28,23,.48)}
+[data-theme="paper"] .modal{background:var(--s1);border-color:var(--b2);box-shadow:0 16px 48px rgba(31,28,23,.22)}
+[data-theme="paper"] .toast{background:#fffdf9;border-color:var(--b2);box-shadow:0 8px 24px rgba(31,28,23,.14)}
+[data-theme="paper"] .bok2{background:rgba(22,109,59,.11);border-color:rgba(22,109,59,.30)}
+[data-theme="paper"] .berr2{background:rgba(180,35,44,.10);border-color:rgba(180,35,44,.28)}
+[data-theme="paper"] .bwarn2{background:rgba(154,78,6,.12);border-color:rgba(154,78,6,.30)}
+[data-theme="paper"] .binfo2{background:rgba(21,97,109,.11);border-color:rgba(21,97,109,.30)}
+[data-theme="paper"] .pb{background:#fffdf9;border-color:var(--b1)}
+[data-theme="paper"] .pb.act{background:var(--acc);color:var(--acc-txt);border-color:var(--acc);font-weight:600}
+[data-theme="paper"] .seg{background:var(--s2);border-color:var(--b1)}
+[data-theme="paper"] .dot.ok{box-shadow:0 0 4px rgba(22,109,59,.45)}
+
 @media (prefers-reduced-motion:reduce){
   .panel,.toast,.modal{animation:none}
   .dot.ld{animation:none}
