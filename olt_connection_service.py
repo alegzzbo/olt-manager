@@ -8,6 +8,7 @@ installed; this prevents Gunicorn and this process from both owning OLT sessions
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import signal
 import time
@@ -16,6 +17,8 @@ from typing import Any
 from olt_rpc.server import RpcServer
 from olt_service.lock import OwnershipLock
 from olt_service.config import load_olt_inventory
+
+log = logging.getLogger(__name__)
 
 
 def reconcile_service_pools(manager: Any, settings: dict) -> dict:
@@ -496,7 +499,6 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
 
 async def _warmup_bras_startup(manager: Any, *, settings_loader=None) -> dict:
     """Warm up BRAS Telnet connections in the standalone Connection Service."""
-    import logging
     try:
         if settings_loader is None:
             from db import load_settings
@@ -509,11 +511,27 @@ async def _warmup_bras_startup(manager: Any, *, settings_loader=None) -> dict:
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        logging.getLogger(__name__).warning("BRAS startup warmup failed: %s", exc)
+        log.warning("BRAS startup warmup failed: %s", exc)
         return {}
 
 
+async def _drain_rpc(server: RpcServer, manager: Any) -> None:
+    started = time.monotonic()
+    log.info("Connection shutdown: draining RPC, active clients=%d", server.active_clients)
+    await server.close()
+    # A migration returns its task ID immediately. A timed-out RPC can also
+    # leave a shielded write running. Keep the manager and Redis relay alive
+    # until both the jobs and their journal updates have finished.
+    log.info("Connection shutdown: RPC drained in %.3fs, waiting for ONU operations",
+             time.monotonic() - started)
+    started = time.monotonic()
+    await manager._migration_job_manager.drain()
+    await manager._operation_ledger.drain()
+    log.info("Connection shutdown: ONU operations drained in %.3fs", time.monotonic() - started)
+
+
 async def _run() -> None:
+    started = time.monotonic()
     # Explicitly distinguish the service process from Flask even though both
     # read the shared EnvironmentFile and use OLT_CONNECTION_OWNER=service.
     os.environ["OLT_CONNECTION_PROCESS"] = "service"
@@ -561,6 +579,7 @@ async def _run() -> None:
                 pass
 
         await server.start()
+        log.info("Connection startup: RPC listening after %.3fs", time.monotonic() - started)
         # Incident recovery/RCA is a background producer too. Run its periodic
         # worker beside the service-owned ConnectionManager, never in Gunicorn.
         from db import schema_init_lock, load_settings
@@ -578,8 +597,7 @@ async def _run() -> None:
         from olt_service.monitors import start_service_monitors
         monitor_state = start_service_monitors(cm)
         if monitor_state.get("enabled"):
-            import logging
-            logging.getLogger(__name__).info(
+            log.info(
                 "service OLT monitors enabled: health_targets=%s bras_targets=%s uncfg=%s",
                 monitor_state["health_targets"],
                 monitor_state.get("bras_health_targets", 0),
@@ -590,8 +608,7 @@ async def _run() -> None:
             try:
                 await asyncio.to_thread(lambda: configure_service_oxidized_timer(cm, load_settings()))
             except Exception as exc:
-                import logging
-                logging.getLogger(__name__).warning("Oxidized service timer init failed: %s", exc)
+                log.warning("Oxidized service timer init failed: %s", exc)
         # Read-only config discovery remains active regardless of monitor mode.
         while not stop.is_set():
             try:
@@ -599,19 +616,20 @@ async def _run() -> None:
             except Exception as exc:
                 # Preserve the last known good snapshot on DB outages. Never
                 # interpret a failed DB read as removal of every configured OLT.
-                import logging
-                logging.getLogger(__name__).warning(
+                log.warning(
                     "OLT inventory refresh failed: %s", type(exc).__name__)
             try:
                 await asyncio.wait_for(stop.wait(), timeout=30.0)
             except asyncio.TimeoutError:
                 pass
     finally:
+        stopping = time.monotonic()
         try:
             if server is not None:
-                await server.close()
+                await _drain_rpc(server, cm)
             if bras_warmup_task is not None:
                 if not bras_warmup_task.done():
+                    log.info("Connection shutdown: waiting for BRAS startup")
                     try:
                         await asyncio.wait_for(bras_warmup_task, timeout=15.0)
                     except asyncio.TimeoutError:
@@ -621,19 +639,28 @@ async def _run() -> None:
                     await asyncio.gather(bras_warmup_task, return_exceptions=True)
         finally:
             try:
+                log.info("Connection shutdown: stopping incident worker")
                 try:
                     from incidents import stop_background as stop_incident_background
                     await asyncio.to_thread(stop_incident_background)
                 except Exception:
-                    import logging
-                    logging.getLogger(__name__).exception("incident worker shutdown failed")
+                    log.exception("incident worker shutdown failed")
                 if cm is not None:
+                    closing = time.monotonic()
+                    log.info("Connection shutdown: closing %d OLT pools and %d BRAS clients",
+                             len(cm._olt_pools), len(cm._bras))
                     await asyncio.to_thread(cm.shutdown)
+                    log.info("Connection shutdown: manager closed in %.3fs, total %.3fs",
+                             time.monotonic() - closing, time.monotonic() - stopping)
             finally:
                 ownership.release()
 
 
 def main() -> None:
+    # Show lifecycle timings without enabling verbose per-session logging.
+    logging.basicConfig()
+    log.setLevel(getattr(logging, os.environ.get("OLT_LOG_LEVEL", "INFO").upper(), logging.INFO))
+    logging.getLogger("connection_manager.interfaces").setLevel(log.level)
     asyncio.run(_run())
 
 

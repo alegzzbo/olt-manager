@@ -551,7 +551,7 @@ class OltSession:
             self.connected = False
             raise
         except Exception as e:
-            log.warning(f'OLT {self.host}[{self.index}] connect failed: {e}')
+            log.warning(f'OLT {self.host}[{self.index}] connect failed: {str(e) or type(e).__name__}')
             await self._cleanup_connection()
             self._last_error = f'{type(e).__name__}: {e}'[:200]
             self._fail_count += 1
@@ -1616,11 +1616,10 @@ class ConnectionManager:
                         else (iface_to_c620(c[0]),) + tuple(c[1:]) if isinstance(c, (tuple, list)) and c
                         else c
                         for c in commands]
-        if host not in self._c620_logged:      # once per host/process → visible in journal
+        if host not in self._c620_logged:
             self._c620_logged.add(host)
-            log.warning(f'OLT {host}: interface naming = '
-                        f'{"C620 (gpon_onu-)" if c620 else "C320 (gpon-onu_)"}; '
-                        f'first command sent: {commands[0] if commands else None!r}')
+            log.getChild('interfaces').info('OLT %s: interface naming = %s', host,
+                                            'C620 (gpon_onu-)' if c620 else 'C320 (gpon-onu_)')
         if c620:
             pass
         elif shell_prompt != '>':
@@ -1710,12 +1709,19 @@ class ConnectionManager:
             timer.cancel()
             self._rogue_timer = None
         failures = []
-        for host in list(self._olt_pools):
+        # A pool already logs its sessions out together. Overlap the EOF
+        # waits of independent hosts while bounding simultaneous logouts.
+        slots = asyncio.Semaphore(8)
+
+        async def close_pool(host):
             try:
-                await self._close_pool_async(host)
+                async with slots:
+                    await self._close_pool_async(host)
             except Exception as exc:
                 failures.append(f"OLT pool {host}: {type(exc).__name__}")
                 log.exception('OLT pool shutdown error for %s: %r', host, exc)
+
+        await asyncio.gather(*(close_pool(host) for host in list(self._olt_pools)))
         for key, client in list(self._bras.items()):
             try:
                 await client.disconnect()
@@ -2005,7 +2011,8 @@ class ConnectionManager:
                         rows = await get_uncfg_onus_snmp(t['host'], community, timeout=15.0)
                         snmp_ok = True
                     except Exception as snmp_err:
-                        log.warning(f'uncfg SNMP failed for {t["name"]}, falling back to telnet: {snmp_err}')
+                        log.warning('uncfg SNMP failed for %s, falling back to telnet: %s',
+                                    t['name'], str(snmp_err) or type(snmp_err).__name__)
                         rows = []
 
                 # Successful empty SNMP answer is trusted for ZTE (no Telnet session).

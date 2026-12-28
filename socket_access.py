@@ -1,12 +1,13 @@
 """Socket registry with local and cross-worker Redis Pub/Sub revocation."""
 import logging
 import time
-from threading import RLock, Thread
+from threading import Event, RLock, Thread
 
 lock = RLock()
 clients = {}
 _clocks = {}
 _watcher = None
+_stop = Event()
 
 
 def forget_client(sid):
@@ -42,8 +43,7 @@ def _expire_sessions(socketio):
 
 def _watch_sessions(socketio):
     global _watcher
-    while True:
-        time.sleep(2)
+    while not _stop.wait(2):
         with lock:
             if not _clocks:
                 _watcher = None
@@ -52,6 +52,15 @@ def _watch_sessions(socketio):
             _expire_sessions(socketio)
         except Exception:
             logging.getLogger(__name__).exception('Socket.IO session expiry check failed')
+
+
+def stop_session_watcher(timeout):
+    _stop.set()
+    watcher = _watcher
+    if watcher is not None:
+        watcher.join(timeout)
+        if watcher.is_alive():
+            raise TimeoutError('session watcher did not stop')
 
 
 def watch_session(socketio, sid, session):

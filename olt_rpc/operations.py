@@ -101,6 +101,13 @@ class OperationLedger:
         result = await asyncio.shield(task)
         return {**result, "deduplicated": bool(pending)}
 
+    async def drain(self) -> None:
+        """Wait for shielded writes and journal updates after producers stop."""
+        async with self._lock:
+            tasks = [task for _, task in self._tasks.values()]
+        if tasks:
+            await asyncio.wait(tasks)
+
     async def status(self, operation_id: str) -> dict:
         async with self._lock:
             if operation_id in self._results:

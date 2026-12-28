@@ -22,12 +22,22 @@ from validators import validated, parse_copy_write, parse_copy_read_by_sn
 copy_bp = Blueprint('copy', __name__, url_prefix='/api/copy')
 
 _active_ports = set()
-_active_ports_lock = threading.Lock()
+_active_ports_lock = threading.Condition()
+
+
+def wait_for_local_copies(timeout: float) -> bool:
+    """Wait for local writes after Gunicorn has drained request handlers."""
+    with _active_ports_lock:
+        if _active_ports:
+            log.info('Web shutdown: waiting for %d local ONU transfers', len(_active_ports))
+        return _active_ports_lock.wait_for(lambda: not _active_ports, timeout=timeout)
 
 
 def _release_copy_port(port_key):
     with _active_ports_lock:
         _active_ports.remove(port_key)
+        if not _active_ports:
+            _active_ports_lock.notify_all()
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────

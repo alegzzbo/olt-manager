@@ -14,7 +14,8 @@ ExecStart=/opt/olt-man/venv/bin/gunicorn -c gunicorn.conf.py 'app:create_app()'
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
-TimeoutStopSec=30
+# Allow Gunicorn's 30s graceful timeout plus time to reap the worker.
+TimeoutStopSec=40
 KillMode=control-group
 NoNewPrivileges=true
 PrivateTmp=true

@@ -332,6 +332,13 @@ class MigrationJobManager:
         finally:
             _MIGRATION_PROGRESS.reset(token)
 
+    async def drain(self) -> None:
+        """After RPC admission stops, finish queued and running migrations."""
+        async with self._lock:
+            tasks = [task for _, task in self._jobs.values() if not task.done()]
+        if tasks:
+            await asyncio.wait(tasks)
+
     async def status(self, operation_id: str) -> dict:
         if not isinstance(operation_id, str) or not _OPERATION_ID.fullmatch(operation_id):
             raise ValueError("invalid operation_id")

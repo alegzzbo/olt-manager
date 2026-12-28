@@ -39,6 +39,19 @@ limit_request_field_size = 8190     # размер одного заголовк
 keepalive      = 5
 graceful_timeout = 30
 
+
+def post_worker_init(worker):
+    # Install only in the worker, after Flask-SocketIO has initialized.
+    from web_shutdown import WebShutdown
+    worker.olt_shutdown = WebShutdown(worker)
+    worker.olt_shutdown.start()
+
+
+def worker_exit(server, worker):
+    shutdown = getattr(worker, 'olt_shutdown', None)
+    if shutdown is not None:
+        shutdown.finish()
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 accesslog      = '-'        # stdout
 errorlog       = '-'        # stderr
