@@ -669,6 +669,8 @@ curl -X POST "http://host:5000/api/v1/onu/OLT_Name/gpon-onu_1%2F1%2F3:116/action
 | `line_profile`, `service_profile` | Определяются по SN и профилям OLT |
 | `vlan` | Берётся из сервисного профиля; если определить нельзя — `422`, передайте `vlan` явно |
 
+Если переданный `vlan` отличается от автоматически найденного или автоподбор не нашёл VLAN, без явного имени `service_profile` выбирается `simple`. В этом случае план содержит `simple_profile: true` и пустой `service_profile`. Правило действует и для `dry_run`, и для записи.
+
 Любое поле можно передать и переопределить вручную. Дополнительно поддерживаются: `replace`, `description`, `eth_vlans`, `gem_services`, `pon_mng_extra`, `interface_extra`, `dry_run` (`true` — вернуть план без записи на OLT), `force` (`true` — обойти паузу повторной регистрации).
 
 ```bash
@@ -711,6 +713,8 @@ curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
 
 ### `POST /onu/<olt>/register`
 Полная регистрация с явным заданием параметров. Обязательны `olt_port`, `sn`, `vlan`. Необязательные поля: `lead` (по умолчанию `1`), `type`, `line_profile` (автоопределение по SN, если не передан), `service_profile`, `eth_vlans`, `gem_services`, `replace`, `description`, `pon_mng_extra`, `interface_extra`.
+
+Параметр `simple_profile: true` очищает `service_profile` и отключает подбор сервисного профиля по модели C620. Линейный профиль сохраняется. На C320 команда `profile line simple` отправляется без `remote`.
 
 ```json
 {"olt_port": "gpon-olt_1/1/3", "sn": "ZTEGC1007AB2", "vlan": "1401", "lead": 5, "type": "ZTE-F660"}

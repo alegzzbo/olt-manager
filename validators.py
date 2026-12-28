@@ -213,6 +213,11 @@ def parse_reg_register(d: dict) -> dict:
                 errors[tok_key] = f'{tok_key}: недопустимый формат'
             else:
                 out[tok_key] = tok
+    if not isinstance(d.get('simple_profile', False), bool):
+        errors['simple_profile'] = 'simple_profile: ожидается true или false'
+    elif d.get('simple_profile'):
+        out['simple_profile'] = True
+        out['service_profile'] = ''
     out['replace']           = bool(d.get('replace', False))
     for key, fn in (('eth_vlans', _clean_eth_vlans), ('gem_services', _clean_gem_services)):
         try:

@@ -64,6 +64,50 @@ $
 
 
 class RegProfilesTests(unittest.TestCase):
+    def test_manual_vlan_simple_profile_survives_rpc_and_vendor_defaults(self):
+        from olt_rpc.operations import _validate_register
+        from routes import reg
+        from validators import parse_reg_register, ValidationError
+
+        payload = dict(olt='OLT-A', olt_port='gpon-olt_1/2/3', lead=4,
+                       sn='GPON12345678', vlan='201', type='1ETH-bridge')
+        with self.assertRaises(ValidationError):
+            parse_reg_register(dict(payload, simple_profile='false'))
+        self.enterContext(patch.object(reg, '_c620_mapped_types', return_value={'1ETH-bridge'}))
+        self.enterContext(patch.object(reg, 'olt_run', return_value=['']))
+        write = self.enterContext(patch.object(reg, 'olt_run_write', return_value=['OK']))
+        self.enterContext(patch.object(reg, '_start_signal_poll_bg'))
+        self.enterContext(patch.object(reg, 'audit'))
+        self.enterContext(patch('db.db_conn'))
+        self.enterContext(patch('db.execute'))
+        self.enterContext(patch('connection_manager.cm'))
+        for vendor, simple, replace in [('zte', True, False), ('zte_c620', True, True),
+                                         ('zte_c620', False, False)]:
+            with self.subTest(vendor=vendor, simple=simple):
+                cfg = dict(vendor=vendor, prompt='#', cmds={'conf_t': 'conf t', 'write': 'write'})
+                request = dict(payload, replace=replace)
+                if simple:
+                    request.update(simple_profile=True, service_profile='old-profile')
+                params = parse_reg_register(request)
+                data, _, user = _validate_register(dict(params, user='tester', operation_id='test-reg-1'))
+                with patch.object(reg, 'get_olt_config', return_value=cfg):
+                    body, code = reg._do_register(data, user)
+                self.assertEqual(code, 200, body)
+                commands = [c for c, _ in write.call_args_list[-2].args[1]]
+                self.assertEqual(body['service_profile'], '' if simple else '1ETH-bridge')
+                self.assertEqual('no onu 4' in commands, replace)
+                if vendor == 'zte':
+                    self.assertIn('onu 4 profile line simple', commands)
+                    self.assertIn('service INET gemport 1 vlan 201', commands)
+                    self.assertFalse(any(' remote ' in c for c in commands))
+                else:
+                    self.assertIn('bind-onu 4 profile line GPON', commands)
+                    self.assertIn('interface vport-1/2/3.4:1', commands)
+                    self.assertIn('service-port 1 user-vlan untagged vlan 201', commands)
+                    self.assertIn('port-identification operator-profile service-port 1 POINT', commands)
+                    self.assertEqual(any(c.startswith('bind-onu 4 profile service ') for c in commands),
+                                     not simple)
+
     def test_c320_parse_oxd_profiles_ignores_onu_type_and_handles_indent(self):
         for cfg_text in (C320_CFG, C320_TOPLEVEL_CFG):
             parsed = parse_oxd_profiles(cfg_text)

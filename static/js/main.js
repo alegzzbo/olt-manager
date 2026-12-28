@@ -2935,7 +2935,7 @@ function addGemRow(){
   row.innerHTML=`<div class="fg"><label class="fl">Имя (Inet/Cam/PVN)</label>
     <input class="fc bsm" id="gem-n-${i}" placeholder="Inet" oninput="_regClearEdited();regUpdatePreview()"></div>
     <div class="fg" style="max-width:90px"><label class="fl">VLAN</label>
-    <input class="fc bsm" id="gem-v-${i}" placeholder="100" oninput="_regClearEdited();regUpdatePreview()"></div>
+    <input class="fc bsm" id="gem-v-${i}" placeholder="100" oninput="regVlanEdited()"></div>
     <button class="btn be bic bsm" onclick="document.getElementById('gem-row-${i}').remove();_regClearEdited();regUpdatePreview()" style="margin-top:14px">✕</button>`;
   el.appendChild(row);
   _regClearEdited();
@@ -2975,6 +2975,7 @@ async function regSelect(port, sn, lead_hint, suggested_type) {
     : port;
   const olt = document.getElementById('r-olt').value;
 
+  _regResetProfileChoice();
   gv2('r-port', olt_port);
   gv2('r-sn',   sn);
   gv2('r-description', '');   // clear old description for new ONU
@@ -2987,7 +2988,7 @@ async function regSelect(port, sn, lead_hint, suggested_type) {
 
   // Run detect immediately — applies profile/vlan without waiting for lead
   const applyDetect = (d) => {
-    if(!d) return;
+    if(!d || gv('r-olt') !== olt || gv('r-sn').trim() !== sn) return;
     if(d.onu_type && !suggested_type) gv2('r-type', d.onu_type);
     _regApplyProfilesAndVlan(d);
   };
@@ -3020,7 +3021,7 @@ function _regFillProfiles(profiles) {
   const sel = document.getElementById('r-profile');
   if(!sel) return;
   const cur = sel.value;
-  sel.innerHTML = '<option value="">— simple (без remote) —</option>' +
+  sel.innerHTML = '<option value="">simple (без remote профиля)</option>' +
     profiles.map(p => `<option value="${E(p)}">${E(p)}</option>`).join('');
   // Restore selection if still present
   if(cur) sel.value = cur;
@@ -3057,6 +3058,10 @@ async function regDo(){
   const useGem        = document.getElementById('r-gem')?.checked;
 
   if(!olt||!port||!sn||!vlan){ toast('Заполните OLT, порт, SN, VLAN','warn'); return; }
+  if(REP.onu && REP.vlanChanged && !REP.confirmed) {
+    toast('VLAN изменён. Подтвердите замену или очистите SN старой ONU для обычной регистрации.', 'warn');
+    return;
+  }
   if(!gv('r-lead').trim()) { toast('Нет свободных мест на порту — регистрация невозможна','err'); return; }
 
   // Pre-compute clip text from port/lead — copy NOW while page has focus
@@ -3107,7 +3112,7 @@ async function regDo(){
     const d = await POST('/reg/register', {
       olt, olt_port:port, sn, type, vlan,
       lead: effective_lead,
-      line_profile, service_profile,
+      line_profile, service_profile, simple_profile: !service_profile && _regProfileManual,
       description,
       interface_cmds: (document.getElementById('r-iface-cmds')?.value||'').trim(),
       pon_mng_cmds: (document.getElementById('r-ponmng-cmds')?.value||'').trim(),
@@ -3157,6 +3162,7 @@ async function regDo(){
     gv2('r-lead', '');
     gv2('r-description', '');
     gv2('r-vlan', '');
+    _regResetProfileChoice();
     // Reset type to default (keep port — user likely registers on same port)
     // gv2('r-type', '');  // keep type — usually same ONU type on same port
     // Reset checkboxes
@@ -4944,9 +4950,39 @@ async function regLoadProfiles() {
   finally { setBtnLoad('btn-r-profiles', false, '📋'); }
 }
 
+// A manual choice takes precedence over pending and delayed auto-detection.
+let _regProfileManual = false;
+let _regProfileRequest = 0;
+
+function _regResetProfileChoice() {
+  _regProfileRequest++;
+  _regProfileManual = false;
+  gv2('r-profile', '');
+  document.getElementById('r-profile-warning').textContent = '';
+}
+
+function regVlanEdited() {
+  const previous = gv('r-profile');
+  const notice = document.getElementById('r-profile-warning');
+  _regProfileRequest++;
+  _regProfileManual = true;
+  gv2('r-profile', '');
+  if(!notice.textContent) {
+    const change = previous ? `Вместо «${previous}» выбран` : 'Выбран';
+    notice.textContent = `VLAN изменён вручную. ${change} simple (без remote профиля).`;
+    if(previous) toast(notice.textContent, 'warn');
+  }
+  _regInvalidateVlanMatch();
+  _regClearEdited();
+}
+
 function _regApplyProfilesAndVlan(d) {
   if(Array.isArray(d.profiles)) _regFillProfiles(d.profiles);
   if(d.line_profile) _regSetProfile('r-line-profile', d.line_profile);
+  if(_regProfileManual) {
+    regUpdatePreview();
+    return;
+  }
   _regSetProfile('r-profile', d.service_profile || '');
   if(d.vlan) {
     gv2('r-vlan', d.vlan);
@@ -4966,6 +5002,7 @@ async function regSnChanged() {
 
   try {
     const d = await POST('/reg/detect', {sn, olt});
+    if(gv('r-olt') !== olt || gv('r-sn').trim() !== sn) return;
     // Set type from line_profile (SNMP model map not available here)
     if(d.line_profile || d.onu_type) {
       gv2('r-type', d.onu_type || d.line_profile);
@@ -4976,21 +5013,25 @@ async function regSnChanged() {
 }
 
 async function regVlanFromProfile() {
-  // Called on profile select change — always fetch and update VLAN
+  const request = ++_regProfileRequest;
+  _regProfileManual = true;
+  document.getElementById('r-profile-warning').textContent = '';
+  _regClearEdited();
   const olt     = document.getElementById('r-olt').value;
   const profile = document.getElementById('r-profile').value;
+  if(!profile) return;
   if(!olt) { toast('Выберите OLT', 'warn'); return; }
-  if(!profile) {
-    // simple mode — clear vlan so user enters manually
-    return;
-  }
   try {
     const d = await POST('/reg/vlan_from_profile', {olt, profile});
+    if(request !== _regProfileRequest || gv('r-olt') !== olt || gv('r-profile') !== profile) return;
     // Always update vlan field — even if empty string (clears stale value)
     gv2('r-vlan', d.vlan || '');
+    _regClearEdited();
     if(d.vlan) toast(`VLAN ${d.vlan} ← профиль ${profile}`, 'ok');
     else toast(`Профиль ${profile}: VLAN не найден — введите вручную`, 'warn');
-  } catch(e) { toast('Ошибка получения VLAN: ' + e.message, 'err'); }
+  } catch(e) {
+    if(request === _regProfileRequest) toast('Ошибка получения VLAN: ' + e.message, 'err');
+  }
 }
 
 async function regFreeLead() {
@@ -5037,6 +5078,7 @@ function regOltSearch(q) {
 }
 
 function regOltSelect(name) {
+  if(name !== gv('r-olt')) _regResetProfileChoice();
   gv2('r-olt-search', name);
   document.getElementById('r-olt').value = name;
   document.getElementById('r-olt-dropdown').classList.add('h');
@@ -5055,6 +5097,7 @@ async function regAutoLoadProfiles(olt) {
 }
 
 function regOltSearchClear() {
+  _regResetProfileChoice();
   gv2('r-olt-search', '');
   document.getElementById('r-olt').value = '';
   document.getElementById('r-olt-dropdown').classList.add('h');
@@ -5093,22 +5136,11 @@ function regPortChanged() {
   document.getElementById('r-type-hint').textContent = '';
   // Clear stale profile value when port changes
   const profSel = document.getElementById('r-profile');
-  if(profSel) profSel.value = '';
+  if(profSel && !_regProfileManual) profSel.value = '';
   regFreeLeadAuto();
   // Delay SN check slightly so free_lead completes first (avoid read buffer collision)
   const sn = gv('r-sn').trim();
   if(sn.length >= 4) setTimeout(() => regSnChanged(), 400);
-}
-
-// Fetch VLAN when service profile changes
-async function regProfileVlan() {
-  const olt     = document.getElementById('r-olt').value;
-  const profile = gv('r-profile').trim();
-  if(!olt || !profile) return;
-  try {
-    const d = await POST('/reg/vlan_from_profile', {olt, profile});
-    if(d.vlan) { gv2('r-vlan', d.vlan); toast(`VLAN ${d.vlan} из профиля ${profile}`, 'ok'); }
-  } catch(e) {}
 }
 
 // Override regLineProfileChanged
@@ -5125,7 +5157,17 @@ function regLineProfileChanged() {
 // ════════════════════════════════════
 
 // State: {onu, lead, replace_confirmed}
-const REP = { onu: null, lead: null, confirmed: false };
+const REP = { onu: null, lead: null, confirmed: false, vlanChanged: false };
+
+function _regInvalidateVlanMatch() {
+  if(!REP.onu) return;
+  REP.vlanChanged = true;
+  REP.confirmed = false;
+  const checkbox = document.getElementById('r-replace-confirm');
+  if(checkbox) checkbox.checked = false;
+  const status = document.getElementById('r-replace-vlan');
+  if(status) status.textContent = '⚠️ VLAN изменён. Проверьте параметры и подтвердите замену ещё раз.';
+}
 
 async function regCheckReplace() {
   const olt         = document.getElementById('r-olt').value;
@@ -5186,7 +5228,7 @@ async function regCheckReplace() {
     st.style.background = color;
     st.innerHTML = `✅ Найдена: <b>${E(onu)}</b>` +
       (onSamePort ? ' <span style="color:var(--ok)">(тот же порт)</span>' : ' <span style="color:var(--warn)">(другой порт)</span>') +
-      `<br>${vlanHtml}` +
+      `<br><span id="r-replace-vlan">${vlanHtml}</span>` +
       `<br><label class="chk-row" style="margin-top:6px">
         <input type="checkbox" id="r-replace-confirm" ${d.vlan_match ? 'checked' : ''}
           onchange="REP.confirmed=this.checked">
@@ -5201,6 +5243,8 @@ async function regCheckReplace() {
     REP.onu       = onu;
     REP.lead      = lead;
     REP.confirmed = !!d.vlan_match;
+    REP.vlanChanged = false;
+    if(target_vlan !== gv('r-vlan').trim()) _regInvalidateVlanMatch();
 
     // Refresh profile/vlan/lead based on new port
     regFreeLeadAuto();

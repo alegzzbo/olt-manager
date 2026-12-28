@@ -664,7 +664,7 @@
         <div class="fr" style="margin-bottom:9px">
           <div class="fg"><label class="fl">Serial Number</label>
             <input class="fc" id="r-sn" placeholder="ZTEG12345678"
-              oninput="regSnChanged()"></div>
+              oninput="_regResetProfileChoice();regSnChanged()"></div>
           <div class="fg" style="max-width:80px"><label class="fl">Лид</label>
             <input class="fc" id="r-lead" type="number" min="1" max="128" placeholder="1"></div>
         </div>
@@ -672,7 +672,7 @@
           <div class="fg"><label class="fl">Тип ONU <span id="r-type-hint" style="color:var(--txt3);font-size:9px"></span></label>
             <input class="fc" id="r-type" placeholder="ZTE-F660 / 1ETH-bridge" oninput="regUpdatePreview()"></div>
           <div class="fg"><label class="fl">VLAN (default)</label>
-            <input class="fc" id="r-vlan" placeholder="100" oninput="_regClearEdited();regUpdatePreview()"></div>
+            <input class="fc" id="r-vlan" placeholder="100" oninput="regVlanEdited()"></div>
         </div>
         <div class="fg" style="margin-bottom:9px">
           <label class="fl">Описание ONU <span style="color:var(--txt3);font-size:9px">— необязательно, запишется в description</span></label>
@@ -682,18 +682,19 @@
           <label class="fl">Service Profile
             <span style="color:var(--txt3);font-size:9px">— пусто = simple (без remote)</span>
           </label>
-          <select class="fc" id="r-profile" onchange="regVlanFromProfile();_regClearEdited();regUpdatePreview()">
+          <select class="fc" id="r-profile" onchange="regVlanFromProfile()">
             <option value="">simple (без remote профиля)</option>
           </select>
+          <div id="r-profile-warning" role="status" style="color:var(--warn);font-size:12px"></div>
         </div>
         <!-- VLAN per port (4-port ONU) -->
         <div style="margin-bottom:9px">
           <label class="chk-row" style="margin-bottom:7px"><input type="checkbox" id="r-4port" onchange="toggle4port()"> 4-портовая ONU (VLAN на порт)</label>
           <div class="h g2" id="r-4port-div" style="gap:7px">
-            <div class="fg"><label class="fl">eth1 VLAN</label><input class="fc bsm" id="r-eth1" placeholder="100"></div>
-            <div class="fg"><label class="fl">eth2 VLAN</label><input class="fc bsm" id="r-eth2" placeholder=""></div>
-            <div class="fg"><label class="fl">eth3 VLAN</label><input class="fc bsm" id="r-eth3" placeholder=""></div>
-            <div class="fg"><label class="fl">eth4 VLAN</label><input class="fc bsm" id="r-eth4" placeholder=""></div>
+            <div class="fg"><label class="fl">eth1 VLAN</label><input class="fc bsm" id="r-eth1" placeholder="100" oninput="regVlanEdited()"></div>
+            <div class="fg"><label class="fl">eth2 VLAN</label><input class="fc bsm" id="r-eth2" placeholder="" oninput="regVlanEdited()"></div>
+            <div class="fg"><label class="fl">eth3 VLAN</label><input class="fc bsm" id="r-eth3" placeholder="" oninput="regVlanEdited()"></div>
+            <div class="fg"><label class="fl">eth4 VLAN</label><input class="fc bsm" id="r-eth4" placeholder="" oninput="regVlanEdited()"></div>
           </div>
         </div>
         <!-- GEM services -->

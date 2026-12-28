@@ -32,6 +32,89 @@ function diagnostics(html = template) {
   return {context, element};
 }
 
+function registration(vendor = 'zte') {
+  const {context: ui, element} = diagnostics();
+  const warnings = [];
+  ui.toast = (message, kind) => { if(kind === 'warn') warnings.push(message); };
+  ui.state.settings = {olts: [{name:'OLT-A', vendor}]};
+  element('r-olt').value = 'OLT-A';
+  element('r-sn').value = 'GPON12345678';
+  element('r-port').value = 'gpon-olt_1/2/3';
+  element('r-lead').value = '4';
+  element('r-profile').options = [{value:''}, {value:'bridge'}];
+  for(const id of ['r-iface-cmds', 'r-ponmng-cmds']) element(id).dataset = {};
+  ui._regApplyProfilesAndVlan({service_profile:'bridge', vlan:'100'});
+  return {ui, element, warnings};
+}
+
+test('manual VLAN drops remote, refreshes the preview and warns once per profile', () => {
+  const {ui, element, warnings} = registration();
+  for(const field of ['r-vlan','r-eth1','r-eth2','r-eth3','r-eth4']) {
+    assert.match(template, new RegExp('id="' + field + '"[^>]*oninput="regVlanEdited\\(\\)"'));
+  }
+  assert.match(script, /id="gem-v-\$\{i\}"[^>]*oninput="regVlanEdited\(\)"/);
+  assert.match(element('r-iface-cmds').value, /remote-id/);
+  assert.equal(element('r-ponmng-cmds').value, '');
+  ui._regMarkEdited(element('r-iface-cmds'));
+  for(const vlan of ['2', '20', '201']) {
+    element('r-vlan').value = vlan;
+    ui.regVlanEdited();
+  }
+  assert.equal(element('r-profile').value, '');
+  assert.equal(warnings.length, 1);
+  assert.match(element('r-profile-warning').textContent, /bridge.*simple.*без remote/);
+  assert.doesNotMatch(element('r-iface-cmds').value, /remote-id/);
+  assert.match(element('r-ponmng-cmds').value, /service INET gemport 1 vlan 201/);
+  ui._regApplyProfilesAndVlan({service_profile:'bridge', vlan:'100'});
+  assert.equal(element('r-profile').value, '');
+  assert.equal(element('r-vlan').value, '201');
+  ui._regResetProfileChoice();
+  ui._regApplyProfilesAndVlan({service_profile:'bridge', vlan:'100'});
+  assert.equal(element('r-profile').value, 'bridge');
+  assert.equal(element('r-profile-warning').textContent, '');
+});
+
+test('changing VLAN during replacement requires renewed confirmation before submitting simple', async () => {
+  const {ui, element, warnings} = registration();
+  const replacement = vm.runInContext('REP', ui);
+  Object.assign(replacement, {onu:'gpon-onu_1/2/3:4', lead:4, confirmed:true});
+  element('r-vlan').value = '201';
+  ui.regVlanEdited();
+  assert.equal(replacement.confirmed, false);
+  await ui.regDo();
+  assert.match(warnings.at(-1), /Подтвердите замену/);
+  replacement.confirmed = true;
+  ui._diagLink = ui._cpTextFallback = ui.termClear = ui.setBtnLoad = ui.termPrint = () => {};
+  let payload;
+  ui.fetch = async (_, options) => {
+    payload = JSON.parse(options.body);
+    return {ok:false, headers:{get:()=>'application/json'}, json:async()=>({error:'test'})};
+  };
+  await ui.regDo();
+  assert.equal(payload.replace, true);
+  assert.equal(payload.simple_profile, true);
+  assert.equal(payload.service_profile, '');
+  assert.equal(payload.vlan, '201');
+  assert.match(payload.pon_mng_cmds, /def-vlan 201/);
+});
+
+test('C620 keeps manual VLAN on a late profile response and allows explicit reselection', async () => {
+  const {ui, element, warnings} = registration('zte_c620');
+  ui.fetch = async () => ({ok:true, headers:{get:()=>'application/json'}, json:async()=>({vlan:'100'})});
+  const loading = ui.regVlanFromProfile();
+  element('r-vlan').value = '201';
+  ui.regVlanEdited();
+  await loading;
+  assert.equal(element('r-profile').value, '');
+  assert.match(element('r-iface-cmds').value, /user-vlan untagged vlan 201/);
+  element('r-profile').value = 'bridge';
+  await ui.regVlanFromProfile();
+  assert.equal(element('r-profile').value, 'bridge');
+  assert.equal(element('r-profile-warning').textContent, '');
+  assert.equal(warnings.length, 1);
+  assert.match(element('r-iface-cmds').value, /user-vlan untagged vlan 100/);
+});
+
 test('PORT starts with the latest hour and keeps day and hour boundaries disjoint', () => {
   const {context: ui, element} = diagnostics();
   element('d-port-filter').value = 'all';
