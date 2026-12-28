@@ -400,6 +400,7 @@ def create_app() -> Flask:
         app.register_blueprint(bp)
 
     # ── One-time background init (safe under gunicorn --preload or not) ──────
+    app.extensions['olt_stop_background'] = _stop_background
     _do_background_init(cm, load_settings)
 
     # ── SocketIO — threading mode, compatible with CM asyncio loop ───────────
@@ -472,9 +473,9 @@ def create_app() -> Flask:
         import threading
 
         def _warmup():
-            import time
             try:
-                time.sleep(2)
+                if _stopping.wait(2):
+                    return
                 from olt_driver import _get_olt_cfg_cache
                 from connection_manager import cm
                 seen, cfgs = set(), []
@@ -513,6 +514,31 @@ def create_app() -> Flask:
 
 
 _init_done = threading.Event()
+_stopping = threading.Event()
+
+
+def _stop_background(remaining):
+    """Run after gthread drains requests, only in the exiting web process."""
+    from cluster_state import stop_control_subscriber
+    from connection_manager import cm
+    from incidents import stop_background
+    from routes.copy_onu import wait_for_local_copies
+    from socket_access import stop_session_watcher
+
+    _stopping.set()
+    # Local transfers return a task ID before they finish. cm.shutdown()
+    # cancels background tasks, so let those writes finish first.
+    if not wait_for_local_copies(remaining):
+        log.warning('Web shutdown: local ONU transfer still active at deadline')
+    if not _init_done.wait(1):
+        log.warning('Web shutdown: background initialization still pending')
+    for stop, timeout in ((stop_session_watcher, 1), (stop_control_subscriber, 1),
+                          (stop_background, 3), (cm.shutdown, 5)):
+        try:
+            stop(timeout=timeout)
+        except Exception:
+            log.exception('Web shutdown: failed to stop %s', stop.__name__)
+
 
 def _do_background_init(cm, load_settings):
     """
@@ -531,6 +557,8 @@ def _do_background_init(cm, load_settings):
                 migrate_db()
                 ensure_default_users()
                 ensure_tables()
+            if _stopping.is_set():
+                return
             start_background()
 
             s = load_settings()

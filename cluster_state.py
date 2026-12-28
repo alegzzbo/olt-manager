@@ -39,6 +39,7 @@ _client: Any = None
 _sub_lock = threading.Lock()
 _sub_thread: threading.Thread | None = None
 _sub_url: str | None = None
+_sub_stop = threading.Event()
 
 _UNLOCK_LUA = """
 if redis.call('get', KEYS[1]) == ARGV[1] then
@@ -298,6 +299,15 @@ def _new_pubsub_redis(url: str):
     )
 
 
+def stop_control_subscriber(timeout: float) -> None:
+    _sub_stop.set()
+    thread = _sub_thread
+    if thread is not None:
+        thread.join(timeout)
+        if thread.is_alive():
+            raise TimeoutError('Redis control subscriber did not stop')
+
+
 def start_control_subscriber(handlers: dict[str, Callable[[dict], None]]) -> bool:
     """Start a background daemon listener on Redis control Pub/Sub if configured."""
     global _sub_thread, _sub_url
@@ -310,7 +320,7 @@ def start_control_subscriber(handlers: dict[str, Callable[[dict], None]]) -> boo
             return True
 
         def _loop():
-            while True:
+            while not _sub_stop.is_set():
                 sub_url = _state_redis_url()
                 if not sub_url:
                     return
@@ -322,7 +332,8 @@ def start_control_subscriber(handlers: dict[str, Callable[[dict], None]]) -> boo
                         return
                     ps = sub_client.pubsub(ignore_subscribe_messages=True)
                     ps.subscribe(_CONTROL_CHANNEL)
-                    for raw in ps.listen():
+                    while not _sub_stop.is_set():
+                        raw = ps.get_message(timeout=0.25)
                         if not isinstance(raw, dict) or raw.get("type") != "message":
                             continue
                         try:
@@ -339,7 +350,7 @@ def start_control_subscriber(handlers: dict[str, Callable[[dict], None]]) -> boo
                                 log.exception("control handler failed for %s", data.get("event"))
                 except Exception as exc:
                     log.debug("cluster_state subscriber reconnect: %s", exc)
-                    time.sleep(1.0)
+                    _sub_stop.wait(1.0)
                 finally:
                     if ps is not None:
                         try:

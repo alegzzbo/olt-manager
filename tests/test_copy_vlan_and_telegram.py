@@ -162,6 +162,8 @@ class CopyWriteTests(unittest.TestCase):
         return self.client.post('/api/copy/write', json={**self.payload, **changes})
 
     def test_concurrent_alias_is_rejected_then_port_is_read_again(self):
+        from routes.copy_onu import wait_for_local_copies
+
         jobs = []
         with (patch('connection_manager.cm._submit_bg', side_effect=jobs.append),
               patch('routes.copy_onu.olt_run_write')):
@@ -171,7 +173,9 @@ class CopyWriteTests(unittest.TestCase):
             self.assertEqual(self.state_reads, 1)
             self.assertEqual(self.post(target_port='gpon-olt_1/1/2').status_code, 200)
             for job in jobs:
+                self.assertFalse(wait_for_local_copies(0))
                 asyncio.run(job())
+            self.assertTrue(wait_for_local_copies(0))
             jobs.clear()
             self.state = ['gpon-onu_1/1/1:1 enable enable working 1(GPON)']
             second = self.post()
