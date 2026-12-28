@@ -271,8 +271,8 @@ def cmd(olt_cfg: dict, key: str, **fmt) -> str:
     fmt.pop('vport_idx', None)
     try:
         return template.format(**fmt)
-    except KeyError as e:
-        log.error(f"cmd template {key!r} missing key {e}: {template!r}")
+    except KeyError:
+        log.error(f"cmd template {key!r} missing a parameter")
         return template
 
 

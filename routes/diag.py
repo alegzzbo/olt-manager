@@ -576,9 +576,8 @@ def port_action():
             return jsonify({'error': f'Неизвестное действие: {action}'}), 400
         # checked=True: отказ OLT («Invalid input», %Error…) и таймаут ожидания приглашения
         # поднимаются как ошибка, а не молча превращаются в «выполнено».
-        log.info(f'port_action {action} {olt_name} onu={onu_addr!r} cmds={[c[0] if isinstance(c, (tuple, list)) else c for c in cmds]}')
+        log.info(f'port_action {action} {olt_name} onu={onu_addr!r} commands={len(cmds)}')
         outs = olt_run_write(olt_name, cmds, 30, checked=True)
-        log.info(f'port_action {action} {olt_name} result={[str(o)[:120] for o in outs]}')
         _raise_if_error(outs)
         audit(user, f'port_action:{action}', olt_name,
               f'onu={onu_addr}' + (f' ports={ports}' if ports else ''))
@@ -976,9 +975,8 @@ def olt_clock():
             now = _dt.datetime(lt.tm_year, lt.tm_mon, lt.tm_mday,
                                lt.tm_hour, lt.tm_min, lt.tm_sec)
             ts = now.strftime('%H:%M:%S %b ') + str(now.day) + now.strftime(' %Y')
-            log.info(f'clock set command: "clock set {ts}"')
+            log.info(f'clock set requested for {olt_name}')
             outs = olt_run(olt_name, [(f'clock set {ts}', p)], 10)
-            log.info(f'clock set result: {outs}')
         else:
             outs = olt_run(olt_name, [('show clock', p)], 10)
         return jsonify({'raw': outs[0] if outs else ''})

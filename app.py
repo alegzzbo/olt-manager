@@ -115,6 +115,8 @@ def _get_or_create_secret() -> str:
         with dist_lock('secret_key_init', ttl_sec=15, wait_sec=10.0):
             invalidate_settings_cache()
             s = load_settings()
+            if str(s.get('_secret_key', '')).startswith('enc:'):
+                raise RuntimeError('Не удалось расшифровать ключ сессий, проверьте OLT_ENCRYPT_KEY')
             if s.get('_secret_key'):
                 return s['_secret_key']
             key = secrets.token_hex(32)
@@ -177,9 +179,6 @@ def create_app() -> Flask:
         from werkzeug.middleware.proxy_fix import ProxyFix
         app.wsgi_app = ProxyFix(app.wsgi_app, x_for=_n_proxies, x_proto=_n_proxies,
                                 x_host=0, x_port=0, x_prefix=0)
-    if not os.environ.get('OLT_ENCRYPT_KEY', '').strip():
-        log.warning('OLT_ENCRYPT_KEY не задан: ключ шифрования паролей хранится в той же БД, '
-                    'что и шифртекст. Для продакшена задайте OLT_ENCRYPT_KEY.')
 
     app.config['SESSION_COOKIE_HTTPONLY'] = True
     app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
@@ -190,9 +189,6 @@ def create_app() -> Flask:
     # Set OLT_HTTPS=1 in environment when the app is served behind HTTPS
     app.config['SESSION_COOKIE_SECURE'] = os.environ.get('OLT_HTTPS', '0') == '1'
 
-    # ZTE C620 naming (gpon_onu-1/1/1:1) → canonical (gpon-onu_1/1/1:1) for every
-    # request: JSON body, query string and URL path args. Routes/validators then
-    # only ever see the canonical form; conversion back happens at the OLT boundary.
     # Лимит тела: 2 МБ для всех; импорт Telegram (multipart) — до 256 МБ, но только после входа.
     # Вызывается первым: лимит должен действовать до любого чтения тела (в т.ч. get_json ниже).
     _BIG_UPLOAD_PATHS = {'/api/address/import'}
@@ -210,30 +206,34 @@ def create_app() -> Flask:
         from flask import jsonify
         return jsonify(error='Слишком большой запрос'), 413
 
-    # ZTE C620 naming (gpon_onu-1/1/1:1) → canonical (gpon-onu_1/1/1:1) for every
-    # request: JSON body, query string and URL path args. Routes/validators then
-    # only ever see the canonical form; conversion back happens at the OLT boundary.
+    # Normalize C620 interface fields in JSON, query strings and path arguments.
+    # Credentials, descriptions and other opaque values must stay unchanged.
+    iface_fields = frozenset({
+        'onu', 'onu_addr', 'onu_iface', 'onu_port', 'olt_port', 'pon_port',
+        'port', 'ports', 'selected_port', 'source_port', 'target_port', 'new_port',
+    })
+
     @app.before_request
     def _canon_iface_names():
         from flask import request, jsonify
         from validators import canon_iface
 
-        def walk(o, depth=0):
+        def walk(o, field=None, depth=0):
             if depth > 64:
                 raise ValueError('json too deep')
             if isinstance(o, str):
-                return canon_iface(o)
+                return canon_iface(o) if field in iface_fields else o
             if isinstance(o, list):
                 for i, v in enumerate(o):
-                    o[i] = walk(v, depth + 1)
+                    o[i] = walk(v, field, depth + 1)
             elif isinstance(o, dict):
-                for k, v in list(o.items()):
-                    o[k] = walk(v, depth + 1)
+                for k, v in o.items():
+                    o[k] = walk(v, k, depth + 1)
             return o
 
         if request.view_args:
-            for k, v in list(request.view_args.items()):
-                request.view_args[k] = canon_iface(v)
+            for k in iface_fields.intersection(request.view_args):
+                request.view_args[k] = canon_iface(request.view_args[k])
         if request.is_json:
             try:
                 body = request.get_json(silent=True)
@@ -241,14 +241,12 @@ def create_app() -> Flask:
                     walk(body)          # in place — get_json() result is cached
             except (RecursionError, ValueError):
                 return jsonify(error='Некорректный JSON'), 400
-        if request.args:
-            try:
-                args = request.args.copy()
-                for k in list(args.keys()):
-                    args.setlist(k, [canon_iface(v) for v in args.getlist(k)])
-                request.args = args
-            except Exception:
-                pass
+        fields = iface_fields.intersection(request.args)
+        if fields:
+            args = request.args.copy()
+            for k in fields:
+                args.setlist(k, [canon_iface(v) for v in args.getlist(k)])
+            request.args = args
 
     # Restrict users with role == 'installer' strictly to /installer and allowed APIs
     @app.before_request
@@ -405,6 +403,11 @@ def create_app() -> Flask:
 
     # ── SocketIO — threading mode, compatible with CM asyncio loop ───────────
     from flask import jsonify as _jsonify
+    from crypto import CryptoUnavailable
+
+    @app.errorhandler(CryptoUnavailable)
+    def err_crypto_unavailable(e):
+        return _jsonify(error='Секреты не сохранены. Проверьте OLT_ENCRYPT_KEY и cryptography.'), 503
 
     @app.errorhandler(400)
     def err_400(e): return _jsonify(error=str(e.description)), 400

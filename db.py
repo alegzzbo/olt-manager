@@ -911,7 +911,7 @@ def migrate_db() -> None:
 
         # ── 3. Import settings.json → app_settings ────────────────────────────
         n_settings = conn.execute(
-            "SELECT COUNT(*) FROM app_settings WHERE key='main'"
+            "SELECT COUNT(*) FROM app_settings WHERE key NOT IN ('_enc_key', '_enc_key_sha256', '_secret_key')"
         ).fetchone()[0]
 
         if n_settings == 0:
@@ -919,13 +919,20 @@ def migrate_db() -> None:
             if os.path.exists(SETTINGS_FILE):
                 with open(SETTINGS_FILE, encoding='utf-8') as f:
                     raw = json.load(f)
-                raw.pop('db', None)
-                conn.execute(
-                    "INSERT INTO app_settings (key, value) VALUES ('main', ?)",
-                    (json.dumps(raw, ensure_ascii=False),)
-                )
-                conn.commit()
-                log.info(f'migrate_db: imported settings from {SETTINGS_FILE}')
+                for internal in ('db', '_enc_key', '_enc_key_sha256'):
+                    raw.pop(internal, None)
+                from crypto import CryptoUnavailable, encrypt_settings
+                try:
+                    stored = encrypt_settings(raw, strict=True)
+                except CryptoUnavailable as exc:
+                    log.warning('migrate_db: settings import deferred: %s', exc)
+                else:
+                    conn.execute(
+                        "INSERT INTO app_settings (key, value) VALUES ('main', ?)",
+                        (json.dumps(stored, ensure_ascii=False),)
+                    )
+                    conn.commit()
+                    log.info(f'migrate_db: imported settings from {SETTINGS_FILE}')
             else:
                 log.info('migrate_db: no settings.json found, starting fresh')
 

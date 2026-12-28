@@ -153,6 +153,30 @@ class AppSecurityTests(unittest.TestCase):
             self.assertEqual(self.login(username='ghost', password='x').status_code, 401)
             self.assertEqual(self.login().status_code, 200)
 
+    def test_interface_like_password_reaches_login_unchanged(self):
+        password = 'test gpon_onu-1/1/1:1'
+        users = {'bob': dict(self.USERS['bob'], password=generate_password_hash(password))}
+        with patch('auth.load_users', return_value=users):
+            self.assertEqual(self.login(username='bob', password=password).status_code, 200)
+
+    def test_only_interface_fields_are_normalized(self):
+        from flask import request
+        onu, port = 'gpon_onu-1/1/1:1', 'gpon_olt-1/1/1'
+        body = {'target_port': port, 'matches': [{'onu_iface': onu, 'description': onu}],
+                'token': port, 'ports': [port], 'password': onu}
+        with self.app.test_request_context('/local', method='POST', json=body,
+                                           query_string={'port': [port, port], 'login': onu}):
+            request.view_args = {'onu_addr': onu, 'olt_name': port}
+            normalize = next(f for f in self.app.before_request_funcs[None] if f.__name__ == '_canon_iface_names')
+            normalize()
+            self.assertEqual(request.get_json(), {
+                'target_port': 'gpon-olt_1/1/1', 'ports': ['gpon-olt_1/1/1'],
+                'matches': [{'onu_iface': 'gpon-onu_1/1/1:1', 'description': onu}],
+                'token': port, 'password': onu})
+            self.assertEqual(request.args.getlist('port'), ['gpon-olt_1/1/1'] * 2)
+            self.assertEqual(request.args['login'], onu)
+            self.assertEqual(request.view_args, {'onu_addr': 'gpon-onu_1/1/1:1', 'olt_name': port})
+
     def test_spoofed_xff_does_not_bypass_login_limit(self):
         with patch('auth.load_users', return_value=self.USERS):
             codes = [self.login(username='bob', password='wrong',
@@ -374,6 +398,18 @@ class SessionTimeoutTests(unittest.TestCase):
             self.assertEqual(post(offsets).status_code, 200)
             self.assertEqual(save.call_args.args[0]['incidents'], offsets)
 
+    def test_admin_gets_actionable_error_without_encryption_key(self):
+        self.login()
+        self.user['role'] = 'admin'
+        with patch('routes.settings.load_settings', return_value=self.settings), \
+             patch.dict(os.environ, {'OLT_ENCRYPT_KEY': ''}), patch('db.execute') as execute:
+            response = self.client.post('/api/settings', headers=self.XHR,
+                                        json={'olt_credentials': {'password': 'private-value'}})
+            self.assertEqual(response.status_code, 503)
+            self.assertIn('OLT_ENCRYPT_KEY', response.json['error'])
+            self.assertNotIn('private-value', response.json['error'])
+            execute.assert_not_called()
+
     def test_admin_can_save_only_valid_timeout(self):
         self.login()
         self.assertEqual(self.client.post('/api/settings', json=self.settings, headers=self.XHR).status_code, 403)
@@ -494,6 +530,29 @@ class CryptoStrictTests(unittest.TestCase):
     SETTINGS = {'olts': [{'name': 'o', 'password': 'pw'}], 'api_keys': [{'name': 'k', 'key': 'secretkey'}],
                 'esb': {'token': 'esbtok', 'url': 'https://esb.example.com/webhook/abc'}, '_secret_key': 'sess'}
 
+    def test_no_database_key_created_without_environment_key(self):
+        with patch.dict(os.environ, {'OLT_ENCRYPT_KEY': ''}), \
+             patch('crypto._fernet_cache', None), patch('crypto._fernet_source', None), \
+             patch('db.db_conn'), patch('db.fetchone', return_value=None), patch('db.execute') as execute:
+            self.assertIsNone(crypto._get_fernet())
+            with self.assertRaises(crypto.CryptoUnavailable):
+                crypto.encrypt_settings(self.SETTINGS, strict=True)
+            execute.assert_not_called()
+
+    def test_legacy_key_is_read_only_until_moved_to_environment(self):
+        key = Fernet.generate_key()
+        stored = 'enc:' + Fernet(key).encrypt(b'old').decode()
+        with patch.dict(os.environ, {'OLT_ENCRYPT_KEY': ''}), \
+             patch('crypto._fernet_cache', None), patch('crypto._fernet_source', None), \
+             patch('db.db_conn'), patch('db.fetchone', return_value={'value': key.decode()}):
+            self.assertEqual(crypto.decrypt_value(stored), 'old')
+            with self.assertRaises(crypto.CryptoUnavailable):
+                crypto.encrypt_settings(self.SETTINGS, strict=True)
+            os.environ['OLT_ENCRYPT_KEY'] = key.decode()
+            encrypted = crypto.encrypt_settings(self.SETTINGS, strict=True)
+            self.assertEqual(crypto.decrypt_settings(encrypted), self.SETTINGS)
+            self.assertEqual(crypto.decrypt_value(stored), 'old')
+
     def test_fail_closed_without_cipher(self):
         with patch('crypto._get_fernet', return_value=None):
             with self.assertRaises(crypto.CryptoUnavailable):
@@ -523,6 +582,37 @@ class CryptoStrictTests(unittest.TestCase):
         with patch.dict(os.environ, {'OLT_ENCRYPT_KEY': 'not-a-fernet-key'}), \
              patch('db.get_db', side_effect=AssertionError('ключ из БД использоваться не должен')):
             self.assertIsNone(crypto._get_fernet_uncached())
+
+    def test_sqlite_import_encrypts_before_insert_and_skips_existing_settings(self):
+        import json
+        import tempfile
+        from contextlib import closing
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch('db.DB_PATH', str(Path(tmp) / 'import.db')), \
+             patch('config.SETTINGS_FILE', str(Path(tmp) / 'settings.json')), \
+             patch.dict(os.environ, {'OLT_ENCRYPT_KEY': ''}), \
+             patch('crypto._fernet_cache', None), patch('crypto._fernet_source', None):
+            Path(tmp, 'settings.json').write_text(json.dumps(self.SETTINGS), encoding='utf-8')
+            db.init_db()
+
+            def rows():
+                with closing(db._connect_sqlite()) as conn:
+                    return dict(conn.execute('SELECT key, value FROM app_settings'))
+
+            db.migrate_db()
+            self.assertNotIn('main', rows())
+            os.environ['OLT_ENCRYPT_KEY'] = Fernet.generate_key().decode()
+            db.migrate_db()
+            stored = json.loads(rows()['main'])
+            self.assertTrue(stored['olts'][0]['password'].startswith('enc:'))
+            self.assertEqual(crypto.decrypt_settings(stored), self.SETTINGS)
+            with closing(db._connect_sqlite()) as conn:
+                conn.execute("DELETE FROM app_settings WHERE key='main'")
+                conn.execute("INSERT INTO app_settings (key, value) VALUES ('olts', '[]')")
+                conn.commit()
+            db.migrate_db()
+            self.assertNotIn('main', rows())
 
 
 class MiscTests(unittest.TestCase):

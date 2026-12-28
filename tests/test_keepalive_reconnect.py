@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from connection_manager import ConnectionManager, OltSession
+from connection_manager import BrasClient, ConnectionManager, OltPool, OltSession
 
 
 def _make_session():
@@ -22,7 +22,78 @@ def _make_session():
     return sess
 
 
+class BrasKeepaliveTests(unittest.IsolatedAsyncioTestCase):
+    async def test_eof_and_io_error_replace_keepalive_without_self_cancellation(self):
+        for failure in ('', OSError('closed')):
+            with self.subTest(failure=failure):
+                client = BrasClient('bras.test', 'u', 'p', 'BRAS')
+                client.connected = True
+                client.writer = old_writer = Mock()
+                client.reader = Mock(read=AsyncMock(side_effect=[failure]))
+                new_reader = Mock(read=AsyncMock(side_effect=['Username:', 'Password:', '#', '#']))
+                new_writer = Mock()
+                # Only the old task should enter reconnect. The new one waits.
+                async def sleep(_seconds, original=client, writer=old_writer):
+                    if original.writer is not writer:
+                        await asyncio.Event().wait()
+
+                with patch('connection_manager.asyncio.sleep', sleep), \
+                     patch('connection_manager.telnetlib3.open_connection',
+                           AsyncMock(return_value=(new_reader, new_writer))) as connect:
+                    old_task = client._ka_task = asyncio.create_task(client._keepalive())
+                    await asyncio.wait_for(old_task, 1)
+                    new_task = client._ka_task
+                    try:
+                        self.assertTrue(client.connected)
+                        self.assertIs(client.writer, new_writer)
+                        old_writer.close.assert_called_once()
+                        connect.assert_awaited_once()
+                        self.assertIsNot(old_task, new_task)
+                        self.assertFalse(new_task.done())
+                    finally:
+                        await client.disconnect()
+                        if new_task:
+                            await asyncio.gather(new_task, return_exceptions=True)
+
+
 class KeepaliveReconnectTests(unittest.TestCase):
+    def test_send_error_and_slow_command_do_not_log_payload(self):
+        async def run():
+            sess = _make_session()
+            sess.reader.at_eof.return_value = False
+            sess._read_until = AsyncMock(side_effect=OSError('private-value'))
+            with patch.object(sess, '_is_socket_alive', return_value=True):
+                with self.assertRaises(ConnectionError):
+                    await sess.send('description private-value', '#', 1, checked=True, drain=False)
+            pool = OltPool.__new__(OltPool)
+            pool.host = 'olt.test'
+            fake = Mock(connected=True, send=AsyncMock(return_value=''))
+            with patch('connection_manager._monotime') as clock:
+                clock.monotonic.side_effect = [0, 3]
+                await pool._run_batch(fake, ['description private-value'], '#', 1, False)
+
+        with self.assertLogs('connection_manager', 'INFO') as logs:
+            asyncio.run(run())
+        text = '\n'.join(logs.output)
+        self.assertIn('OSError', text)
+        self.assertIn('slow command', text)
+        self.assertNotIn('private-value', text)
+
+    def test_prompt_timeout_does_not_log_response_tail(self):
+        sess = _make_session()
+
+        async def delayed_read(size):
+            if sess.reader.read.await_count == 1:
+                return b'private-value'
+            await asyncio.sleep(1)
+
+        sess.reader.read = AsyncMock(side_effect=delayed_read)
+        with self.assertLogs('connection_manager', 'WARNING') as logs:
+            with self.assertRaises(TimeoutError):
+                asyncio.run(sess._read_until('#', 0.05))
+        self.assertIn('13 bytes', logs.output[0])
+        self.assertNotIn('private-value', logs.output[0])
+
     def test_cleanup_connection_does_not_cancel_current_ka_task(self):
         async def run():
             sess = _make_session()

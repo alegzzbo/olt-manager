@@ -951,15 +951,13 @@ def duplicates_delete():
             # timeout and we can log each step independently.
             log.info(f'duplicates_delete: {olt_name} running {len(cmds)} delete cmds for {deleted}')
             del_outs = olt_run_write(olt_name, cmds, timeout=30, checked=True)
-            log.info(f'duplicates_delete: {olt_name} delete cmds done, outputs: {del_outs}')
             bad_del = next((o for o in del_outs or [] if isinstance(o, str) and o.startswith('ERROR:')), None)
             if bad_del:
                 raise OltOutputError(bad_del)
 
             write_cmd = vcmd(cfg, 'write')
-            log.info(f'duplicates_delete: {olt_name} running write ({write_cmd!r})')
+            log.info(f'duplicates_delete: {olt_name} running write')
             write_outs = olt_run_write(olt_name, [(write_cmd, p)], timeout=90, checked=True)
-            log.info(f'duplicates_delete: {olt_name} write done: {write_outs}')
             bad_wr = next((o for o in write_outs or [] if isinstance(o, str) and o.startswith('ERROR:')), None)
             if bad_wr:
                 raise OltOutputError(bad_wr)
