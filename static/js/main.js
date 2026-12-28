@@ -20,12 +20,21 @@ const S = {
   gemRowCount: 0,
 };
 
-function themeApply(t) {
+let _themeSelectSeq = 0;
+let _lastLocalThemeWrite = { theme: null, at: 0 };
+
+function themeApply(t, opts = {}) {
   const theme = THEMES.includes(t) ? t : 'dark';
+  const persist = opts.persist !== false;
   document.documentElement.setAttribute('data-theme', theme);
   const meta = document.querySelector('meta[name="color-scheme"]');
   if(meta) meta.content = LIGHT_THEMES.includes(theme) ? 'light' : 'dark';
-  try { localStorage.setItem('theme', theme); } catch(e) {}
+  if(persist) {
+    try {
+      localStorage.setItem('theme', theme);
+      _lastLocalThemeWrite = { theme, at: Date.now() };
+    } catch(e) {}
+  }
   if(typeof S !== 'undefined') S.theme = theme;
   const el = document.getElementById('btn-theme');
   if(el) {
@@ -39,13 +48,18 @@ function themeApply(t) {
 (function(){
   let t = 'dark';
   try { t = localStorage.getItem('theme') || 'dark'; } catch(e) {}
-  themeApply(t);
+  themeApply(t, { persist: false });
 })();
 
 function themeSelect(next) {
   const theme = THEMES.includes(next) ? next : 'dark';
+  _themeSelectSeq += 1;
   themeApply(theme);
-  POST('/auth/prefs', {key: 'theme', value: theme}).catch(()=>{});
+  POST('/auth/prefs', {key: 'theme', value: theme}).catch(err => {
+    if(typeof toast === 'function') {
+      toast('Не удалось сохранить тему: ' + (err && err.message ? err.message : err), 'warn');
+    }
+  });
 }
 
 async function themeToggle() {
@@ -57,17 +71,26 @@ async function themeToggle() {
 }
 
 window.addEventListener('storage', e => {
-  if(e.key === 'theme' && e.newValue) themeApply(e.newValue);
+  if(e.key !== 'theme' || !e.newValue || !THEMES.includes(e.newValue)) return;
+  if(e.newValue === 'dark'
+     && _lastLocalThemeWrite.theme
+     && _lastLocalThemeWrite.theme !== 'dark'
+     && e.oldValue === _lastLocalThemeWrite.theme
+     && Date.now() - _lastLocalThemeWrite.at < 1500) {
+    return;
+  }
+  themeApply(e.newValue, { persist: false });
 });
 
 async function themeLoad() {
   // Already applied from localStorage — just sync from server in background
+  const seq = _themeSelectSeq;
   try {
     const d = await GET('/auth/prefs');
     const serverTheme = THEMES.includes(d.theme) ? d.theme : 'dark';
     let cur = 'dark';
     try { cur = localStorage.getItem('theme') || 'dark'; } catch(e) {}
-    if(serverTheme !== cur) {
+    if(seq === _themeSelectSeq && (serverTheme !== cur || S.theme !== serverTheme)) {
       themeApply(serverTheme);
     }
     // Merge all prefs into S.settings.user_prefs

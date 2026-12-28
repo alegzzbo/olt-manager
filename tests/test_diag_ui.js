@@ -369,3 +369,92 @@ test('OLT selection clears rows of the previous station', () => {
   assert.equal(element('d-olt-state-tbody').innerHTML, '');
   assert.equal(ui.oltState.states.length, 0);
 });
+
+function themeHarness(initial = 'dark') {
+  const attrs = {};
+  const listeners = new Map();
+  const store = new Map(initial ? [['theme', initial]] : []);
+  const writes = [];
+  const toasts = [];
+  const meta = {content: 'light dark'};
+  const sel = {tagName: 'SELECT', value: initial || 'dark'};
+  const context = vm.createContext({
+    window: {
+      addEventListener(type, fn) {
+        if(!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+    },
+    setInterval() {},
+    fetch: async () => ({ok: false, status: 500, headers: {get: () => 'application/json'}, json: async () => ({})}),
+    localStorage: {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, v); writes.push([k, v]); },
+    },
+    document: {
+      getElementById: id => (id === 'btn-theme' ? sel : null),
+      addEventListener() {},
+      querySelector: s => (s.includes('color-scheme') ? meta : null),
+      documentElement: {setAttribute: (k, v) => { attrs[k] = v; }},
+    },
+  });
+  vm.runInContext(script + '\nthis.state = S;', context);
+  context.toast = (msg, kind) => toasts.push({msg, kind});
+  const emitStorage = event => {
+    for(const fn of listeners.get('storage') || []) fn(event);
+  };
+  return {ui: context, attrs, store, writes, toasts, meta, sel, emitStorage};
+}
+
+test('paper theme ignores immediate stale-tab dark bounce-back storage event', () => {
+  const h = themeHarness('dark');
+  h.ui.fetch = async () => ({ok: true, headers: {get: () => 'application/json'}, json: async () => ({ok: true})});
+  h.ui.themeSelect('paper');
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.equal(h.sel.value, 'paper');
+  assert.equal(h.meta.content, 'light');
+  assert.deepEqual(h.writes, [['theme', 'paper']]);
+
+  h.emitStorage({key: 'theme', oldValue: 'paper', newValue: 'dark'});
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.equal(h.sel.value, 'paper');
+  assert.equal(h.meta.content, 'light');
+  assert.equal(h.ui.state.theme, 'paper');
+  assert.deepEqual(h.writes, [['theme', 'paper']]);
+});
+
+test('storage listener ignores unknown themes and applies valid themes without writing back', () => {
+  const h = themeHarness('paper');
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.deepEqual(h.writes, []);
+
+  h.emitStorage({key: 'theme', oldValue: 'paper', newValue: 'future-theme'});
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.equal(h.sel.value, 'paper');
+  assert.deepEqual(h.writes, []);
+
+  h.emitStorage({key: 'theme', oldValue: 'paper', newValue: 'marine'});
+  assert.equal(h.attrs['data-theme'], 'marine');
+  assert.equal(h.sel.value, 'marine');
+  assert.equal(h.meta.content, 'dark');
+  assert.deepEqual(h.writes, []);
+});
+
+test('slow themeLoad does not overwrite theme selected while /auth/prefs is in flight', async () => {
+  const h = themeHarness('dark');
+  let resolvePrefs;
+  h.ui.fetch = (url, opts = {}) => {
+    if(url === '/api/auth/prefs' && (!opts.method || opts.method === 'GET')) {
+      return new Promise(resolve => { resolvePrefs = resolve; });
+    }
+    return Promise.resolve({ok: true, headers: {get: () => 'application/json'}, json: async () => ({ok: true})});
+  };
+  const loadPromise = h.ui.themeLoad();
+  h.ui.themeSelect('paper');
+  resolvePrefs({ok: true, headers: {get: () => 'application/json'}, json: async () => ({theme: 'dark'})});
+  await loadPromise;
+  assert.equal(h.attrs['data-theme'], 'paper');
+  assert.equal(h.sel.value, 'paper');
+  assert.equal(h.meta.content, 'light');
+  assert.equal(h.ui.state.theme, 'paper');
+});
