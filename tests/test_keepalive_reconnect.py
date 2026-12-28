@@ -57,6 +57,34 @@ class BrasKeepaliveTests(unittest.IsolatedAsyncioTestCase):
 
 
 class KeepaliveReconnectTests(unittest.TestCase):
+    def test_warm_batch_drains_input_once_and_waits_for_each_prompt_without_pauses(self):
+        async def run():
+            with patch('connection_manager._get_olt_pool_size', return_value=1):
+                pool = OltPool('olt.test', 'u', 'p', 'Username:', 'Password:', '#', '')
+            sess = pool.sessions[0]
+            sess.connected = True
+            sess.writer = Mock(drain=AsyncMock())
+            sess.reader = Mock()
+            sess.reader.at_eof.return_value = False
+            sess.reconnect = AsyncMock()
+            commands = ['show clock', 'show saved-config', 'show version']
+            chunks = [b'stale\r\n', asyncio.TimeoutError(),
+                      b'one\r\n', b'OLT#', b'two\r\nOLT#', b'three\r\nOLT#']
+            sess.reader.read = AsyncMock(side_effect=chunks)
+            # Each send must follow the preceding prompt, with no extra input drain.
+            reads_at_send = []
+            sess.writer.write.side_effect = lambda _: reads_at_send.append(sess.reader.read.await_count)
+            with patch.object(sess, '_is_socket_alive', return_value=True), \
+                 patch('connection_manager.asyncio.sleep', new_callable=AsyncMock) as sleep:
+                results = await pool.run_commands(commands, '#')
+            self.assertEqual(results, ['one', 'two', 'three'])
+            self.assertEqual(reads_at_send, [2, 4, 5])
+            self.assertEqual(sess.writer.drain.await_count, len(commands))
+            sess.reconnect.assert_not_awaited()
+            sleep.assert_not_awaited()
+
+        asyncio.run(run())
+
     def test_send_error_and_slow_command_do_not_log_payload(self):
         async def run():
             sess = _make_session()
