@@ -1795,8 +1795,19 @@ def _descendants(c, iid: int) -> list[int]:
     return out
 
 
+SESSION_STATES = {
+    'all': '1=1',
+    'pending': 'recovered=0',
+    'none': 'recovered=0 AND onu_up=0',
+    'onu_only': 'recovered=0 AND onu_up=1 AND mixed=0',
+    'start_only': 'recovered=1 AND onu_up=0',
+    'both': 'recovered=1 AND onu_up=1',
+    'mixed': 'mixed=1',
+}
+
+
 def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
-                 subscriber: str = '') -> dict | None:
+                 subscriber: str = '', session_state: str = 'all', session_page: int = 1) -> dict | None:
     with db_conn() as c:
         r = fetchone(c, 'SELECT * FROM incidents WHERE id=?', (inc_id,))
         if not r:
@@ -1806,31 +1817,47 @@ def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
         alerts = fetchall(c, 'SELECT id,incident_id,am_status,alertname,starts_at,stops,labels,'
                              f'received_at FROM incident_alerts WHERE incident_id IN ({ph}) '
                              'ORDER BY id DESC LIMIT 100', tuple(ids))
-        # Pick an unresolved row first for duplicate keys, before paging.
-        session_filter = 'AND recovered=0' if pending_page else ''
+        session_filter = ''
         session_args = tuple(ids)
         login, subscriber = login.strip(), subscriber.strip()
         if login or subscriber:
             predicate, values = _login_filter(c, login, subscriber)
             session_filter += ' AND ' + predicate
             session_args += values
-        grouped = (f'SELECT COALESCE(MIN(CASE WHEN recovered=0 THEN id END), MIN(id)) AS sid '
-                   f'FROM incident_sessions WHERE incident_id IN ({ph}) {session_filter} GROUP BY skey')
+        # Pick one row per key before filtering so a duplicate cannot appear
+        # in multiple groups. Prefer missing Start, then missing ONU confirmation.
+        matching = f'incident_sessions WHERE incident_id IN ({ph}) {session_filter}'
+        source = f'(SELECT *, 0 AS mixed FROM {matching}) AS single_sessions'
+        if len(ids) > 1:
+            # As in _save_totals, each Stop must have confirmation. Different
+            # Stops may have different signals with neither common to all.
+            grouped = ('SELECT COALESCE(MIN(CASE WHEN recovered=0 AND onu_up=0 THEN id END), '
+                       'MIN(CASE WHEN recovered=0 THEN id END), MIN(CASE WHEN onu_up=0 THEN id END), MIN(id)) AS sid '
+                       ', CASE WHEN MIN(recovered)=0 AND MIN(onu_up)=0 AND MIN(recovered+onu_up)>0 '
+                       f'THEN 1 ELSE 0 END AS mixed FROM {matching} GROUP BY skey')
+            source = f'incident_sessions JOIN ({grouped}) AS selected ON id=sid'
+        totals = ', '.join(f'COUNT(CASE WHEN {condition} THEN 1 END) AS n_{key}'
+                           for key, condition in SESSION_STATES.items())
+        counts = fetchone(c, f'SELECT {totals} FROM {source}', session_args)
+        counts = {key: counts['n_' + key] for key in SESSION_STATES}
         if pending_page:
-            count = fetchone(c, f'SELECT COUNT(*) AS n FROM ({grouped}) AS pending', session_args)['n']
-            pending_page = min(pending_page, max(1, (count + 99) // 100))
-        limit, offset = (100, (pending_page - 1) * 100) if pending_page else (1000, 0)
+            session_state, session_page = 'pending', pending_page
+        limit = 100 if session_state == 'pending' else 1000
+        count = counts[session_state]
+        session_page = max(1, min(session_page, (count + limit - 1) // limit))
+        offset = (session_page - 1) * limit
         sessions = fetchall(c, 'SELECT incident_id,skey,login,mac,onu,port,cause,stopped_at,started_at,'
-                            f'recovered,onu_up,onu_up_at FROM incident_sessions JOIN ({grouped}) AS selected ON id=sid '
-                            'ORDER BY recovered, stopped_at, id LIMIT ? OFFSET ?', (*session_args, limit, offset))
+                            f'recovered,onu_up,onu_up_at,mixed FROM {source} WHERE {SESSION_STATES[session_state]} '
+                            'ORDER BY recovered, onu_up, stopped_at, id LIMIT ? OFFSET ?', (*session_args, limit, offset))
         logs = fetchall(c, f'SELECT incident_id,ts,host,msg FROM incident_logs '
                            f'WHERE incident_id IN ({ph}) ORDER BY ts DESC LIMIT 300', tuple(ids))
         kids = fetchall(c, 'SELECT * FROM incidents WHERE parent_id=? ORDER BY id', (inc_id,))
     d = _row(r)
     if login or subscriber:
         d['session_login'] = login or subscriber
-    if pending_page:
-        d.update(pending_page=pending_page, pending_total=count, pending_per_page=limit)
+    d.update(session_state=session_state, session_counts=counts, session_page=session_page, session_per_page=limit)
+    if session_state == 'pending':
+        d.update(pending_page=session_page, pending_total=count, pending_per_page=limit)
     d.update(alerts=alerts, sessions=sessions, logs=logs, children=[_row(k) for k in kids])
     d['title'] = _title(r)
     return d

@@ -325,6 +325,41 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
         self.assertEqual(detail['session_login'], query['login'])
         self.assertEqual([s['login'] for s in detail['sessions']], ['Аб_%+1'])
 
+    def test_session_state_filters_and_counts(self):
+        from flask import Flask
+        from routes.incidents import incidents_bp
+
+        app = Flask(__name__)
+        app.secret_key = 'test'
+        app.register_blueprint(incidents_bp)
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess['user'] = 'operator'
+        with db_conn() as c:
+            iid = execute(c, "INSERT INTO incidents (dedup_key, olt, started_at, last_signal_at) "
+                             "VALUES ('test','OLT1','2026-03-01 10:00:00','2026-03-01 10:01:00')")
+            executemany(c, 'INSERT INTO incident_sessions (incident_id,skey,login,recovered,onu_up) '
+                           'VALUES (?,?,?,?,?)', [(iid, str(n), f'user{n}', int(n < 191), int(n not in (190, 193)))
+                                                 for n in range(194)])
+            incidents._save_totals(c, iid)
+        url = f'/api/incidents/{iid}'
+        counts = dict(all=194, pending=3, none=1, onu_only=2, start_only=1, both=190, mixed=0)
+        for state, count in counts.items():
+            detail = client.get(url, query_string={'session_state': state}).json
+            self.assertEqual(detail['session_counts'], counts)
+            self.assertEqual((detail['sessions_restored'], detail['onu_recovered'], detail['sessions_recovered']),
+                             (193, 192, 191))
+            self.assertEqual(len(detail['sessions']), count)
+            if state not in ('all', 'pending', 'mixed'):
+                self.assertEqual({(s['recovered'], s['onu_up']) for s in detail['sessions']},
+                                 {('start' in state or state == 'both', 'onu' in state or state == 'both')})
+        detail = client.get(url + '?subscriber=user19&session_state=start_only').json
+        self.assertEqual(detail['session_counts']['all'], 5)
+        self.assertEqual([s['login'] for s in detail['sessions']], ['user190'])
+        self.assertEqual(client.get(url + '?session_state=unknown').status_code, 400)
+        self.assertEqual(client.get(url + '?session_page=abc').status_code, 400)
+        self.assertEqual(client.get(url + '?session_state=both&pending_page=1').status_code, 400)
+
     def test_subscriber_query_is_literal_and_mac_requires_a_mac_fragment(self):
         with db_conn() as c:
             iid = execute(c, "INSERT INTO incidents (dedup_key, olt, started_at, last_signal_at) "

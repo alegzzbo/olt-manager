@@ -234,6 +234,21 @@ class AlertmanagerWebhookTests(unittest.TestCase):
         page2 = incidents.get_incident(large, pending_page=2)
         self.assertEqual((page1['pending_total'], len(page1['sessions']), len(page2['sessions'])), (101, 100, 1))
         self.assertEqual(page2['sessions'][0]['login'], 'user2100')
+        filtered = incidents.get_incident(large, session_state='start_only', session_page=2)
+        self.assertEqual(filtered['session_counts']['start_only'], 2000)
+        self.assertEqual(len(filtered['sessions']), 1000)
+        self.assertEqual(filtered['sessions'][0]['login'], 'user1000')
+        self.assertEqual(incidents.get_incident(large, session_state='both')['sessions'], [])
+
+    def test_state_filter_runs_after_grouping_duplicate_sessions(self):
+        root = self._stale('OLT', 2, 2)
+        child = self._stale('port', 2, 0, root)
+        with db_conn() as c:
+            execute(c, "UPDATE incident_sessions SET onu_up=1 WHERE incident_id=? AND skey='0'", (child,))
+        self.assertEqual(incidents.get_incident(root, session_state='start_only')['sessions'], [])
+        detail = incidents.get_incident(root, session_state='mixed')
+        self.assertEqual(detail['session_counts'], dict(all=2, pending=2, none=1, onu_only=0, start_only=0, both=0, mixed=1))
+        self.assertEqual([s['login'] for s in detail['sessions']], ['user0'])
 
 
 if __name__ == '__main__':

@@ -73,12 +73,17 @@ def list_():
 @incidents_bp.get('/api/incidents/<int:iid>')
 @login_required
 def get_(iid):
+    state = request.args.get('session_state', 'all')
+    if state not in inc.SESSION_STATES or ('pending_page' in request.args and state not in ('all', 'pending')):
+        return jsonify({'error': 'Некорректный фильтр абонентов'}), 400
     try:
         page = max(1, int(request.args['pending_page'])) if 'pending_page' in request.args else 0
+        session_page = max(1, int(request.args.get('session_page', 1)))
     except ValueError:
         return jsonify({'error': 'Некорректная страница абонентов'}), 400
     d = inc.get_incident(iid, pending_page=page, login=request.args.get('login', ''),
-                         subscriber=request.args.get('subscriber', ''))
+                         subscriber=request.args.get('subscriber', ''),
+                         session_state=state, session_page=session_page)
     return (jsonify(d), 200) if d else (jsonify({'error': 'Не найдено'}), 404)
 
 

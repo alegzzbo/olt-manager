@@ -32,6 +32,37 @@ function diagnostics(html = template) {
   return {context, element};
 }
 
+test('incident recovery shows separate ratios and filters for ONU and RADIUS', async () => {
+  const {context: ui, element} = diagnostics('<div id="inc-sess-tables"></div><input id="inc-sess-filter">');
+  ui.incident = {
+    id:819, sessions_total:194, sessions_restored:193, onu_recovered:192, sessions_recovered:191,
+    session_counts:{all:194, none:1, onu_only:2, start_only:1, both:190, pending:3, mixed:0},
+    session_state:'start_only', session_page:1, session_login:'user',
+    sessions:[{login:'user1', recovered:0, onu_up:1}, {login:'user2', recovered:1, onu_up:0}],
+  };
+  const summary = ui._incRecovery(ui.incident);
+  assert.match(summary, /193\/194 \(99%\)/);
+  assert.match(summary, /Подъём ONU: 192\/194 \(98%\)/);
+  assert.match(summary, /RADIUS Start: 191\/194 \(98%\)/);
+  const filters = ui._incSessionFilters(ui.incident);
+  assert.match(filters, /aria-pressed="true"\s+onclick="incSessionPage\(1,'start_only'\)">Только Start <b>1/);
+  assert.match(filters, /Без Start <b>3/);
+  assert.doesNotMatch(filters, /Разные подтверждения/);
+  vm.runInContext('_incCurr = incident', ui);
+  element('inc-sess-filter').value = 'user2';
+  ui._incRenderSessions();
+  const rows = element('inc-sess-tables').innerHTML;
+  assert.match(rows, /Только Start/);
+  assert.doesNotMatch(rows, /user1/);
+  assert.match(rows, /incCopySession\(1\)/);
+  ui.URLSearchParams = URLSearchParams;
+  ui._incMountCard = () => {};
+  let url;
+  ui.api = async (method, path) => { url = path; return ui.incident; };
+  await ui.incSessionPage(2);
+  assert.equal(url, '/incidents/819?session_state=start_only&session_page=2&subscriber=user');
+});
+
 test('BRAS places outer VLAN after Interface and leaves a dash when unavailable', () => {
   const {context: ui, element} = diagnostics();
   const header = template.match(/<table id="bras-tbl">([\s\S]*?)<\/thead>/)[1];

@@ -7152,7 +7152,7 @@ let _incSearchTimer;
 const _incSort = [{key:'id', order:'desc'}, {key:'closed_at', order:'desc'}];
 const _incColumns = [
   ['id', '#'], ['title', 'Объект'], ['started_at', 'Начало'], ['closed_at', 'Закрыта / восст.'],
-  ['peak_stops', 'Stop'], ['recovery_pct', 'Start, %'], ['pending', 'Без Start'], ['cause_tag', 'Причина'],
+  ['peak_stops', 'Stop'], ['recovery_pct', 'Восстановление'], ['pending', 'Без Start'], ['cause_tag', 'Причина'],
   ['close_reason', 'Причина закрытия'], ['status', 'Статус']
 ];
 let _incList = [];
@@ -7248,9 +7248,7 @@ async function _incStatusNotify(d){
   const lines = [head];
   if(rec && info.close_reason) lines.push(info.close_reason);
   if(Number(info.sessions_total) > 0) {
-    const pct = Number(info.recovery_pct);
-    const pctTxt = Number.isFinite(pct) && pct >= 0 ? ` (${pct}%)` : '';
-    lines.push(`Сессии: ${info.sessions_recovered || 0}/${info.sessions_total}${pctTxt}`);
+    lines.push(`RADIUS Start: ${_incRatio(info.sessions_recovered, info.sessions_total)}`);
     const pending = info.sessions_total - (info.sessions_recovered || 0);
     if(rec && pending > 0) lines.push(`Без подтверждения Start RADIUS: ${pending}`);
   }
@@ -7352,14 +7350,16 @@ function _incBadges(i){
   }
   return h || '—';
 }
-function _incRecovery(i){
-  const onu = i.sessions_total ? `<div>ONU: ${i.onu_recovered||0}/${i.sessions_total}</div>` : '';
-  return onu + _incSessRecovery(i);
+function _incRatio(count, total){
+  return `${count || 0}/${total} (${Math.floor((count || 0) * 100 / total)}%)`;
 }
-function _incSessRecovery(i){
-  const pct = Number(i.recovery_pct);
-  if(Number.isFinite(pct) && pct >= 0)
-    return `${pct}% (${i.sessions_recovered||0}/${i.sessions_total||0})`;
+function _incRecovery(i){
+  if(i.sessions_total) {
+    const restored = Math.max(i.sessions_restored || 0, i.sessions_recovered || 0);
+    return `<div>ONU или Start: <b>${_incRatio(restored, i.sessions_total)}</b></div>
+      <div>Подъём ONU: ${_incRatio(i.onu_recovered, i.sessions_total)}</div>
+      <div>RADIUS Start: ${_incRatio(i.sessions_recovered, i.sessions_total)}</div>`;
+  }
   if(i.status === 'recovered') return i.closed_at ? E(i.closed_at) : 'Восстановлена';
   return 'Нет данных RADIUS';
 }
@@ -7373,10 +7373,11 @@ function _incPending(i){
   if(i.pending == null) return '<span title="Нет данных RADIUS">—</span>';
   if(!i.pending) return '0';
   return `<button class="btn be bsm" title="Показать абонентов без подтверждённого Start RADIUS"
-    onclick="event.stopPropagation();incPendingPage(1,${i.id})">${i.pending}</button>`;
+    onclick="event.stopPropagation();incSessionPage(1,'pending',${i.id})">${i.pending}</button>`;
 }
-function incPendingPage(page, id = _incCurr?.id){
-  if(id) return incOpen(id, {toggle:false, pendingPage:page, scrollToRow:true, login:''})
+function incSessionPage(page, state = _incCurr.session_state, id = null){
+  return incOpen(id || _incCurr.id, {toggle:false, sessionState:state, sessionPage:page,
+    login:id ? '' : (_incCurr.session_login || ''), scrollToRow:!!id})
     .catch(e => toast(e.message || 'Ошибка загрузки абонентов','err'));
 }
 function incRender(){
@@ -7452,9 +7453,9 @@ async function incLoad(page, checkArchive = false){
     for(const id of ['inc-pag-top','inc-pag']) renderPag(id, d.page, pages, incGoPage);
     incRender();
     const current = _incCurr && _incList.find(i => i.id === _incCurr.id);
-    if(current && (['pending','status','needs_attention','sessions_total'].some(k => current[k] !== _incCurr[k])
-        || (_incCurr.session_login && current.login_recovered !== _incCurr.sessions[0]?.recovered))){
-      await incOpen(current.id, {toggle:false, pendingPage:_incCurr.pending_page || 0, login:_incCurr.session_login || ''});
+    if(current && (['pending','status','needs_attention','sessions_total','onu_recovered','sessions_restored'].some(k => current[k] !== _incCurr[k])
+        || (_incCurr.session_login && current.login_recovered !== Number(_incCurr.session_counts?.pending === 0)))){
+      await incSessionPage(_incCurr.session_page);
       if(seq !== _incRequest) return;
     }
     if(!_incArchive && !search && !login && !params.has('from') && !params.has('to')) {
@@ -7508,22 +7509,60 @@ function incCopySession(index) {
   ].join('\n'));
 }
 
+const _incSessionGroups = {
+  none: ['Нет подтверждений', 'berr2'],
+  onu_only: ['Только ONU', 'bwarn2'],
+  start_only: ['Только Start', 'bwarn2'],
+  both: ['ONU и Start', 'bok2'],
+  mixed: ['Разные подтверждения', 'bwarn2'],
+};
+const _incSessionHints = {
+  all: 'Start означает начало сессии. Если ONU не отключалась или опрос пропустил отключение, отметки о подъёме может не быть.',
+  pending: 'После отключения не найден RADIUS Start. У части абонентов ONU уже могла подняться.',
+  mixed: 'У абонента несколько отключений. Для одних подтверждён только подъём ONU, для других только Start. Показано отключение без Start.',
+  start_only: 'Сессия началась. ONU могла всё время оставаться в сети или опрос пропустил её отключение.',
+  onu_only: 'OLT подтвердила подъём ONU. Запись RADIUS Start пока не найдена.',
+  none: 'Нет ни записи RADIUS Start, ни подтверждения подъёма ONU от OLT.',
+  both: 'OLT подтвердила подъём ONU, а RADIUS зарегистрировал начало сессии.',
+};
+
+function _incSessionFilters(i){
+  const counts = i.session_counts;
+  if(!counts?.all) return '';
+  const button = (key, label) => {
+    const active = i.session_state === key;
+    if(key === 'mixed' && !active && !counts.mixed) return '';
+    return `<button type="button" class="btn bsm ${active ? 'bp' : 'bg'}" aria-pressed="${active}"
+      onclick="incSessionPage(1,'${key}')">${label} <b>${counts[key]}</b></button>`;
+  };
+  return `<div id="inc-sess-groups" role="group" aria-label="Подтверждения по абонентам"
+      style="margin-top:14px;display:flex;gap:6px;flex-wrap:wrap;align-items:center">
+      ${button('all','Все')}
+      ${Object.entries(_incSessionGroups).map(([key,[label]]) => button(key,label)).join('')}
+      <span style="margin-left:8px">${button('pending','Без Start')}</span>
+    </div>
+    <div style="font-size:11px;color:var(--txt2);margin-top:6px;white-space:normal">
+      ${_incSessionHints[i.session_state]}
+    </div>
+    <div class="pag" id="inc-sess-pag"></div>`;
+}
+
 function _incRenderSessions() {
   const wrap = document.getElementById('inc-sess-tables');
   if(!wrap || !_incCurr) return;
   const sess = _incCurr.sessions || [];
   const q = (document.getElementById('inc-sess-filter')?.value || '').trim().toLowerCase();
-  // Keep the original session index after filtering and splitting by recovery.
-  const off = [], on = [];
+  // Keep the original session index for the copy button after text search.
+  const indices = [];
   sess.forEach((x, index) => {
     if(q && ![x.login, x.mac, x.onu, x.port, x.cause, x.stopped_at, x.started_at]
         .some(v => String(v || '').toLowerCase().includes(q))) return;
-    (x.recovered || x.onu_up ? on : off).push(index);
+    indices.push(index);
   });
-  const count = off.length + on.length;
+  const count = indices.length;
   const cntEl = document.getElementById('inc-sess-count');
   if(cntEl) {
-    cntEl.textContent = q ? `Показано ${count} из ${sess.length}` : `Всего: ${sess.length}`;
+    cntEl.textContent = q ? `Показано ${count} из ${sess.length}` : `На странице: ${sess.length}`;
   }
   const row = index => {
     const x = sess[index];
@@ -7532,7 +7571,10 @@ function _incRenderSessions() {
     const macHtml = (x.login && x.mac)
       ? ` ${_brasLink(x.mac, x.mac, 'font-size:10px;color:var(--txt3)')}`
       : '';
-    return `<tr><td>${mainHtml}${macHtml}</td><td>${E(x.onu||x.port)}</td><td>${E(x.cause)}</td>
+    const key = x.mixed ? 'mixed' : x.recovered ? (x.onu_up ? 'both' : 'start_only') : (x.onu_up ? 'onu_only' : 'none');
+    const [label, badge] = _incSessionGroups[key];
+    return `<tr><td>${mainHtml}${macHtml}</td><td>${E(x.onu||x.port)}</td>
+      <td><span class="badge ${badge}" title="${E(_incSessionHints[key])}">${label}</span></td><td>${E(x.cause)}</td>
       <td>${E(x.stopped_at || '—')}</td><td>${E(x.onu_up && x.onu_up_at || '—')}</td><td>${E(x.recovered && x.started_at || '—')}</td>
       <td>${_incOutageDuration(x) || '—'}</td>
       <td><button type="button" class="btn bg bsm" onclick="incCopySession(${index})"
@@ -7542,12 +7584,9 @@ function _incRenderSessions() {
     wrap.innerHTML = `<div style="margin-top:8px;font-size:11px;color:var(--txt3)">По фильтру «${E(q)}» абоненты не найдены</div>`;
     return;
   }
-  const table = (indices, title, height) => indices.length ? `
-    <div class="ct" style="margin-top:12px">${title} (${indices.length})</div>
-    <div class="tw" style="max-height:${height}px;overflow:auto"><table><thead><tr>
-      <th>Абонент</th><th>ONU / порт</th><th>Причина</th><th>Упал</th><th>ONU поднялась</th><th>Сессия поднялась</th><th>Перерыв</th><th></th>
-    </tr></thead><tbody>${indices.map(row).join('')}</tbody></table></div>` : '';
-  wrap.innerHTML = table(off, 'Не восстановились', 260) + table(on, 'Восстановились', 200);
+  wrap.innerHTML = `<div class="tw" style="margin-top:10px;max-height:380px;overflow:auto"><table><thead><tr>
+      <th>Абонент</th><th>ONU / порт</th><th>Подтверждено</th><th>Причина</th><th>Упал</th><th>Подъём ONU</th><th>RADIUS Start</th><th>Перерыв</th><th></th>
+    </tr></thead><tbody>${indices.map(row).join('')}</tbody></table></div>`;
 }
 
 function _incCardHtml(i, prevFilter = ''){
@@ -7565,7 +7604,7 @@ function _incCardHtml(i, prevFilter = ''){
     <div style="font-size:12px;line-height:1.8">
       ${_incStatus(i)} · Начало: ${E(i.started_at)} · Сигналов: ${i.alerts_count} · Пик Stop: ${i.peak_stops}<br>
       ${i.needs_attention ? '<b style="color:var(--err)">Истёк таймаут Alertmanager. Проверка восстановления продолжается.</b><br>' : ''}
-      ${i.recovery_pct>=0 ? `Восстановление сессий RADIUS: <b>${i.recovery_pct}%</b> (${i.sessions_recovered} из ${i.sessions_total})<br>` : ''}
+      ${i.sessions_total ? _incRecovery(i) : ''}
       ${i.cause_note ? `<b style="color:var(--${(i.cause_tag || i.olt_reach === 'down' || i.olt_reach === 'unknown_service') ? 'err' : 'warn'})">${E(i.cause_note)}</b><br>` : ''}
       ${i.olt_reach ? 'Доступность узла: <b>'+E({up:'в сети',down:'НЕ ОТВЕЧАЕТ',unknown_olt:'OLT нет в настройках'}[i.olt_reach]||i.olt_reach)+'</b><br>' : ''}
       ${snmp ? 'Причины отключения ONU (SNMP): '+E(snmp)+'<br>' : ''}
@@ -7581,12 +7620,11 @@ function _incCardHtml(i, prevFilter = ''){
     </div>
     ${i.children?.length ? `<div class="ct" style="margin-top:12px">Объединённые аварии (${i.children.length})</div><div class="tw"><table><tbody>${i.children.map(k=>`<tr style="cursor:pointer" onclick="incOpen(${k.id}, {toggle: false})"><td>#${k.id}</td><td>${E(k.title)}</td><td>${k.peak_stops} Stop</td><td>${k.recovery_pct>=0?k.recovery_pct+'%':'—'}</td><td>${_incBadges(k)}</td></tr>`).join('')}</tbody></table></div>` : ''}
     ${ev && ev.syslog?.length ? `<div class="ct" style="margin-top:12px">Syslog коммутатора</div><div style="font-size:11px;font-family:monospace">${ev.syslog.map(l=>E(l.ts+' '+l.msg)).join('<br>')}</div>` : ''}
-    ${i.pending_page ? `<div class="ct" style="margin-top:12px">Без Start RADIUS · ${i.pending_total}
-      <button class="btn bg bsm" onclick="incPendingPage(0)">Все сессии</button></div><div class="pag" id="inc-pending-pag"></div>`
-      : i.pending ? `<div style="margin-top:10px">Без Start RADIUS: ${_incPending(i)}</div>` : ''}
     ${i.session_login ? `<div class="ct" style="margin-top:12px">Абонент · ${E(i.session_login)}
       <button class="btn bg bsm" onclick="incOpen(${i.id}, {toggle:false,login:''})">Все сессии</button>
-      ${sess.length ? '' : '<span>В этой аварии логин не найден</span>'}</div>` : ''}
+      ${i.session_counts?.all ? '' : '<span>В этой аварии абонент не найден</span>'}</div>` : ''}
+    ${_incSessionFilters(i)}
+    ${i.session_counts?.all && !sess.length ? '<div class="ct">В этой группе нет абонентов</div>' : ''}
     ${sess.length && !i.session_login ? `<div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
       <input class="fc" id="inc-sess-filter" placeholder="Поиск на странице по логину, MAC, ONU или порту"
         oninput="_incRenderSessions()" value="${E(prevFilter)}" style="max-width:360px;font-size:11px">
@@ -7616,8 +7654,8 @@ function _incMountCard(prevFilter = ''){
   } else if(fallback && !_incList.some(x => x.id === _incCurr.id)) {
     fallback.innerHTML = html;
   }
-  if(_incCurr.pending_page) renderPag('inc-pending-pag', _incCurr.pending_page,
-    Math.ceil(_incCurr.pending_total / _incCurr.pending_per_page), incPendingPage);
+  if(_incCurr.session_counts) renderPag('inc-sess-pag', _incCurr.session_page,
+    Math.ceil(_incCurr.session_counts[_incCurr.session_state] / _incCurr.session_per_page), incSessionPage);
   if((_incCurr.sessions || []).length && document.getElementById('inc-sess-tables')) _incRenderSessions();
 }
 function incCollapse(){
@@ -7626,30 +7664,35 @@ function incCollapse(){
   _incMountCard();
 }
 async function incOpen(id, opts = {}){
-  const { toggle = true, scrollToRow = false, pendingPage = 0, login = gv('inc-login').trim() } = opts;
+  const { toggle = true, scrollToRow = false, sessionState = 'all', sessionPage = 1, login = gv('inc-login').trim() } = opts;
   if(toggle && _incCurr && _incCurr.id === id) {
     incCollapse();
     return;
   }
   const seq = ++_incOpenSeq;
-  const prevFilter = (_incCurr && _incCurr.id === id && (_incCurr.pending_page || 0) === pendingPage)
+  const prevFilter = (_incCurr?.id === id && _incCurr.session_page === sessionPage && !scrollToRow)
     ? (document.getElementById('inc-sess-filter')?.value || '') : '';
   const params = new URLSearchParams();
-  if(pendingPage) params.set('pending_page', pendingPage);
-  else if(login) params.set(_incExactLogin ? 'login' : 'subscriber', login);
+  if(sessionState !== 'all') params.set('session_state', sessionState);
+  if(sessionPage > 1) params.set('session_page', sessionPage);
+  if(login) params.set(_incExactLogin ? 'login' : 'subscriber', login);
   const i = await GET('/incidents/'+id + (params.toString() ? '?' + params : ''));
   if(seq !== _incOpenSeq) return;
   _incCurr = i;
   _incMountCard(prevFilter);
   if(scrollToRow) {
     const row = document.querySelector(`#inc-out tbody tr[data-inc-id="${i.id}"]`);
-    const target = pendingPage && document.getElementById('inc-pending-pag');
+    const target = sessionState === 'pending' && document.getElementById('inc-sess-groups');
     (target || row || document.getElementById('inc-card'))?.scrollIntoView({behavior:'smooth', block:'nearest'});
   }
 }
 async function incRefresh(id){
   toast('Обновляю…','ok');
-  try{ await POST('/incidents/'+id+'/refresh', {}); await incOpen(id, {toggle: false}); incLoad(); }
+  try{
+    await POST('/incidents/'+id+'/refresh', {});
+    if(_incCurr?.id === id) await incSessionPage(_incCurr.session_page);
+    incLoad();
+  }
   catch(e){ toast(e.message||'Ошибка','err'); }
 }
 async function incClose(id){
