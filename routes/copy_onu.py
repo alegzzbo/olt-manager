@@ -1,5 +1,6 @@
 """ONU copy/migration routes — /api/copy/"""
 from olt_service.ownership import olt_rpc_route_enabled
+from olt_rpc.onu_select import select_port_onus
 import re
 import os
 import logging
@@ -493,15 +494,13 @@ def read():
             _emit(f'📡 Чтение состояния порта {olt_port} (SNMP)...')
             # Use SNMP for ONU list + state (faster than telnet)
             import snmp_first
-            snmp_state_map = {}  # lead -> {sn, oper}
-            port_states = snmp_first.port_states(cfg, olt_port)   # one port, not the whole OLT
+            snmp_state_map = {}
+            port_states = await _asyncio.to_thread(
+                lambda: snmp_first.port_states(cfg, olt_port, for_copy=True))
             for st in (port_states or []):
                 try:
                     lead = int(st['idx'].rsplit(':', 1)[-1])
-                    snmp_state_map[lead] = {
-                        'sn':   st.get('sn', ''),
-                        'oper': 'up' if st.get('phase') == 'working' else 'down',
-                    }
+                    snmp_state_map[lead] = st
                 except Exception:
                     pass
 
@@ -525,36 +524,14 @@ def read():
                     elif lid in sn_map and s.get('sn'):
                         sn_map[lid]['sn'] = s['sn']  # prefer SNMP SN
 
-            # Build allowed_ids from SNMP state or fallback to telnet
-            allowed_ids: set = set()
-            has_state_data = False
-
-            if snmp_state_map:
-                has_state_data = True
-                for lead, s in snmp_state_map.items():
-                    oper = s.get('oper', 'down')       # snmp returns 'up' / 'down'
-                    phase = 'working' if str(oper).lower() in ('up', '1') else 'OffLine'
-                    if phase_filter == 'all' or (phase_filter == 'not_working' and phase != 'working'):
-                        allowed_ids.add(str(lead))
-            else:
-                # Fallback: telnet sh gpon onu state
+            state_raw = ''
+            if not port_states and phase_filter != 'all':
                 outs_state = await _run([(f'sh gpon onu state {olt_port}', p)], 30)
-                state_raw  = outs_state[0] if outs_state else ''
-                for line in state_raw.splitlines():
-                    m = re.match(r'\s*\d+/\d+/\d+:(\d+)\s+\S+\s+\S+\s+(\S+)', line)
-                    if not m: continue
-                    has_state_data = True
-                    onu_id = m.group(1)
-                    phase  = m.group(2).lower()
-                    if phase_filter == 'all' or (phase_filter == 'not_working' and phase != 'working'):
-                        allowed_ids.add(onu_id)
-
-            if not allowed_ids and (phase_filter == 'all' or not has_state_data):
-                allowed_ids = set(sn_map.keys())
-
-            total  = len([k for k in sn_map if k in allowed_ids])
-            onus   = []
-            errors = []
+                state_raw = outs_state[0] if outs_state else ''
+            allowed_ids, warning = select_port_onus(phase_filter, sn_map, port_states, state_raw)
+            total = len(allowed_ids)
+            onus = []
+            errors = [warning] if warning else []
             _emit(f'🔍 Читаем конфиги {total} ONU...')
 
             for i, (onu_id, info) in enumerate(
@@ -1209,6 +1186,7 @@ def read_port_oxidized():
             sn_map = metadata["sn_map"]
             prof_map = metadata["profile_map"]
             allowed_ids = set(metadata["allowed_ids"])
+            warning = metadata.get("warning")
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         except Exception:
@@ -1221,9 +1199,9 @@ def read_port_oxidized():
 
             # 1. ONU phases of the port: SNMP first, Telnet fallback.
             import snmp_first
-            port_states = snmp_first.port_states(cfg, olt_port)
+            port_states = snmp_first.port_states(cfg, olt_port, for_copy=True)
             state_raw   = ''
-            if port_states is None:
+            if not port_states and phase_filter != 'all':
                 outs_state = olt_run(olt_name, [(f'sh gpon onu state {olt_port}', p)], 30)
                 state_raw  = outs_state[0] if outs_state else ''
 
@@ -1236,23 +1214,13 @@ def read_port_oxidized():
             prof_map = {m.group(1): m.group(2).strip()
                         for m in re.finditer(r'(?<![\w-])onu\s+(\d+)\s+profile\s+(.+)', port_raw)}
 
-            allowed_ids: set[str] = set()
-            if port_states is not None:
-                pairs = [(st['idx'].rsplit(':', 1)[-1], st['phase'].lower()) for st in port_states]
-            else:
-                pairs = []
-                for line in state_raw.splitlines():
-                    m = re.match(r'\s*\d+/\d+/\d+:(\d+)\s+\S+\s+\S+\s+(\S+)', line)
-                    if m:
-                        pairs.append((m.group(1), m.group(2).lower()))
-            for onu_id, phase in pairs:
-                if phase_filter == 'all' or phase != 'working':
-                    allowed_ids.add(onu_id)
-            if not allowed_ids and (phase_filter == 'all' or not pairs):
-                allowed_ids = set(sn_map.keys())
-
+            allowed_ids, warning = select_port_onus(phase_filter, sn_map, port_states, state_raw)
         except Exception as e:
             return jsonify({'error': f'Ошибка подключения к OLT: {e}'}), 500
+
+    errors = [warning] if warning else []
+    if not allowed_ids:
+        return jsonify({'onus': [], 'errors': errors, 'source': 'oxidized'})
 
     # 3. Fetch Oxidized config for this OLT
     try:
@@ -1267,7 +1235,6 @@ def read_port_oxidized():
     port_num = olt_port.replace('gpon-olt_', '')
     port_text = port_raw if port_raw is not None else _port_blocks(oxd_cfg, olt_port)
     onus     = []
-    errors   = []
 
     for onu_id, info in sn_map.items():
         if onu_id not in allowed_ids:

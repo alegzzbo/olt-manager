@@ -1,5 +1,7 @@
 """ONU diagnostics routes — /api/diag/"""
 from olt_service.ownership import olt_rpc_route_enabled
+from olt_rpc.operations import validate_delete_selection
+from olt_rpc.state import MAX_STATE_TIME_BATCH, olt_offline_by_idx
 import os
 import re
 import logging
@@ -66,7 +68,7 @@ _RE_OLT_PORT = re.compile(r'^gpon-olt_\d+/\d+/\d+$')
 _RE_IDX     = re.compile(r'^\d+/\d+/\d+:\d+$')
 
 
-def _clean_idx_list(raw, max_items: int = 256) -> list[str]:
+def _clean_idx_list(raw, max_items: int = MAX_STATE_TIME_BATCH) -> list[str]:
     if not isinstance(raw, list) or len(raw) > max_items:
         raise ValueError(f'idx_list: список до {max_items} элементов')
     out = []
@@ -263,25 +265,22 @@ def port_delete_onu():
       onu_nums — list of ONU numbers to delete ['1','5','12']
       clear_all — bool: use 'clear' command instead of 'no onu N'
     """
-    d = request.json or {}
-    olt_name  = d.get('olt', '')
-    olt_port  = d.get('olt_port', '')
-    onu_nums  = d.get('onu_nums', [])
-    clear_all = bool(d.get('clear_all', False))
-
-    if not olt_name or not olt_port:
+    d = request.get_json(silent=True)
+    if not isinstance(d, dict):
+        return jsonify({'error': 'bad json'}), 400
+    olt_name = d.get('olt', '')
+    olt_port = d.get('olt_port', '')
+    clear_all = d.get('clear_all', False)
+    if not isinstance(olt_name, str) or not olt_name.strip() or not olt_port:
         return jsonify({'error': 'olt и olt_port обязательны'}), 400
     try:
         olt_port = _safe_olt_port(olt_port)      # accepts gpon-olt_ and gpon_olt-
     except ValueError:
         return jsonify({'error': 'Неверный формат olt_port'}), 400
-    # Validate onu_nums - must be integers only
     try:
-        onu_nums = [str(int(n)) for n in onu_nums]
-    except (ValueError, TypeError):
-        return jsonify({'error': 'onu_nums должны быть числами'}), 400
-    if not clear_all and not onu_nums:
-        return jsonify({'error': 'onu_nums обязателен если clear_all=false'}), 400
+        onu_nums = [str(n) for n in validate_delete_selection(d.get('onu_nums', []), clear_all)]
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
 
     if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
         operation_id = d.get('operation_id') or uuid.uuid4().hex
@@ -293,7 +292,7 @@ def port_delete_onu():
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=90.0).onu_delete({
                 'olt': olt_name, 'olt_port': olt_port,
-                'onu_nums': [] if clear_all else onu_nums,
+                'onu_nums': onu_nums,
                 'clear_all': clear_all, 'user': user,
                 'operation_id': operation_id,
             })
@@ -1368,17 +1367,8 @@ def olt_state_time():
         community = _sf.community_of(cfg)
         if community:
             try:
-                from snmp import (get_olt_offline_info_snmp_sync, detect_platform_sync,
-                                  _decode_port_ifindex)
-                fam  = 'c600' if detect_platform_sync(cfg['host'], community, 3.0) == 'c600' else 'c300'
-                info = get_olt_offline_info_snmp_sync(cfg['host'], community, timeout=10.0)
-                by_idx = {f'{_decode_port_ifindex(po, fam)}:{ld}': v
-                          for (po, ld), v in info.items()}
-                for idx in idx_list:
-                    v = by_idx.get(idx)
-                    if v is not None:
-                        t = v.get('time') or ''
-                        times[idx] = 'N/A' if (not t or t.startswith('0000-00-00')) else t
+                by_idx = olt_offline_by_idx(cfg, community)
+                times = {idx: by_idx[idx] for idx in idx_list if idx in by_idx}
             except Exception as e:
                 log.debug(f'olt_state_time SNMP: {e}')
         rest = [i_ for i_ in idx_list if i_ not in times]

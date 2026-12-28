@@ -199,7 +199,7 @@ def _session_admin_required(f):
         if 'user' not in session:
             return err('Login required', 401)
         from db import load_users
-        u = load_users().get(session['user'], {})
+        u = load_users(username=session['user']).get(session['user']) or {}
         if u.get('role') != 'admin':
             return err('Admin role required', 403)
         return f(*args, **kwargs)
@@ -831,11 +831,16 @@ def v1_onu_register_auto(olt_name):
             onu_type = det.get('onu_type', '')
         line_profile    = (d.get('line_profile') or '').strip() or det.get('line_profile', '')
         service_profile = d.get('service_profile')
-        if service_profile is None:
-            service_profile = det.get('service_profile', '')
         vlan = str(d.get('vlan') or det.get('vlan') or '').strip()
         if not vlan:
             return err('VLAN не удалось определить по профилю — передайте поле vlan', 422)
+        # A manually overridden VLAN must not inherit the detected service profile.
+        if not service_profile and vlan != str(det.get('vlan') or '').strip():
+            d['simple_profile'] = True
+        if d.get('simple_profile') is True:
+            service_profile = ''
+        elif service_profile is None:
+            service_profile = det.get('service_profile', '')
 
         d.update({'sn': sn, 'olt_port': olt_port, 'lead': lead, 'type': onu_type,
                   'line_profile': line_profile, 'service_profile': service_profile,
@@ -845,6 +850,8 @@ def v1_onu_register_auto(olt_name):
         plan.update({k: d[k] for k in ('olt_port', 'sn', 'lead', 'type', 'line_profile',
                                        'service_profile', 'vlan')})
         plan['lead_source'] = lead_src
+        if d.get('simple_profile') is True:
+            plan['simple_profile'] = True
         if (request.json or {}).get('dry_run'):
             return ok(data={'dry_run': True, 'plan': plan, **({'ignored_fields': ignored} if ignored else {})})
         # pause against double submits: same SN on same OLT within N minutes

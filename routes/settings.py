@@ -35,7 +35,7 @@ def settings_get():
         except Exception:
             pass
     # Non-admins get masked passwords and no SNMP community
-    user = load_users().get(session.get('user', ''), {})
+    user = load_users(username=session['user']).get(session['user']) or {}
     if user.get('role') != 'admin':
         # Mask OLT/BRAS credentials
         creds = s.get('olt_credentials', {})

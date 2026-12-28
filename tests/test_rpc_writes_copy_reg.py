@@ -549,6 +549,34 @@ class Delta4D5DBRegistrationRpcTests(unittest.TestCase):
             "routes.api_v1._resolve_api_key",
             return_value={"role": "user", "name": "test-key"}))
 
+    def test_register_auto_manual_vlan_matches_plan_and_rpc(self):
+        detected = dict(onu_type='CDATA', line_profile='CDATA',
+                        service_profile='CDATA-bridge', vlan='100')
+        with (
+            patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
+            patch("routes.api_v1._reg_auto_cooldown", return_value=0),
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.reg_detect", return_value=detected),
+            patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_register",
+                  return_value={"state": "completed", "http_status": 200,
+                                "body": {"onu_iface": "gpon-onu_1/2/3:4"}}) as rpc,
+        ):
+            for vlan in ('100', '201'):
+                for dry_run in (True, False):
+                    rpc.reset_mock()
+                    response = self.client.post(
+                        "/api/v1/onu/OLT-A/register-auto",
+                        json=dict(olt_port='gpon-olt_1/2/3', sn='GPON12345678', lead=4,
+                                  type='CDATA', vlan=vlan, dry_run=dry_run), headers=self.headers)
+                    self.assertEqual(response.status_code, 200, response.data)
+                    plan = response.get_json()['data']['plan']
+                    self.assertEqual(plan['service_profile'], '' if vlan == '201' else 'CDATA-bridge')
+                    self.assertEqual(plan.get('simple_profile', False), vlan == '201')
+                    if dry_run:
+                        rpc.assert_not_called()
+                    else:
+                        for key in ('service_profile', 'simple_profile', 'line_profile', 'vlan'):
+                            self.assertEqual(rpc.call_args.args[0].get(key), plan.get(key))
+
     def test_registration_uses_existing_typed_rpc(self):
         body = {"result": "registered", "onu_iface": "gpon-onu_1/2/3:4",
                 "onu_type": "CDATA", "olt_port": "gpon-olt_1/2/3",

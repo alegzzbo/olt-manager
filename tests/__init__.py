@@ -113,6 +113,6 @@ class AnyUser(dict):
 
 # Проверка сессии по БД (auth.refresh_session) в тестах без БД пропускает любого пользователя.
 # Тесты, проверяющие отзыв доступа, подменяют auth.load_users сами.
-_users_patch = patch('auth.load_users', side_effect=lambda: AnyUser())
+_users_patch = patch('auth.load_users', side_effect=lambda **kwargs: AnyUser())
 _users_patch.start()
 atexit.register(_users_patch.stop)

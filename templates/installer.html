@@ -667,6 +667,7 @@
             <div class="form-group">
               <label for="fVlan">VLAN (авто если пусто)</label>
               <input type="number" id="fVlan" name="onu_vlan" class="text-input" autocomplete="off" placeholder="Авто" />
+              <small>Если VLAN отличается от автоматического, будет выбран simple (без remote профиля).</small>
             </div>
             <div class="form-group">
               <label for="fLead">ONU ID (lead)</label>
@@ -977,7 +978,8 @@
       if (dryRun) {
         const p = resp.data?.plan || {};
         showModalAlert(
-          `План: порт ${p.olt_port}, ID ${p.lead}, тип ${p.type || 'авто'}, VLAN ${p.vlan}, профиль ${p.line_profile || '—'}`,
+          `План: порт ${p.olt_port}, ID ${p.lead}, тип ${p.type || 'авто'}, VLAN ${p.vlan}, линейный профиль ${p.line_profile || '—'}, ` +
+          `сервисный профиль ${p.simple_profile ? 'simple (без remote профиля)' : (p.service_profile || 'авто')}`,
           'warn'
         );
         btnSubmit.disabled = false;

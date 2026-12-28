@@ -220,14 +220,17 @@ class CopyWriteTests(unittest.TestCase):
         session.reader = Mock()
         session.reader.at_eof.return_value = False
         session.reader.read = AsyncMock(side_effect=asyncio.TimeoutError)
-        session.writer = Mock()
-        session.writer.drain = AsyncMock()
+        writer = Mock()
+        writer.drain = AsyncMock()
+        session.writer = writer
         session._read_until = AsyncMock(side_effect=asyncio.TimeoutError)
         session.reconnect = AsyncMock()
         with patch.object(session, '_is_socket_alive', return_value=True):
             with self.assertRaises(TimeoutError):
                 asyncio.run(session.send('write all', '#', 1, checked=True))
-        session.writer.write.assert_called_once()
+        written = [call.args[0] for call in writer.write.call_args_list]
+        self.assertEqual([w for w in written if b'write all' in w], [b'write all\r\n'])
+        self.assertIsNone(session.writer)
         session.reconnect.assert_not_awaited()
 
 

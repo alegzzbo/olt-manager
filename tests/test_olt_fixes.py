@@ -271,6 +271,54 @@ class DiagAndApiActionTests(unittest.TestCase):
         resp_form = self.client.post('/api/diag/signal_poll', data={'olt': 'OLT1'})
         self.assertEqual(resp_form.status_code, 503)
 
+    def test_delete_rejects_ambiguous_targets_before_transport(self):
+        for owner in ('flask', 'service'):
+            with (patch.dict(os.environ, OLT_CONNECTION_OWNER=owner),
+                  patch('routes.diag.olt_run_write') as write,
+                  patch('snmp.deleted_sn_note') as note,
+                  patch('olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_delete') as rpc):
+                for flag, ids in [('false', [1]), (1, []), (True, [1]), (False, []),
+                                  (False, '12'), (False, [1, '1']), (False, [True]),
+                                  (False, [1.5]), (False, [0]), (False, [129]),
+                                  (False, list(range(1, 66)))]:
+                    with self.subTest(owner=owner, flag=flag, ids=ids):
+                        r = self.client.post('/api/diag/port_delete_onu', json={
+                            'olt': 'OLT1', 'olt_port': 'gpon-olt_1/1/1',
+                            'clear_all': flag, 'onu_nums': ids})
+                        self.assertEqual(r.status_code, 400)
+                write.assert_not_called()
+                note.assert_not_called()
+                rpc.assert_not_called()
+
+    def test_local_delete_reads_serials_before_write_and_audits_them(self):
+        calls = []
+        with (patch('snmp.deleted_sn_note', side_effect=lambda *a: calls.append('sn') or ' sns=5:TEST'),
+              patch('routes.diag.olt_run_write', side_effect=lambda *a, **k: calls.append('write') or ['OK'])):
+            r = self.client.post('/api/diag/port_delete_onu', json={
+                'olt': 'OLT1', 'olt_port': 'gpon-olt_1/1/1', 'onu_nums': [5]})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(calls, ['sn', 'write'])
+        self.assertIn('sns=5:TEST', self.diag_audit.call_args.args[-1])
+
+    def test_service_owner_delete_never_reads_snmp_in_flask(self):
+        from olt_service.ownership import OltOwnershipError
+        import snmp
+        with patch.dict(os.environ, OLT_CONNECTION_OWNER='service', OLT_RPC_ROUTING='0',
+                        OLT_RPC_TOKEN='t' * 32):
+            with self.assertRaises(OltOwnershipError):
+                snmp.deleted_sn_note(self.cfg, 'gpon-olt_1/1/1', [1])
+            with (patch('routes.diag.olt_run_write') as write,
+                  patch('snmp.deleted_sn_note') as note,
+                  patch('olt_rpc.adapter.OltReadOnlyRpcAdapter.onu_delete',
+                        side_effect=[{'state':'completed', 'deleted':[1]}, TimeoutError()]) as rpc):
+                for status in (200, 503):
+                    r = self.client.post('/api/diag/port_delete_onu', json={
+                        'olt':'OLT1', 'olt_port':'gpon-olt_1/1/1', 'onu_nums':[1]})
+                    self.assertEqual(r.status_code, status)
+                self.assertEqual(rpc.call_count, 2)
+                note.assert_not_called()
+                write.assert_not_called()
+
     def test_port_delete_onu_checked_errors_and_unreachable(self):
         with patch('routes.diag.olt_run_write', return_value=['ERROR: timeout']) as wr:
             resp = self.client.post('/api/diag/port_delete_onu', json={

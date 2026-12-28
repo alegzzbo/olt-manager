@@ -28,9 +28,107 @@ function diagnostics(html = template) {
       constructor(...args) { super(...(args.length ? args : [now])); }
     },
   });
-  vm.runInContext(script + '\nthis.port = PORT; this.state = S;', context);
+  vm.runInContext(script + '\nthis.port = PORT; this.oltState = OLT_STATE; this.state = S;', context);
   return {context, element};
 }
+
+test('BRAS places outer VLAN after Interface and leaves a dash when unavailable', () => {
+  const {context: ui, element} = diagnostics();
+  const header = template.match(/<table id="bras-tbl">([\s\S]*?)<\/thead>/)[1];
+  const columns = Array.from(header.matchAll(/<th\b[^>]*>(.*?)<\/th>/g), m => m[1]);
+  const index = columns.indexOf('VLAN');
+  assert.equal(columns[index - 1], 'Interface');
+  ui.renderBrasSessions([{interface:'Bundle-Ether1.2280.pppoe19661', vlan:'2280'}, {interface:'ppp0.2'}]);
+  const rows = element('bras-tbody').innerHTML.split('</tr>').filter(Boolean);
+  const cells = rows.map(row => Array.from(row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g), m => m[1]));
+  assert.deepEqual(cells.map(row => row[index]), ['2280', '—']);
+  assert.ok(cells.every(row => row.length === columns.length));
+  ui.renderBrasSessions([]);
+  assert.ok(element('bras-tbody').innerHTML.includes(`colspan="${columns.length}"`));
+});
+
+function registration(vendor = 'zte') {
+  const {context: ui, element} = diagnostics();
+  const warnings = [];
+  ui.toast = (message, kind) => { if(kind === 'warn') warnings.push(message); };
+  ui.state.settings = {olts: [{name:'OLT-A', vendor}]};
+  element('r-olt').value = 'OLT-A';
+  element('r-sn').value = 'GPON12345678';
+  element('r-port').value = 'gpon-olt_1/2/3';
+  element('r-lead').value = '4';
+  element('r-profile').options = [{value:''}, {value:'bridge'}];
+  for(const id of ['r-iface-cmds', 'r-ponmng-cmds']) element(id).dataset = {};
+  ui._regApplyProfilesAndVlan({service_profile:'bridge', vlan:'100'});
+  return {ui, element, warnings};
+}
+
+test('manual VLAN drops remote, refreshes the preview and warns once per profile', () => {
+  const {ui, element, warnings} = registration();
+  for(const field of ['r-vlan','r-eth1','r-eth2','r-eth3','r-eth4']) {
+    assert.match(template, new RegExp('id="' + field + '"[^>]*oninput="regVlanEdited\\(\\)"'));
+  }
+  assert.match(script, /id="gem-v-\$\{i\}"[^>]*oninput="regVlanEdited\(\)"/);
+  assert.match(element('r-iface-cmds').value, /remote-id/);
+  assert.equal(element('r-ponmng-cmds').value, '');
+  ui._regMarkEdited(element('r-iface-cmds'));
+  for(const vlan of ['2', '20', '201']) {
+    element('r-vlan').value = vlan;
+    ui.regVlanEdited();
+  }
+  assert.equal(element('r-profile').value, '');
+  assert.equal(warnings.length, 1);
+  assert.match(element('r-profile-warning').textContent, /bridge.*simple.*без remote/);
+  assert.doesNotMatch(element('r-iface-cmds').value, /remote-id/);
+  assert.match(element('r-ponmng-cmds').value, /service INET gemport 1 vlan 201/);
+  ui._regApplyProfilesAndVlan({service_profile:'bridge', vlan:'100'});
+  assert.equal(element('r-profile').value, '');
+  assert.equal(element('r-vlan').value, '201');
+  ui._regResetProfileChoice();
+  ui._regApplyProfilesAndVlan({service_profile:'bridge', vlan:'100'});
+  assert.equal(element('r-profile').value, 'bridge');
+  assert.equal(element('r-profile-warning').textContent, '');
+});
+
+test('changing VLAN during replacement requires renewed confirmation before submitting simple', async () => {
+  const {ui, element, warnings} = registration();
+  const replacement = vm.runInContext('REP', ui);
+  Object.assign(replacement, {onu:'gpon-onu_1/2/3:4', lead:4, confirmed:true});
+  element('r-vlan').value = '201';
+  ui.regVlanEdited();
+  assert.equal(replacement.confirmed, false);
+  await ui.regDo();
+  assert.match(warnings.at(-1), /Подтвердите замену/);
+  replacement.confirmed = true;
+  ui._diagLink = ui._cpTextFallback = ui.termClear = ui.setBtnLoad = ui.termPrint = () => {};
+  let payload;
+  ui.fetch = async (_, options) => {
+    payload = JSON.parse(options.body);
+    return {ok:false, headers:{get:()=>'application/json'}, json:async()=>({error:'test'})};
+  };
+  await ui.regDo();
+  assert.equal(payload.replace, true);
+  assert.equal(payload.simple_profile, true);
+  assert.equal(payload.service_profile, '');
+  assert.equal(payload.vlan, '201');
+  assert.match(payload.pon_mng_cmds, /def-vlan 201/);
+});
+
+test('C620 keeps manual VLAN on a late profile response and allows explicit reselection', async () => {
+  const {ui, element, warnings} = registration('zte_c620');
+  ui.fetch = async () => ({ok:true, headers:{get:()=>'application/json'}, json:async()=>({vlan:'100'})});
+  const loading = ui.regVlanFromProfile();
+  element('r-vlan').value = '201';
+  ui.regVlanEdited();
+  await loading;
+  assert.equal(element('r-profile').value, '');
+  assert.match(element('r-iface-cmds').value, /user-vlan untagged vlan 201/);
+  element('r-profile').value = 'bridge';
+  await ui.regVlanFromProfile();
+  assert.equal(element('r-profile').value, 'bridge');
+  assert.equal(element('r-profile-warning').textContent, '');
+  assert.equal(warnings.length, 1);
+  assert.match(element('r-iface-cmds').value, /user-vlan untagged vlan 100/);
+});
 
 test('PORT starts with the latest hour and keeps day and hour boundaries disjoint', () => {
   const {context: ui, element} = diagnostics();
@@ -195,4 +293,79 @@ test('OLT shows VLAN fields and raw output, escaping device text', async () => {
   assert.match(element('d-olt-vlan-title').textContent, /VLAN 1415 · PPPOE · OLT/);
   assert.match(element('d-olt-vlan-details').innerHTML, /&lt;test&gt;.*untagged.*tagged.*vport-1\/1\/1.3-5,7-8:1\nsg1/s);
   assert.match(element('d-term-olt').textContent, /show vlan 1415\nvlanid:1415/);
+});
+
+test('PORT never deletes a selection from another OLT or port', async () => {
+  const {context: ui, element} = diagnostics();
+  element('d-olt').value = 'lab';
+  element('d-onu').value = '1/1/2';
+  ui.port.key = 'lab|1/1/1';
+  const sent = [];
+  ui.toast = () => {};
+  ui.fetch = async (_, options) => {
+    sent.push(JSON.parse(options.body));
+    return {ok:true, headers:{get:()=> 'application/json'}, json:async()=>({ok:true})};
+  };
+  ui.setTimeout = () => {};
+  await ui._portDeleteRun(['1/1/1:5'], false);
+  ui.port.key = 'lab|1/1/2';
+  await ui._portDeleteRun(['1/1/1:5'], false);
+  element('d-olt').value = 'other';
+  await ui._portDeleteRun(['1/1/2:5'], false);
+  assert.deepEqual(sent, []);
+  element('d-olt').value = 'lab';
+  await ui._portDeleteRun(['1/1/2:5'], false);
+  assert.deepEqual(sent, [{olt:'lab', olt_port:'gpon-olt_1/1/2', onu_nums:['5'], clear_all:false}]);
+});
+
+test('PORT ignores a response received after the operator changed ports', async () => {
+  const {context: ui, element} = diagnostics();
+  element('d-olt').value = 'lab';
+  element('d-onu').value = '1/1/1';
+  ui.diagTab = () => {};
+  ui.fetch = async () => {
+    element('d-onu').value = '1/1/2';
+    return {ok:true, headers:{get:()=> 'application/json'},
+            json:async()=>({states:[{idx:'1/1/1:5'}]})};
+  };
+  await ui.diagPortState();
+  assert.equal(ui.port.states.length, 0);
+  assert.equal(ui.port.key, '');
+});
+
+test('OLT time batches retain partial results and respect an empty filter', async () => {
+  const {context: ui, element} = diagnostics();
+  element('d-olt').value = ui.oltState.olt = 'lab';
+  element('d-olt-filter').value = 'all';
+  const rows = Array.from({length:257}, (_,i) => ({idx:'1/1/1:'+(i+1), phase:'LOS'}));
+  ui.oltState.states = rows;
+  const sizes = [];
+  let severity;
+  ui.toast = (_,level) => { severity = level; };
+  ui.fetch = async (_, options) => {
+    const {idx_list} = JSON.parse(options.body);
+    sizes.push(idx_list.length);
+    if(idx_list.length === 1) throw Error('timeout');
+    return {ok:true, headers:{get:()=> 'application/json'},
+            json:async()=>({times:{'1/1/1:1':'2026-03-01 10:00:00'}})};
+  };
+  await ui.diagOltStateTime();
+  assert.deepEqual(sizes, []);
+  ui.oltState.filtered = rows;
+  await ui.diagOltStateTime();
+  assert.deepEqual(sizes, [256, 1]);
+  assert.equal(rows[0].time, '2026-03-01 10:00:00');
+  assert.equal(severity, 'warn');
+  assert.equal(element('btn-olt-state-time').disabled, false);
+});
+
+test('OLT selection clears rows of the previous station', () => {
+  const {context: ui, element} = diagnostics();
+  element('d-olt').value = 'new';
+  ui.oltState.olt = 'previous';
+  ui.oltState.states = [{idx:'1/1/1:1', phase:'LOS'}];
+  element('d-olt-state-tbody').innerHTML = '<tr><td>previous</td></tr>';
+  ui._syncOltTools();
+  assert.equal(element('d-olt-state-tbody').innerHTML, '');
+  assert.equal(ui.oltState.states.length, 0);
 });

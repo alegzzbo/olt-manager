@@ -144,7 +144,7 @@ def _get_olt_cfg_cache() -> dict:
                 cache[alias] = cfg
                 cache[alias.lower()] = cfg
                 cache.setdefault('\0' + norm_olt_name(alias), cfg)
-        _olt_cfg_cache = cache
+        _olt_cfg_cache = cache if version >= 0 else None
         _olt_cfg_settings_version = version
         return cache
 

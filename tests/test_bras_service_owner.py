@@ -15,6 +15,7 @@ import connection_manager as cm_mod
 import olt_connection_service as ocs
 import olt_service.monitors as osm
 from olt_rpc.server import RpcServer
+from parsers import parse_bras_sessions
 
 
 def _make_app():
@@ -34,6 +35,22 @@ def _base_settings():
         "oxidized": {"auto_sync": False},
         "api_keys": [],
     }
+
+
+class BrasSessionVlanTests(unittest.TestCase):
+    def test_outer_vlan_is_scoped_to_its_session(self):
+        sessions = parse_bras_sessions(
+            "Interface:                Bundle-Ether1.2280.pppoe19661\r\n"
+            "User name:                sub1\r\n"
+            "Outer VLAN ID:            2280\r\n"
+            "Inner VLAN ID:            77\r\n"
+            "Interface: Bundle-Ether1.111.pppoe2\n"
+            "Inner VLAN ID: 111\n"
+            "Interface: Bundle-Ether1.112.pppoe3\n"
+            "Outer VLAN ID: Unknown\n"
+            "Interface: Bundle-Ether1.113.pppoe4\n"
+            "Outer VLAN ID: 35\n")
+        self.assertEqual([s.get("vlan") for s in sessions], ["2280", None, None, "35"])
 
 
 class FlaskAppBrasOwnershipTests(unittest.TestCase):
@@ -123,7 +140,7 @@ class BrasRoutesRpcAndSocketTests(unittest.TestCase):
         service_cm.bras_status.return_value = {"BRAS-1": True}
         service_cm.init_bras.return_value = {"BRAS-1": True}
         service_cm.bras_search.return_value = (
-            [{"username": "sub1", "bras": "BRAS-1", "interface": "ppp0.1"}],
+            [{"username": "sub1", "bras": "BRAS-1", "interface": "ppp0.1", "vlan": "2280"}],
             [],
         )
         service_cm.bras_clear_all.return_value = (1, 0)
@@ -195,6 +212,7 @@ class BrasRoutesRpcAndSocketTests(unittest.TestCase):
                         r_search = client.post("/api/bras/search", json={"query": "sub1"}, headers=hdrs)
                         self.assertEqual(r_search.status_code, 200)
                         self.assertEqual(len(r_search.json["sessions"]), 1)
+                        self.assertEqual(r_search.json["sessions"][0]["vlan"], "2280")
 
                         r_bad = client.post("/api/bras/search", json={"query": "bad;cmd"}, headers=hdrs)
                         self.assertEqual(r_bad.status_code, 400)

@@ -3,7 +3,16 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
+import time
 from typing import Any
+
+from olt_service.singleflight import read_once
+
+MAX_STATE_TIME_BATCH = 256
+_OFFLINE_TTL = 15
+_offline_lock = threading.Lock()
+_offline_cache = {}
 
 _OLT_RE = re.compile(r"^[^;\|\x00-\x1f\x7f-\x9f]{1,128}$")
 _IDX_RE = re.compile(r"^\d+/\d+/\d+:\d+$")
@@ -18,15 +27,14 @@ def _olt(value: Any) -> str:
 
 
 def _indices(value: Any) -> list[str]:
-    if not isinstance(value, list) or len(value) > 512:
-        raise ValueError("idx_list must be a list of at most 512 indices")
-    result = []
+    if not isinstance(value, list) or len(value) > MAX_STATE_TIME_BATCH:
+        raise ValueError(f"idx_list must be a list of at most {MAX_STATE_TIME_BATCH} indices")
+    result = {}
     for item in value:
         if not isinstance(item, str) or not _IDX_RE.fullmatch(item):
             raise ValueError("invalid ONU index")
-        if item not in result:
-            result.append(item)
-    return result
+        result[item] = None
+    return list(result)
 
 
 def _identity(params: Any) -> tuple[str, str]:
@@ -129,6 +137,36 @@ def _port_state_time_sync(olt_name: str, olt_port: str, indices: list[str]) -> d
             "source": "telnet"}
 
 
+def olt_offline_by_idx(cfg: dict, community: str) -> dict:
+    """Share one successful SNMP walk across concurrent and consecutive batches."""
+    from snmp import detect_platform_sync, get_olt_offline_info_snmp_sync, _decode_port_ifindex
+    from olt_service.ownership import assert_flask_direct_olt_access_allowed
+    assert_flask_direct_olt_access_allowed()
+    host = cfg["host"]
+    key = (host, community, cfg.get("vendor", "zte"))
+
+    def lookup():
+        with _offline_lock:
+            cached = _offline_cache.get(key)
+            if cached and time.monotonic() < cached[0]:
+                return cached[1].copy()
+        family = "c600" if detect_platform_sync(host, community, 3.0) == "c600" else "c300"
+        info = get_olt_offline_info_snmp_sync(host, community, timeout=10.0)
+        result = {}
+        for (port, lead), value in (info or {}).items():
+            stamp = value.get("time") or ""
+            idx = f"{_decode_port_ifindex(port, family)}:{lead}"
+            result[idx] = stamp if stamp and not stamp.startswith("0000-00-00") else "N/A"
+        if result:
+            with _offline_lock:
+                if len(_offline_cache) >= 16 and key not in _offline_cache:
+                    del _offline_cache[min(_offline_cache, key=lambda k: _offline_cache[k][0])]
+                _offline_cache[key] = (time.monotonic() + _OFFLINE_TTL, result.copy())
+        return result
+
+    return read_once(("olt_offline", *key), lookup)
+
+
 def _olt_state_time_sync(olt_name: str, indices: list[str]) -> dict:
     from olt_driver import get_olt_config, olt_run
     cfg = get_olt_config(olt_name)
@@ -136,17 +174,8 @@ def _olt_state_time_sync(olt_name: str, indices: list[str]) -> dict:
     community = snmp_first_community(cfg)
     if community:
         try:
-            from snmp import (get_olt_offline_info_snmp_sync, detect_platform_sync,
-                              _decode_port_ifindex)
-            family = "c600" if detect_platform_sync(cfg["host"], community, 3.0) == "c600" else "c300"
-            info = get_olt_offline_info_snmp_sync(cfg["host"], community, timeout=10.0)
-            by_idx = {f"{_decode_port_ifindex(port, family)}:{lead}": value
-                      for (port, lead), value in info.items()}
-            for idx in indices:
-                value = by_idx.get(idx)
-                if value is not None:
-                    stamp = value.get("time") or ""
-                    times[idx] = "N/A" if (not stamp or stamp.startswith("0000-00-00")) else stamp
+            by_idx = olt_offline_by_idx(cfg, community)
+            times = {idx: by_idx[idx] for idx in indices if idx in by_idx}
         except Exception:
             pass
     rest = [idx for idx in indices if idx not in times]

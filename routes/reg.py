@@ -574,7 +574,7 @@ def _do_register(data: dict, user: str):
             onu_type = '1ETH-bridge' if cfg['vendor'] == 'zte_c620' else 'CDATA'
         if cfg['vendor'] == 'zte_c620':
             # 'bind-onu N profile service <type>' is sent when the type comes from a C620 model mapping
-            if not service_profile and onu_type in _c620_mapped_types():
+            if not service_profile and not data.get('simple_profile') and onu_type in _c620_mapped_types():
                 service_profile = onu_type
             cmds = _build_reg_cmds_c620(cfg, olt_port, onu_iface, sn, onu_type,
                                         vlan, lead, service_profile,

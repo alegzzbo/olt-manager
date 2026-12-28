@@ -9,7 +9,7 @@ from functools import wraps
 from flask import Blueprint, g, has_request_context, jsonify, request, session, redirect, url_for
 from flask.sessions import SecureCookieSessionInterface
 from werkzeug.security import generate_password_hash, check_password_hash
-from db import load_users, save_users
+from db import load_users, update_user
 import time
 import threading
 import hashlib
@@ -82,7 +82,7 @@ def refresh_session():
     if time.time() >= session_deadline(session['login_at'], session['active_at'], g.session_policy):
         session.clear()
         return None
-    users = load_users()
+    users = load_users(username=name)
     if not users:
         return None
     u = users.get(name)
@@ -270,8 +270,7 @@ def login():
     username = username.strip()
     if len(username) > 128 or len(password) > 1024:      # не хэшировать мегабайты
         return jsonify({'error': 'Неверный логин или пароль'}), 401
-    users = load_users()
-    user = users.get(username)
+    user = load_users(username=username).get(username)
     if not user:
         _dummy_check(password)
         return jsonify({'error': 'Неверный логин или пароль'}), 401
@@ -290,10 +289,6 @@ def login():
         g._refreshed_session_cache = (username, user)
     redir = '/installer' if user['role'] == 'installer' else '/'
     return jsonify({'ok': True, 'user': username, 'role': user['role'], 'redirect': redir})
-
-def _admin_count(users: dict) -> int:
-    return sum(1 for u in users.values() if u.get('role') == 'admin')
-
 
 def _revoke_sockets(name):
     from socket_access import clients, revoke_user
@@ -358,59 +353,30 @@ def users_post():
     if not isinstance(d.get('password', ''), str):
         return jsonify({'error': 'Некорректный пароль'}), 400
 
-    users = load_users()
-    me_name = session.get('user')
-
-    if action == 'add':
-        if target in users:
-            return jsonify({'error': 'Пользователь уже существует'}), 400
+    if action not in ('add', 'change_password', 'change_role', 'delete'):
+        return jsonify({'error': 'Неизвестное действие'}), 400
+    role = d.get('role', 'user')
+    if action in ('add', 'change_role') and role not in ('admin', 'user', 'installer'):
+        return jsonify({'error': 'Недопустимая роль'}), 400
+    if target == 'admin' and (action == 'delete' or (action == 'change_role' and role != 'admin')):
+        return jsonify({'error': 'Нельзя удалить admin или снять его роль'}), 400
+    if action == 'delete' and target == session.get('user'):
+        return jsonify({'error': 'Нельзя удалить самого себя'}), 400
+    password = ''
+    if action in ('add', 'change_password'):
         pw = d.get('password', '')
-        if not pw:
-            return jsonify({'error': 'Пароль обязателен'}), 400
-        if len(pw) < 6 or len(pw) > 1024:
+        if not 6 <= len(pw) <= 1024:
             return jsonify({'error': 'Пароль: от 6 до 1024 символов'}), 400
-        users[target] = {
-            'password': generate_password_hash(pw),
-            #'role': d.get('role', 'user'),
-            'role': d.get('role') if d.get('role') in ('admin', 'user', 'installer') else 'user',
-        }
-
-    elif action == 'change_password':
-        if target not in users:
-            return jsonify({'error': 'Пользователь не найден'}), 404
-        pw = d.get('password', '')
-        if len(pw) < 6 or len(pw) > 1024:
-            return jsonify({'error': 'Пароль: от 6 до 1024 символов'}), 400
-        users[target]['password'] = generate_password_hash(pw)
-
-    elif action == 'change_role':
-        if target not in users:
-            return jsonify({'error': 'Пользователь не найден'}), 404
-        if target == 'admin' and d.get('role') != 'admin':
-            return jsonify({'error': 'Нельзя снять роль у admin'}), 400
-        new_role = d.get('role', 'user')
-        if new_role not in ('admin', 'user', 'installer'):
-            return jsonify({'error': 'Недопустимая роль'}), 400
-        if (users[target].get('role') == 'admin' and new_role != 'admin'
-                and _admin_count(users) <= 1):
-            return jsonify({'error': 'Нельзя снять роль у последнего администратора'}), 400
-        users[target]['role'] = new_role
-
-    elif action == 'delete':
-        if target == 'admin':
-            return jsonify({'error': 'Нельзя удалить admin'}), 400
-        if target == me_name:
-            return jsonify({'error': 'Нельзя удалить самого себя'}), 400
-        if users.get(target, {}).get('role') == 'admin' and _admin_count(users) <= 1:
-            return jsonify({'error': 'Нельзя удалить последнего администратора'}), 400
-        users.pop(target, None)
-
-    else:
-        return jsonify({'error': f'Неизвестное действие: {action}'}), 400
+        password = generate_password_hash(pw)
 
     from socket_access import lock
     with lock:
-        save_users(users)
+        try:
+            update_user(action, target, role=role, password=password)
+        except KeyError:
+            return jsonify({'error': 'Пользователь не найден'}), 404
+        except ValueError as exc:
+            return jsonify({'error': str(exc)}), 400
         if action in ('change_password', 'change_role', 'delete'):
             _revoke_sockets(target)
     return jsonify({'ok': True})

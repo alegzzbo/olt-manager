@@ -133,7 +133,7 @@ class DirectOltOwnershipPolicyTests(unittest.TestCase):
 
     def test_direct_snmp_debug_endpoint_checks_ownership_before_session(self):
         root = Path(__file__).resolve().parents[1]
-        source = (root / "routes/diag.py").read_text()
+        source = (root / "routes/diag.py").read_text(encoding="utf-8")
         start = source.index("def snmp_walk_debug():")
         end = source.find("\n@diag_bp.", start)
         body = source[start:end if end >= 0 else None]
@@ -146,7 +146,7 @@ class DirectOltOwnershipPolicyTests(unittest.TestCase):
         route_files = ("routes/reg.py", "routes/copy_onu.py", "routes/diag.py",
                        "routes/api_v1.py", "routes/oxidized.py", "routes/rogue.py")
         for relative in route_files:
-            source = (root / relative).read_text()
+            source = (root / relative).read_text(encoding="utf-8")
             self.assertIn("from olt_service.ownership import olt_rpc_route_enabled", source)
             self.assertNotIn("os.environ.get(\"OLT_RPC_", source)
             self.assertNotIn("os.environ.get(\'OLT_RPC_", source)
@@ -272,7 +272,7 @@ class DiagnosticRpcValidationTests(unittest.TestCase):
 class DiagnosticRpcWiringTests(unittest.TestCase):
     def test_service_registers_diagnostic_methods(self):
         root = Path(__file__).resolve().parents[1]
-        source = (root / "olt_connection_service.py").read_text()
+        source = (root / "olt_connection_service.py").read_text(encoding="utf-8")
         required = (
             "diagnostics.onu_aggregate", "diagnostics.signal_poll",
             "diagnostics.onu_config", "diagnostics.iface_config",
@@ -314,7 +314,7 @@ class DiagnosticRpcWiringTests(unittest.TestCase):
 
     def test_adapter_exposes_diagnostic_methods(self):
         root = Path(__file__).resolve().parents[1]
-        tree = ast.parse((root / "olt_rpc" / "adapter.py").read_text())
+        tree = ast.parse((root / "olt_rpc" / "adapter.py").read_text(encoding="utf-8"))
         methods = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
         self.assertTrue({
             "onu_aggregate", "signal_poll", "onu_config", "iface_config",
@@ -324,7 +324,7 @@ class DiagnosticRpcWiringTests(unittest.TestCase):
 
     def test_diag_preflight_does_not_probe_from_flask_in_service_owner_mode(self):
         root = Path(__file__).resolve().parents[1]
-        source = (root / "routes/diag.py").read_text()
+        source = (root / "routes/diag.py").read_text(encoding="utf-8")
         start = source.index("def _fast_fail_dead_olt():")
         end = source.find("\n_RE_ONU", start)
         body = source[start:end]
@@ -334,7 +334,7 @@ class DiagnosticRpcWiringTests(unittest.TestCase):
 
     def test_diagnostic_routes_use_service_owner_rpc_selector(self):
         root = Path(__file__).resolve().parents[1]
-        source = (root / "routes/diag.py").read_text()
+        source = (root / "routes/diag.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         expected = {
             "onu", "signal_poll", "onu_config", "iface_config", "apply_cfg",
@@ -411,7 +411,7 @@ class RpcFailureClassificationTests(unittest.TestCase):
 
 class ServiceOwnerRouteAuditTests(unittest.TestCase):
     def test_monitor_routes_use_shared_owner_policy_not_feature_flag_only(self):
-        source = (ROOT / "routes/monitor.py").read_text()
+        source = (ROOT / "routes/monitor.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_rpc_enabled")
         body = ast.get_source_segment(source, fn)
@@ -422,7 +422,7 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
         }))
 
     def test_oxidized_pool_resets_are_owner_gated(self):
-        source = (ROOT / "routes/oxidized.py").read_text()
+        source = (ROOT / "routes/oxidized.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         for name in ("_sync_olts_from_nodes", "sync_ips_from_oxidized"):
             fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
@@ -435,14 +435,14 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
             self.assertIn("cm.reset_olt_pool", body)
 
     def test_app_after_request_promotes_rpc_failure_to_503(self):
-        source = (ROOT / "app.py").read_text()
+        source = (ROOT / "app.py").read_text(encoding="utf-8")
         self.assertIn('getattr(g, "olt_rpc_unavailable", False)', source)
         self.assertIn("OLT Connection Service is unavailable; no local fallback was attempted", source)
         self.assertIn("return make_response(jsonify({", source)
         self.assertIn("}), 503)", source)
 
     def test_api_v1_safe_error_maps_rpc_unavailable_to_503(self):
-        source = (ROOT / "routes/api_v1.py").read_text()
+        source = (ROOT / "routes/api_v1.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_safe_err")
         body = ast.get_source_segment(source, fn)
@@ -450,7 +450,7 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
         self.assertIn("return err(str(e), 503)", body)
 
     def test_register_auto_uses_typed_rpc_for_all_preflight_reads(self):
-        source = (ROOT / "routes/api_v1.py").read_text()
+        source = (ROOT / "routes/api_v1.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
                   and n.name == "v1_onu_register_auto")
@@ -501,7 +501,7 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
         self.assertEqual(len(found), 61)
 
     def test_registration_save_signal_uses_service_owned_signal_rpc(self):
-        source = (ROOT / "routes/reg.py").read_text()
+        source = (ROOT / "routes/reg.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
                   and n.name == "save_signal")
@@ -511,9 +511,9 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
         self.assertIn("_poll_onu_signals(olt_name, cfg, onu_iface)", body)
 
     def test_direct_transport_boundaries_remain_guarded(self):
-        driver = (ROOT / "olt_driver.py").read_text()
-        snmp = (ROOT / "snmp.py").read_text()
-        incidents = (ROOT / "incidents.py").read_text()
+        driver = (ROOT / "olt_driver.py").read_text(encoding="utf-8")
+        snmp = (ROOT / "snmp.py").read_text(encoding="utf-8")
+        incidents = (ROOT / "incidents.py").read_text(encoding="utf-8")
         for name in ("def olt_run(", "def olt_run_write("):
             start = driver.index(name)
             body = driver[start:driver.find("\ndef ", start + 5)]
@@ -559,11 +559,11 @@ class ServiceOwnerRouteAuditTests(unittest.TestCase):
         self.assertFalse(flask_owns_olt_connections({
             "OLT_CONNECTION_OWNER": "service", "OLT_RPC_ROUTING": "0"
         }))
-        source = (ROOT / "routes/oxidized.py").read_text()
+        source = (ROOT / "routes/oxidized.py").read_text(encoding="utf-8")
         self.assertIn("flask_owns_olt_connections()", source)
 
     def test_oxidized_rpc_failure_is_terminal_for_duplicate_endpoints(self):
-        source = (ROOT / "routes/oxidized.py").read_text()
+        source = (ROOT / "routes/oxidized.py").read_text(encoding="utf-8")
         tree = ast.parse(source)
         for name in ("duplicates_check", "duplicates_delete"):
             fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
@@ -718,7 +718,7 @@ class ServiceWiringTests(unittest.TestCase):
         self.assertIn("incidents.host_alive", ALLOWED_METHODS)
 
     def test_service_starts_and_stops_incident_worker(self):
-        source = (ROOT / "olt_connection_service.py").read_text()
+        source = (ROOT / "olt_connection_service.py").read_text(encoding="utf-8")
         self.assertIn("start_incident_background", source)
         self.assertIn("stop_incident_background", source)
         self.assertLess(source.index("start_incident_background"),
@@ -1111,7 +1111,7 @@ class Delta4D5ERuntimeIntegrationTests(unittest.TestCase):
     def test_production_handler_registry_is_allowlisted(self):
         self.assertIn("olt.status", self.handlers)
         self.assertTrue(set(self.handlers).issubset(ALLOWED_METHODS))
-        self.assertEqual(len(self.handlers), 70)
+        self.assertEqual(len(self.handlers), 74)
 
     def test_flask_adapter_round_trips_through_real_service_socket(self):
         with RpcRuntimeHarness(self.socket_path, self.token, self.handlers):
