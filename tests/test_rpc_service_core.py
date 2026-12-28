@@ -265,6 +265,54 @@ class RpcServerLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
 # ══ From test_stage5b_delta4d5d_d3d2.py ═════════════════════════════════════════════
 
+class ServiceDrainTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_waits_for_migration_and_detached_write(self):
+        from olt_connection_service import _drain_rpc
+        from olt_rpc.migration import MigrationJobManager
+        from olt_rpc.operations import OperationLedger
+
+        ledger = OperationLedger()
+        jobs = MigrationJobManager(ledger)
+        manager = types.SimpleNamespace(_migration_job_manager=jobs, _operation_ledger=ledger)
+        server = types.SimpleNamespace(active_clients=0, close=AsyncMock())
+        writing, release_write = asyncio.Event(), asyncio.Event()
+        moving, release_move = asyncio.Event(), asyncio.Event()
+
+        async def write():
+            writing.set()
+            await release_write.wait()
+            return {"ok": True}
+
+        async def migrate(params, ledger):
+            moving.set()
+            await release_move.wait()
+            return {"state": "completed"}
+
+        rpc = asyncio.create_task(ledger.execute("register-01", {}, write))
+        await asyncio.wait_for(writing.wait(), 2)
+        rpc.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await rpc
+        with patch("olt_rpc.migration.validate_migration_params",
+                   return_value=({}, "migrate-01", "operator", [])), \
+             patch("olt_rpc.migration.migrate_onus", migrate), \
+             patch.object(ledger, "drain", wraps=ledger.drain) as drain_writes:
+            await jobs.start({})
+            await asyncio.wait_for(moving.wait(), 2)
+            stopping = asyncio.create_task(_drain_rpc(server, manager))
+            await asyncio.sleep(0)
+            server.close.assert_awaited_once()
+            drain_writes.assert_not_awaited()
+            self.assertFalse(stopping.done())
+            release_move.set()
+            await asyncio.wait_for(jobs.drain(), 2)
+            drain_writes.assert_awaited_once()
+            self.assertFalse(stopping.done())
+            release_write.set()
+            await asyncio.wait_for(stopping, 2)
+        self.assertEqual((await ledger.status("register-01"))["state"], "completed")
+
+
 class ConnectionManagerLifecycleTests(unittest.TestCase):
     def setUp(self):
         self.manager = ConnectionManager()
@@ -393,6 +441,26 @@ class ConnectionManagerLifecycleTests(unittest.TestCase):
         self.assertEqual(attempts, ["olt-test", "olt-test"])
         self.assertEqual(self.manager.lifecycle_state, "STOPPED")
         self.assertFalse(self.manager._olt_pools)
+
+    def test_shutdown_overlaps_only_bounded_number_of_independent_pools(self):
+        active = peak = 0
+        closed = []
+
+        async def close_pool(host):
+            nonlocal active, peak
+            active += 1
+            peak = max(active, peak)
+            await asyncio.sleep(0)
+            self.manager._olt_pools.pop(host)
+            closed.append(host)
+            active -= 1
+
+        hosts = [f"olt-{i}" for i in range(19)]
+        self.manager._olt_pools = {host: object() for host in hosts}
+        self.manager._close_pool_async = close_pool
+        self.manager.shutdown(timeout=5)
+        self.assertEqual(peak, 8)
+        self.assertCountEqual(closed, hosts)
 
     def test_shutdown_timeout_does_not_stop_event_loop_mid_cleanup(self):
         entered = threading.Event()

@@ -1406,7 +1406,7 @@ async def get_port_onus_snmp(host: str, community: str,
         results.sort(key=lambda x: x['lead'])
         return results
     except Exception as e:
-        log.warning(f'get_port_onus_snmp {host} {olt_port}: {e}')
+        log.warning('get_port_onus_snmp %s %s: %s', host, olt_port, str(e) or type(e).__name__)
         return []
 
 

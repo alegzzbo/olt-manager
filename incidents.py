@@ -1274,7 +1274,7 @@ def _check_onu(iid: int, olt: str, ocfg: dict | None) -> bool:
                 if dropped:
                     up.append((_now(), r['id'], r['stopped_at']))
         except Exception as e:
-            log.warning(f'incident #{iid}: ONU state {port}: {e}')
+            log.warning('incident #%s: ONU state %s: %s', iid, port, str(e) or type(e).__name__)
     if down or up:
         def _tx(cn):
             from db import executemany
@@ -1325,7 +1325,7 @@ def _check_onu_recovery(inc: dict) -> bool:
                 if not onus_working_sync(inc['olt'], ifaces):
                     return False
         except Exception as exc:
-            log.warning('incident #%s ONU recovery check failed: %s', iid, exc)
+            log.warning('incident #%s ONU recovery check failed: %s', iid, str(exc) or type(exc).__name__)
             return False
     # has_radius_start = True если была хотя бы одна RADIUS Start сессия
     has_radius_start = bool(inc.get('sessions_recovered'))
