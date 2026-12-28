@@ -8,6 +8,7 @@ Incident management (Этап 1): приём алертов Alertmanager, дед
   mass_ratio         доля ONU с одной причиной  (default 0.6)
   mass_min           минимум ONU с причиной     (default 5)
   window_min         окно давности отключения   (default 15)
+  stop_before_min, stop_after_min  отбор Stop относительно начала аварии (default 2 и 5)
   telegram_token, telegram_chat_id, notify_url  — каналы уведомления ТП
   vlogs_url, vlogs_user, vlogs_password, vl_*   — VictoriaLogs (Этап 2/3), см. DEFAULTS
   topology           — {"olts": {OLT: {"uplink": SW, "site": "..."}},
@@ -35,7 +36,9 @@ RECOVERY_LOCAL = 'Восстановлено OLT Manager'
 RECOVERY_ONU = 'Восстановлено OLT Manager по RADIUS и состоянию ONU (SNMP)'
 RECOVERY_ONU_SNMP = 'Восстановлено OLT Manager по состоянию ONU (SNMP)'
 RECOVERY_ALERT = 'Восстановлено по алерту VictoriaLogs'
-_STOP_CATCHUP_SEC = 300
+_ONU_RECOVERY_DELAY_SEC = 300
+STOP_WINDOW_KEYS = ('stop_before_min', 'stop_after_min')
+MAX_STOP_MINUTES = 1440
 _ARCHIVED = ('recovered', 'closed')
 _lock = threading.RLock()           # дополняется cluster_state.dist_lock при нескольких воркерах
 
@@ -295,6 +298,7 @@ DEFAULTS = {
     'notify_health': 0,     # 1 — слать в Telegram/webhook падение/восстановление OLT и BRAS
     'notify_delay_sec': 15, 'enrich_throttle_sec': 120, 'recheck_sec': 120,
     'syslog_before_min': 10,
+    'stop_before_min': 2, 'stop_after_min': 5,
     # VictoriaLogs (схема docs/victorialogs-guide.md; legacy Agent-Circuit-Id поддержан при пустом vl_f_node)
     'vlogs_url': '', 'vlogs_user': '', 'vlogs_password': '', 'vlogs_timeout': 20,
     'vl_radius_filter': 'log_source:radius_accounting circuit_node:*',
@@ -331,10 +335,16 @@ def normalize_vl_settings(saved: dict | None) -> dict:
     return src
 
 
+def valid_stop_minutes(value) -> bool:
+    return type(value) is int and 0 <= value <= MAX_STOP_MINUTES
+
+
 def cfg() -> dict:
     d = dict(DEFAULTS)
     saved = normalize_vl_settings(load_settings().get('incidents') or {})
     for k, v in saved.items():
+        if k in STOP_WINDOW_KEYS and not valid_stop_minutes(v):
+            continue
         if v is None:
             continue
         if v == '' and k not in ('vl_f_node', 'vl_f_port', 'vl_f_llid', 'vl_radius_filter', 'vl_syslog_filter', 'vl_f_cause'):
@@ -607,7 +617,7 @@ def _mark_recovered(iid: int, *, by_alert: bool = False,
                 reason = RECOVERY_ALERT
         elif checked_onus is not None:
             if (root['scope'] not in ('olt', 'port')
-                    or root['last_signal_at'] > _ago(_STOP_CATCHUP_SEC)
+                    or root['last_signal_at'] > _ago(_ONU_RECOVERY_DELAY_SEC)
                     or any(r['status'] != 'recovered' for r in children)
                     or _pending_onus(c, iid, lock) != checked_onus):
                 return False
@@ -623,7 +633,7 @@ def _mark_recovered(iid: int, *, by_alert: bool = False,
             if fetchone(c, f'SELECT id FROM incident_sessions WHERE incident_id IN ({ph}) '
                            'AND recovered=0 LIMIT 1', tuple(ids)):
                 if (root['scope'] in ('olt', 'port')
-                        and root['last_signal_at'] > _ago(_STOP_CATCHUP_SEC)):
+                        and root['last_signal_at'] > _ago(_ONU_RECOVERY_DELAY_SEC)):
                     return False
                 reason = RECOVERY_ONU if root['sessions_recovered'] else RECOVERY_ONU_SNMP
         now = _now()
@@ -1022,10 +1032,11 @@ def _sw_names(name: str) -> list[str]:
     return list(dict.fromkeys([name, *al]))
 
 
-def _radius_window(inc: dict) -> tuple[str, str, str, str]:
+def _radius_window(inc: dict, c: dict) -> tuple[str, str, str, str]:
     """Bounds for first Stop, last qualifying Stop, repeated Stops and Starts."""
     origin = inc['started_at']
-    begin = _shift(origin, -120)
+    begin = _shift(origin, -60 * c['stop_before_min'])
+    cutoff = _shift(origin, 60 * c['stop_after_min'])
     stop_end = start_end = _now()
     if inc['status'] in _ARCHIVED:
         closed = inc['closed_at']
@@ -1033,13 +1044,14 @@ def _radius_window(inc: dict) -> tuple[str, str, str, str]:
             raise ValueError('Некорректное время закрытия аварии')
         stop_end = min(stop_end, closed)
         start_end = min(start_end, _shift(closed, 1800))
-    return begin, min(_shift(origin, _STOP_CATCHUP_SEC), stop_end), stop_end, start_end
+    return begin, min(cutoff, stop_end), stop_end, start_end
 
 
 def _initial_stops(inc: dict, c: dict, names: list[str]) -> None:
     import incident_vlogs as vl
-    begin, end, _, _ = _radius_window(inc)
-    rows = vl.fetch_sessions(c, names, inc['port'], 'stop', begin, end,
+    begin, end, _, _ = _radius_window(inc, c)
+    # Include the entire final second of _time, even when both offsets are zero.
+    rows = vl.fetch_sessions(c, names, inc['port'], 'stop', begin, _shift(end, 1),
                              iface=inc['scope'] == 'switch', all_events=True)
     _store_sessions(inc['id'], [s for s in rows if begin <= s['ts'] <= end])
 
@@ -1287,10 +1299,10 @@ def _vlogs_window_end(inc: dict, post_recovery_min: int = 30) -> str:
 
 
 def _check_onu_recovery(inc: dict) -> bool:
-    """After the Stop catch-up window, check the remaining subscribers on the OLT."""
+    """Wait for a quiet period after the last signal before checking the OLT."""
     iid = inc['id']
     if (inc['scope'] not in ('olt', 'port') or inc['status'] not in DEDUP
-            or inc['last_signal_at'] > _ago(_STOP_CATCHUP_SEC)):
+            or inc['last_signal_at'] > _ago(_ONU_RECOVERY_DELAY_SEC)):
         return False
     with db_conn() as cn:
         if fetchone(cn, "SELECT id FROM incidents WHERE parent_id=? AND status!='recovered' LIMIT 1", (iid,)):
@@ -1338,11 +1350,11 @@ def _same_line(row: dict, event: dict) -> bool:
 def _radius_events(inc: dict, c: dict, ocfg: dict | None, *, complete: bool = False):
     """Derive membership before reducing the events to a single outage per subscriber."""
     import incident_vlogs as vl
-    begin, cutoff, stop_end, start_end = _radius_window(inc)
+    begin, cutoff, stop_end, start_end = _radius_window(inc, c)
     switch = inc['scope'] == 'switch'
     names = _sw_names(inc['olt']) if switch else _olt_names(inc['olt'], ocfg)
     options = dict(iface=switch, all_events=True, complete=complete)
-    stops = vl.fetch_sessions(c, names, inc['port'], 'stop', begin, stop_end, **options)
+    stops = vl.fetch_sessions(c, names, inc['port'], 'stop', begin, _shift(stop_end, 1), **options)
     members, stopped_ids = {}, set()
     has_history = False
     for event in stops:
@@ -1399,7 +1411,7 @@ def check_recovery(iid: int, allow_recovered: bool = False) -> None:
     need_stop_catchup = (
         vl.enabled(c)
         and inc['status'] in ACTIVE
-        and inc.get('started_at', '') > _ago(_STOP_CATCHUP_SEC)
+        and inc.get('started_at', '') >= _ago(60 * c['stop_after_min'])
         and inc['sessions_total'] < inc.get('peak_stops', 0)
     )
     if (not inc['sessions_total'] or need_stop_catchup) and vl.enabled(c):

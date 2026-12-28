@@ -7764,6 +7764,9 @@ const _INC_FIELDS = [
   ['mass_ratio','Массовый DyingGasp/LOS: доля ONU, %',60,'number'],
   ['mass_min','Массовый: минимум ONU с одной причиной',5,'number'],
   ['window_min','Окно давности отключения, мин',15,'number'],
+  ['Отбор абонентов по RADIUS Stop', null],
+  ['stop_before_min','До начала аварии, мин',2,'number',1440],
+  ['stop_after_min','После начала аварии, мин',5,'number',1440],
   ['Обработка', null],
   ['notify_delay_sec','Задержка уведомления (сбор шторма), сек',15,'number'],
   ['recheck_sec','Период фоновой сверки Start, сек',120,'number'],
@@ -7806,10 +7809,14 @@ function _incCfgRender(s){
   let h = '<div class="card">';
   for(const f of _INC_FIELDS){
     if(f[1] === null){ h += `</div><div class="card"><div class="ct">${f[0]}</div>`; continue; }
-    const [k,l,d,t] = f;
+    const [k,l,d,t,max] = f;
+    const bounds = max == null ? '' : ` min="0" max="${max}" step="1" required`;
     let val = v[k] ?? d;
     if(k === 'mass_ratio' && v[k] !== undefined && v[k] <= 1) val = Math.round(v[k]*100);
-    h += `<div class="fg" style="max-width:420px"><label class="fl">${l}</label><input class="fc" type="${t}" id="inc-c-${k}" value="${E(String(val))}"></div>`;
+    h += `<div class="fg" style="max-width:420px"><label class="fl" for="inc-c-${k}">${l}</label><input class="fc" type="${t}" id="inc-c-${k}" value="${E(String(val))}"${bounds}></div>`;
+    if(k === 'stop_after_min'){
+      h += '<div style="font-size:12px;color:var(--txt3)">Поздние Stop учитываются только у уже отобранных абонентов. Для пересчёта существующей аварии нажмите «Обновить данные» в её карточке.</div>';
+    }
   }
   const topo = JSON.stringify(v.topology || {olts:{}, switches:{}}, null, 2);
   h += `</div><div class="card"><div class="ct">Топология</div>
@@ -7822,8 +7829,12 @@ function _incCfgCollect(s){
   const v = Object.assign({}, s.incidents || {});
   for(const f of _INC_FIELDS){
     if(f[1] === null) continue;
-    const [k,,,t] = f;
+    const [k,label,,t,max] = f;
     const raw = gv('inc-c-'+k).trim();
+    if(max != null && (!/^\d+$/.test(raw) || Number(raw) > max)){
+      toast(`${label} — укажите целое число от 0 до ${max}`,'err');
+      return false;
+    }
     v[k] = t === 'number' ? (raw === '' ? undefined : parseFloat(raw)) : raw;
   }
   if(v.mass_ratio !== undefined) v.mass_ratio = Math.min(100, Math.max(1, v.mass_ratio)) / 100;

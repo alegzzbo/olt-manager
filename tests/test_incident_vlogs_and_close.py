@@ -206,9 +206,9 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
                  event('end','13:08:00',circuit_llid='27'), event('repeat','13:15:01')]
         starts = [event('repeat','12:53:36',session_id='last'), event('end','13:44:59'), event('keep','13:45:01')]
         def query(_cfg, q, begin, end):
-            self.assertEqual(begin, '2026-01-02 12:38:08')
+            self.assertEqual(begin, incidents._shift(origin, -cfg['stop_before_min'] * 60))
             if '"status":="Stop"' in q:
-                self.assertEqual(end, closed)
+                self.assertEqual(end, incidents._shift(closed, 1))
                 return stops
             self.assertEqual(end, '2026-01-02 13:45:00')
             return starts
@@ -246,20 +246,54 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
             with patch('incident_vlogs.run_query', return_value=[]):
                 self.assertEqual(client.post(url).status_code, 409)
             self.assertEqual(incidents.get_incident(iid), data)
+            cfg.update(stop_before_min=1, stop_after_min=6)
+            self.assertEqual(client.post(url).status_code, 200)
+            updated = incidents.get_incident(iid)
+            self.assertEqual({r['login'] for r in updated['sessions']}, {'repeat', 'end', 'outside'})
+            self.assertEqual((updated['status'], updated['closed_at']), ('closed', closed))
+            live.assert_not_called()
+
+    def test_zero_stop_window_includes_only_the_initial_second(self):
+        origin = '2026-01-02 12:40:08'
+        inc = dict(id=1, scope='port', port='gpon-olt_1/1/5', olt='OLT', status='active', started_at=origin)
+        settings = {'incidents': dict(stop_before_min=0, stop_after_min=0)}
+        with patch('incidents.load_settings', return_value=settings):
+            cfg = incidents.cfg()
+        def query(_cfg, q, begin, end):
+            self.assertEqual(begin, origin)
+            self.assertEqual(end, incidents._shift(origin, 1))
+            return [dict(radius_user=str(i), circuit_port='1/1/5',
+                         _time=vl.to_utc_iso(incidents._shift(origin, i)).replace('Z', '.035319645Z'))
+                    for i in (-1, 0, 1)] if '"status":="Stop"' in q else []
+        with patch('incidents._now', return_value=origin), patch('incidents._store_sessions') as store, \
+             patch('incident_vlogs.run_query', side_effect=query):
+            incidents._initial_stops(inc, cfg, ['OLT'])
+            self.assertEqual([s['login'] for s in store.call_args.args[1]], ['0'])
+        with patch('incidents._now', return_value=incidents._shift(origin, 120)):
+            inc.update(status='closed', closed_at=incidents._shift(origin, 30))
+            cfg.update(stop_after_min=60)
+            self.assertEqual(incidents._radius_window(inc, cfg)[1], inc['closed_at'])
+
+    def test_invalid_stored_stop_offsets_fall_back_to_defaults(self):
+        settings = {'incidents': dict(stop_before_min=-1, stop_after_min=0.5)}
+        with patch('incidents.load_settings', return_value=settings):
+            cfg = incidents.cfg()
+        self.assertEqual((cfg['stop_before_min'], cfg['stop_after_min']), (2, 5))
 
     def test_active_refresh_and_background_use_the_same_first_stop_window(self):
-        cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.invalid', syslog_before_min=60)
+        cfg = dict(incidents.DEFAULTS, vlogs_url='https://logs.invalid', syslog_before_min=60,
+                   stop_before_min=3, stop_after_min=7)
         origin = '2026-02-01 09:00:00'
         with db_conn() as c:
             iid = execute(c, "INSERT INTO incidents (dedup_key,olt,scope,status,started_at,last_signal_at) "
                              "VALUES ('x','switch','switch','active',?,?)", (origin, origin))
         def stop(key, shift):
             return dict(radius_user=key, _time=vl.to_utc_iso(incidents._shift(origin, shift)))
-        events = [stop('early',-121), stop('legit',-120), stop('last',300),
-                  stop('late',301), stop('legit',800)]
+        events = [stop('early',-181), stop('legit',-180), stop('last',420),
+                  stop('late',421), stop('legit',800)]
         def query(_cfg, q, begin, end, *_args):
             if '"status":="Stop"' in q:
-                self.assertEqual(begin, '2026-02-01 08:58:00')
+                self.assertEqual(begin, '2026-02-01 08:57:00')
                 return events
             return []
         with patch('incidents.cfg', return_value=cfg), patch('incidents._emit_update'), \
@@ -275,7 +309,7 @@ class IncidentVlogsAndCloseTests(unittest.TestCase):
             detail = incidents.get_incident(iid)
             self.assertEqual((detail['status'], detail['pending']), ('active',2))
             self.assertEqual([(s['login'], s['stopped_at']) for s in detail['sessions']],
-                             [('last','2026-02-01 09:05:00'), ('legit','2026-02-01 09:13:20')])
+                             [('last','2026-02-01 09:07:00'), ('legit','2026-02-01 09:13:20')])
 
     def test_complete_radius_fetch_splits_a_full_response_and_rejects_bad_time(self):
         cfg = dict(incidents.DEFAULTS)

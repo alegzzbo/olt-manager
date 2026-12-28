@@ -32,6 +32,28 @@ function diagnostics(html = template) {
   return {context, element};
 }
 
+test('incident Stop offsets render defaults, preserve zero and reject invalid minutes', () => {
+  const view = diagnostics();
+  view.context._incCfgRender({});
+  const html = view.element('cfg-inc-body').innerHTML;
+  assert.match(html, /id="inc-c-stop_before_min" value="2"/);
+  assert.match(html, /id="inc-c-stop_after_min" value="5"/);
+  const {context: ui, element} = diagnostics(html);
+  ui.toast = () => {};
+  const settings = {};
+  element('inc-c-stop_before_min').value = '0';
+  for(const value of ['', '-1', '3.5', '1441']){
+    element('inc-c-stop_after_min').value = value;
+    assert.equal(ui._incCfgCollect(settings), false);
+  }
+  element('inc-c-stop_after_min').value = '7';
+  assert.equal(ui._incCfgCollect(settings), true);
+  assert.equal(settings.incidents.stop_before_min, 0);
+  assert.equal(settings.incidents.stop_after_min, 7);
+  view.context._incCfgRender(settings);
+  assert.match(view.element('cfg-inc-body').innerHTML, /id="inc-c-stop_before_min" value="0"/);
+});
+
 test('incident timestamps use browser time, preserve UTC and measure elapsed time across offset changes', () => {
   const {context: ui} = diagnostics();
   const row = {stopped_at:'2026-12-28 00:00:00', stopped_at_utc:'2026-12-28T10:03:25Z', recovered:0};

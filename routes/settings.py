@@ -27,7 +27,8 @@ def settings_get():
         try:
             from incidents import DEFAULTS as _INC_DEFAULTS, normalize_vl_settings
             norm_inc = normalize_vl_settings(s['incidents'])
-            for k in ('vl_radius_filter', 'vl_f_status', 'vl_stop_value', 'vl_start_value',
+            for k in ('stop_before_min', 'stop_after_min',
+                      'vl_radius_filter', 'vl_f_status', 'vl_stop_value', 'vl_start_value',
                       'vl_f_login', 'vl_f_mac', 'vl_f_node', 'vl_f_port', 'vl_f_llid',
                       'vl_syslog_filter', 'vl_f_host'):
                 norm_inc.setdefault(k, _INC_DEFAULTS[k])
@@ -99,6 +100,14 @@ def settings_post():
         minutes = d['session_timeout_min']
         if type(minutes) is not int or not 1 <= minutes <= MAX_SESSION_MINUTES:
             return jsonify(error=f'Укажите целое число минут от 1 до {MAX_SESSION_MINUTES}'), 400
+    if 'incidents' in d:
+        from incidents import MAX_STOP_MINUTES, STOP_WINDOW_KEYS, valid_stop_minutes
+        inc = d['incidents']
+        if not isinstance(inc, dict):
+            return jsonify(error='Некорректные настройки аварий'), 400
+        for key in STOP_WINDOW_KEYS:
+            if key in inc and not valid_stop_minutes(inc[key]):
+                return jsonify(error=f'{key} — укажите целое число минут от 0 до {MAX_STOP_MINUTES}'), 400
     for reserved in ('_secret_key', '_enc_key', '_enc_key_sha256', 'main', 'db'):
         d.pop(reserved, None)  # never allow client to overwrite internal keys
     with settings_write_lock():

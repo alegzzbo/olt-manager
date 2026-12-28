@@ -358,6 +358,22 @@ class SessionTimeoutTests(unittest.TestCase):
             self.assertFalse(sockets[1].is_connected())
             self.assertFalse(appmod.socketio.test_client(self.app, flask_test_client=other).is_connected())
 
+    def test_admin_stop_window_validation(self):
+        self.login()
+        self.user['role'] = 'admin'
+        def post(data):
+            return self.client.post('/api/settings', headers=self.XHR, json={'incidents': data})
+        with patch('routes.settings.load_settings', return_value=self.settings), \
+             patch('routes.settings.save_settings') as save, patch('routes.settings.invalidate_settings_cache'), \
+             patch('routes.settings._apply_local_olt_runtime_settings'), patch('routes.settings.cm.stop_oxidized_timer'):
+            for key in ('stop_before_min', 'stop_after_min'):
+                for bad in (-1, 1441, 1.5, True, '60', None):
+                    self.assertEqual(post({key: bad}).status_code, 400)
+            save.assert_not_called()
+            offsets = {'stop_before_min': 0, 'stop_after_min': 1440}
+            self.assertEqual(post(offsets).status_code, 200)
+            self.assertEqual(save.call_args.args[0]['incidents'], offsets)
+
     def test_admin_can_save_only_valid_timeout(self):
         self.login()
         self.assertEqual(self.client.post('/api/settings', json=self.settings, headers=self.XHR).status_code, 403)
