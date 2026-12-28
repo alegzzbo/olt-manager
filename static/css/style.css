@@ -302,6 +302,57 @@ tr.inc-detail-row .card{margin-bottom:0}
 [data-theme="paper"] .seg{background:var(--s2);border-color:var(--b1)}
 [data-theme="paper"] .dot.ok{box-shadow:0 0 4px rgba(22,109,59,.45)}
 
+/* ── Graphite theme ("Графит") — matte monochrome dark ──────── */
+[data-theme="graphite"]{
+  color-scheme:dark;
+  --bg:#111110;--s1:#181816;--s2:#21211e;--s3:#2a2a26;
+  --b1:#2f2f2b;--b2:#686860;
+  --acc:#e5e3db;--acc-txt:#111110;--acc2:#c9c6bc;
+  --ok:#5ec284;--warn:#dfb054;--err:#e06363;
+  --txt:#ecebe6;--txt2:#b4b2a8;--txt3:#8b8980;
+  --ok-dim:rgba(94,194,132,.10);
+}
+[data-theme="graphite"] body,[data-theme="graphite"] .shell,[data-theme="graphite"] .main{background:var(--bg)}
+[data-theme="graphite"] .hdr{background:var(--s1);border-bottom-color:var(--b1)}
+[data-theme="graphite"] .side{background:#151513;border-right-color:var(--b1)}
+[data-theme="graphite"] .logo-ic{background:var(--acc);color:var(--acc-txt);box-shadow:none}
+[data-theme="graphite"] .dot.ok{box-shadow:none}
+[data-theme="graphite"] .card{background:var(--s1);border-color:var(--b1);box-shadow:none}
+[data-theme="graphite"] .stat{background:var(--s1);border-color:var(--b1)}
+[data-theme="graphite"] .ni:hover{background:var(--s2);color:var(--txt)}
+[data-theme="graphite"] .ni.act{background:var(--s3);color:var(--txt);border-color:#3d3d37;box-shadow:inset 2px 0 0 var(--acc);font-weight:600}
+[data-theme="graphite"] .stab:hover{color:var(--txt)}
+[data-theme="graphite"] .stab.act{color:var(--txt);border-bottom-color:var(--acc);font-weight:600}
+[data-theme="graphite"] .bp{font-weight:600}
+[data-theme="graphite"] .bp:hover:not(:disabled):not(.loading){background:#f4f2eb}
+[data-theme="graphite"] .be,[data-theme="graphite"] .nbadge:not(.w),[data-theme="graphite"] .seg-err input:checked + span{background:#c43c3c;color:#fff}
+[data-theme="graphite"] .btn.bg{background:var(--s2);border-color:#65655e;color:var(--txt2)}
+[data-theme="graphite"] .btn.bg:hover:not(:disabled):not(.loading){background:var(--s3);border-color:#8b8980;color:var(--txt)}
+[data-theme="graphite"] .fc,[data-theme="graphite"] .edit-lines{background:#141412;border-color:#65655e;color:var(--txt)}
+[data-theme="graphite"] .fc:focus,[data-theme="graphite"] .edit-lines:focus{border-color:var(--acc);box-shadow:0 0 0 1px rgba(229,227,219,.25)}
+[data-theme="graphite"] .theme-sel{background:#141412;border-color:#65655e;color:var(--txt)}
+[data-theme="graphite"] .theme-sel:hover{border-color:#8b8980}
+[data-theme="graphite"] .tw{border-color:var(--b1);background:var(--s1)}
+[data-theme="graphite"] thead tr{background:#1e1e1b}
+[data-theme="graphite"] td{border-bottom-color:#262622}
+[data-theme="graphite"] tr:hover td{background:#232320;color:var(--txt)}
+[data-theme="graphite"] tr.sel td{background:rgba(229,227,219,.08);color:var(--txt)}
+[data-theme="graphite"] .term{background:#0c0c0b;border-color:var(--b1);color:#7dd39b}
+[data-theme="graphite"] .term .ti{color:var(--txt2)}
+[data-theme="graphite"] .term .tw2{color:var(--warn)}
+[data-theme="graphite"] .term .te{color:var(--err)}
+[data-theme="graphite"] .term .ta{color:var(--acc)}
+[data-theme="graphite"] .mbk{background:rgba(0,0,0,.72)}
+[data-theme="graphite"] .modal{background:var(--s1);border-color:#44443e;box-shadow:0 16px 40px rgba(0,0,0,.55)}
+[data-theme="graphite"] .toast{background:var(--s2);border-color:#44443e;box-shadow:0 8px 24px rgba(0,0,0,.45)}
+[data-theme="graphite"] .bok2{background:rgba(94,194,132,.11);border-color:rgba(94,194,132,.26)}
+[data-theme="graphite"] .berr2{background:rgba(224,99,99,.11);border-color:rgba(224,99,99,.26)}
+[data-theme="graphite"] .bwarn2{background:rgba(223,176,84,.11);border-color:rgba(223,176,84,.26)}
+[data-theme="graphite"] .binfo2{background:rgba(229,227,219,.08);border-color:rgba(229,227,219,.20)}
+[data-theme="graphite"] .pb{background:var(--s2);border-color:var(--b1)}
+[data-theme="graphite"] .pb.act{background:var(--acc);color:var(--acc-txt);border-color:var(--acc);font-weight:600}
+[data-theme="graphite"] .seg{background:#141412;border-color:var(--b1)}
+
 @media (prefers-reduced-motion:reduce){
   .panel,.toast,.modal{animation:none}
   .dot.ld{animation:none}

@@ -20,7 +20,7 @@ auth_bp = Blueprint('auth', __name__, url_prefix='/api/auth')
 DEFAULT_SESSION_MINUTES = 24 * 60
 MAX_SESSION_MINUTES = 30 * DEFAULT_SESSION_MINUTES
 SESSION_MODES = ('idle', 'absolute')
-ALLOWED_THEMES = ('dark', 'marine', 'light', 'amber', 'paper')
+ALLOWED_THEMES = ('dark', 'marine', 'light', 'amber', 'paper', 'graphite')
 
 
 def session_policy():

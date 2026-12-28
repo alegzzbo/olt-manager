@@ -61,6 +61,7 @@ class ThemeSupportTests(unittest.TestCase):
 
     def test_theme_list_consistent_across_backend_html_js_css(self):
         self.assertIn('paper', auth.ALLOWED_THEMES)
+        self.assertIn('graphite', auth.ALLOWED_THEMES)
         expected = list(auth.ALLOWED_THEMES)
 
         html_path = os.path.join(_ROOT, 'templates', 'index.html')
@@ -100,6 +101,7 @@ class ThemeSupportTests(unittest.TestCase):
         self.assertIsNotNone(light_match, 'LIGHT_THEMES array must exist in main.js')
         js_light_themes = re.findall(r"'([^']+)'", light_match.group(1))
         self.assertIn('paper', js_light_themes)
+        self.assertNotIn('graphite', js_light_themes)
 
         css_path = os.path.join(_ROOT, 'static', 'css', 'style.css')
         with open(css_path, encoding='utf-8') as f:
@@ -112,6 +114,9 @@ class ThemeSupportTests(unittest.TestCase):
         paper_block = re.search(r'\[data-theme="paper"\]\{([^}]+)\}', css)
         self.assertIsNotNone(paper_block, '[data-theme="paper"] block must exist')
         self.assertIn('color-scheme:light', paper_block.group(1))
+        graphite_block = re.search(r'\[data-theme="graphite"\]\{([^}]+)\}', css)
+        self.assertIsNotNone(graphite_block, '[data-theme="graphite"] block must exist')
+        self.assertIn('color-scheme:dark', graphite_block.group(1))
 
     def test_auth_prefs_accepts_paper_theme_and_rejects_unknown(self):
         app = Flask(__name__)
@@ -135,6 +140,16 @@ class ThemeSupportTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.get_json(), {'ok': True})
             mock_set_pref.assert_called_once_with('operator', 'theme', 'paper')
+
+            mock_set_pref.reset_mock()
+            graphite_resp = client.post(
+                '/api/auth/prefs',
+                json={'key': 'theme', 'value': 'graphite'},
+                headers={'X-Requested-With': 'XMLHttpRequest'},
+            )
+            self.assertEqual(graphite_resp.status_code, 200)
+            self.assertEqual(graphite_resp.get_json(), {'ok': True})
+            mock_set_pref.assert_called_once_with('operator', 'theme', 'graphite')
 
             mock_set_pref.reset_mock()
             bad_resp = client.post(
