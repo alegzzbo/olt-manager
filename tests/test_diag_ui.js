@@ -32,6 +32,21 @@ function diagnostics(html = template) {
   return {context, element};
 }
 
+test('BRAS places outer VLAN after Interface and leaves a dash when unavailable', () => {
+  const {context: ui, element} = diagnostics();
+  const header = template.match(/<table id="bras-tbl">([\s\S]*?)<\/thead>/)[1];
+  const columns = Array.from(header.matchAll(/<th\b[^>]*>(.*?)<\/th>/g), m => m[1]);
+  const index = columns.indexOf('VLAN');
+  assert.equal(columns[index - 1], 'Interface');
+  ui.renderBrasSessions([{interface:'Bundle-Ether1.2280.pppoe19661', vlan:'2280'}, {interface:'ppp0.2'}]);
+  const rows = element('bras-tbody').innerHTML.split('</tr>').filter(Boolean);
+  const cells = rows.map(row => Array.from(row.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/g), m => m[1]));
+  assert.deepEqual(cells.map(row => row[index]), ['2280', '—']);
+  assert.ok(cells.every(row => row.length === columns.length));
+  ui.renderBrasSessions([]);
+  assert.ok(element('bras-tbody').innerHTML.includes(`colspan="${columns.length}"`));
+});
+
 function registration(vendor = 'zte') {
   const {context: ui, element} = diagnostics();
   const warnings = [];

@@ -744,11 +744,14 @@ curl -X POST -H "X-API-Key: $KEY" -H "Content-Type: application/json" \
       "ip": "10.x.x.x",
       "bras": "BRAS1",
       "interface": "epon0/2:1:58d9d5cc9749",
+      "vlan": "2280",
       "port": "gpon-onu_1/1/3:116"
     }
   ]
 }
 ```
+Поле `vlan` содержит строку с номером из `Outer VLAN ID` и отсутствует, если BRAS не сообщил номер.
+
 > Поля `interface` и `bras` для сброса сессии нужно брать напрямую из этого ответа.
 
 ### `DELETE /bras/sessions/<interface>`

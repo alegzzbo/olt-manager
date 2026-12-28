@@ -756,7 +756,7 @@ function renderBrasSessions(sessions) {
   const tbody = document.getElementById('bras-tbody');
   if (!sessions.length) {
     const q = gv('bq').trim();
-    tbody.innerHTML = `<tr><td colspan="13"><div class="empty"><div class="ei">🔎</div>Не найдено
+    tbody.innerHTML = `<tr><td colspan="14"><div class="empty"><div class="ei">🔎</div>Не найдено
       ${q ? `<div style="margin-top:8px;display:flex;gap:6px;justify-content:center;flex-wrap:wrap">
         <button class="btn bg bsm" onclick="addrSearchFromBras('${EA(q)}')">
           📒 Адресная книга
@@ -787,6 +787,8 @@ function renderBrasSessions(sessions) {
       <td class="mono" style="font-size:10.5px"
           ondblclick="event.stopPropagation();cpText('${EA(s.interface||'')}');toast('Interface скопирован','ok')"
           title="Dbl — копировать">${E(s.interface||'—')}</td>
+      <td class="mono" ondblclick="event.stopPropagation();if(this.textContent!=='—')cpText(this.textContent)"
+          title="Outer VLAN ID — двойной клик для копирования">${E(s.vlan||'—')}</td>
       <td class="mono"
           ondblclick="event.stopPropagation();cpText('${EA(s.ip||'')}');toast('IP скопирован','ok')"
           title="Dbl — копировать">${E(s.ip||'—')}</td>

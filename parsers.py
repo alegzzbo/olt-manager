@@ -159,6 +159,7 @@ def parse_bras_sessions(output: str) -> list[dict]:
         info = {}
         for key, pattern in [
             ('interface',  r'Interface:\s*(.+)'),
+            ('vlan',       r'^[ \t]*Outer VLAN ID:[ \t]*([0-9]{1,4})[ \t]*\r?$'),
             ('ip',         r'IPv4 Address:\s*((?:\d+\.\d+\.\d+\.\d+|pending|Unassigned))'),
             ('mac',        r'Mac Address:\s*([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}|[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4})'),
             ('username',   r'User name:\s*(.+)'),
