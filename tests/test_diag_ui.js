@@ -643,3 +643,44 @@ test('smart diagnostics colors OLT RX with status icon across ok, warn, err and 
     /color:var\(--ok\)">✔ OLT RX: -21 дБм<\/span>/,
   );
 });
+
+test('renderPag shows first and last pages with ellipsis and handles anonymous callbacks', async () => {
+  const {context: ui, element} = diagnostics();
+  const labels = html => Array.from(
+    html.matchAll(/<(?:button|span)[^>]*>(.*?)<\/(?:button|span)>/g),
+    m => m[1],
+  );
+
+  ui.renderPag('sig-onus-pag', 1, 218, ui.sigMonOnus);
+  let html = element('sig-onus-pag').innerHTML;
+  assert.deepEqual(labels(html), ['1', '2', '3', '…', '218', '›']);
+  assert.match(html, /onclick="sigMonOnus\(2\)"/);
+  assert.match(html, /onclick="sigMonOnus\(218\)"/);
+  assert.doesNotMatch(html, /onclick="\(/);
+
+  ui.renderPag('sig-onus-pag', 10, 218, ui.sigMonOnus);
+  html = element('sig-onus-pag').innerHTML;
+  assert.deepEqual(labels(html), ['‹', '1', '…', '8', '9', '10', '11', '12', '…', '218', '›']);
+
+  ui.renderPag('sig-onus-pag', 218, 218, ui.sigMonOnus);
+  html = element('sig-onus-pag').innerHTML;
+  assert.deepEqual(labels(html), ['‹', '1', '…', '216', '217', '218']);
+
+  ui.renderPag('sig-onus-pag', 1, 5, ui.sigMonOnus);
+  html = element('sig-onus-pag').innerHTML;
+  assert.deepEqual(labels(html), ['1', '2', '3', '4', '5', '›']);
+
+  const picked = [];
+  ui.renderPag('sig-onus-pag', 1, 10, p => picked.push(p));
+  html = element('sig-onus-pag').innerHTML;
+  assert.match(html, /onclick="_pagInvoke\('sig-onus-pag',10\)"/);
+  ui._pagInvoke('sig-onus-pag', 10);
+  assert.deepEqual(picked, [10]);
+
+  ui.URLSearchParams = URLSearchParams;
+  ui.GET = async () => ({items: [], total: 500, page: 1, per_page: 50, thresholds: {atten_onu: 28, atten_olt: 28}});
+  await ui.sigMonOnus(1);
+  html = element('sig-onus-pag').innerHTML;
+  assert.match(html, /onclick="sigMonOnus\(2\)"/);
+  assert.match(html, /onclick="sigMonOnus\(10\)"/);
+});

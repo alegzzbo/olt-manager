@@ -123,7 +123,7 @@ tr.inc-detail-row .card{margin-bottom:0}
 .slbl{font-size:10px;color:var(--txt3);text-transform:uppercase;letter-spacing:.5px}
 .sval{font-family:var(--disp);font-size:20px;font-weight:700;color:var(--txt);font-variant-numeric:tabular-nums}
 /* PAG */
-.pag{display:flex;align-items:center;gap:4px;margin-top:10px;justify-content:center}
+.pag{display:flex;align-items:center;flex-wrap:wrap;gap:4px;margin-top:10px;justify-content:center}
 .pb{padding:4px 8px;border-radius:5px;border:1px solid var(--b1);background:var(--s2);color:var(--txt2);cursor:pointer;font-family:var(--mono);font-size:10.5px}
 .pb:hover{border-color:var(--acc);color:var(--acc)}.pb.act{background:var(--acc);color:var(--acc-txt);border-color:var(--acc)}
 /* MISC */

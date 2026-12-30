@@ -4097,6 +4097,11 @@ function renderMig(d){
   renderPag(d.total,d.per_page,d.page);
 }
 
+const _PAG_CBS = {};
+function _pagInvoke(id, p) {
+  if(_PAG_CBS[id]) _PAG_CBS[id](p);
+}
+
 function renderPag(idOrTotal, pageOrPer, pagesOrPage, cb) {
   // Two call signatures:
   // Old: renderPag(total, per, page)           → uses #mig-pag + migLoad
@@ -4107,8 +4112,14 @@ function renderPag(idOrTotal, pageOrPer, pagesOrPage, cb) {
     el     = document.getElementById(idOrTotal);
     page   = pageOrPer;
     pages  = pagesOrPage;
-    const cbName = typeof cb === 'string' ? cb : cb.name;
-    onclick = p => `${cbName}(${p})`;
+    if(typeof cb === 'function' && !cb.name) {
+      _PAG_CBS[idOrTotal] = cb;
+      onclick = p => `_pagInvoke('${EA(idOrTotal)}',${p})`;
+    } else {
+      delete _PAG_CBS[idOrTotal];
+      const cbName = typeof cb === 'string' ? cb : cb.name;
+      onclick = p => `${cbName}(${p})`;
+    }
   } else {
     // Old signature
     el     = document.getElementById('mig-pag');
@@ -4117,11 +4128,29 @@ function renderPag(idOrTotal, pageOrPer, pagesOrPage, cb) {
     onclick = p => `migLoad(${p})`;
   }
   if(!el) return;
+  page = Number(page) || 1;
+  pages = Number(pages) || 0;
   if(pages <= 1) { el.innerHTML = ''; return; }
+  const pageNums = [];
+  const start = Math.max(1, page - 2);
+  const end = Math.min(pages, page + 2);
+  if(start > 1) {
+    pageNums.push(1);
+    if(start === 3) pageNums.push(2);
+    else if(start > 3) pageNums.push('…');
+  }
+  for(let p = start; p <= end; p++) pageNums.push(p);
+  if(end < pages) {
+    if(end === pages - 2) pageNums.push(pages - 1);
+    else if(end < pages - 2) pageNums.push('…');
+    pageNums.push(pages);
+  }
   let h = '';
-  if(page > 1)    h += `<button class="pb" onclick="${onclick(page-1)}">‹</button>`;
-  for(let p = Math.max(1,page-2); p <= Math.min(pages,page+2); p++)
-    h += `<button class="pb ${p===page?'act':''}" onclick="${onclick(p)}">${p}</button>`;
+  if(page > 1) h += `<button class="pb" onclick="${onclick(page-1)}">‹</button>`;
+  for(const p of pageNums) {
+    if(p === '…') h += `<span class="pag-dots" style="color:var(--txt3);padding:0 3px;font-size:11px;user-select:none">…</span>`;
+    else h += `<button class="pb ${p===page?'act':''}" onclick="${onclick(p)}">${p}</button>`;
+  }
   if(page < pages) h += `<button class="pb" onclick="${onclick(page+1)}">›</button>`;
   el.innerHTML = h;
 }
@@ -8640,7 +8669,7 @@ async function sigMonOnus(page = 1) {
     const totalEl = document.getElementById('sig-o-total');
     if (totalEl) totalEl.textContent = `Найдено ONU: ${d.total || 0}`;
     const pages = Math.max(1, Math.ceil((d.total || 0) / (d.per_page || 50)));
-    renderPag('sig-onus-pag', d.page || 1, pages, p => sigMonOnus(p));
+    renderPag('sig-onus-pag', d.page || 1, pages, sigMonOnus);
     if (!items.length) {
       tbody.innerHTML = `<tr><td colspan="9" style="color:var(--txt3);text-align:center;padding:12px">Нет ONU по заданному фильтру</td></tr>`;
       return;
