@@ -417,6 +417,7 @@ function renderCfg() {
   gv2('c-cache-port', s.diag_cache_ttl?.port ?? 10);
   gv2('c-cache-onu',  s.diag_cache_ttl?.onu ?? 5);
   gv2('c-cache-bras', s.diag_cache_ttl?.bras ?? 0);
+  _syncDiagCacheControls();
   const _kaEl = document.getElementById('c-ka-reconnect');
   if(_kaEl) _kaEl.checked = !!s.olt_keepalive_reconnect;
   // Oxidized
@@ -774,13 +775,49 @@ function updateBrasStatus(st) {
   document.getElementById('bras-st').textContent = total?`BRAS: ${ok}/${total}`:'' ;
 }
 
+const _DIAG_CACHE_CONTROLS = [
+  ['bras', 'bras-nocache-wrap',   'bras-nocache',   0],
+  ['onu',  'd-onu-nocache-wrap',  'd-onu-nocache',  5],
+  ['port', 'd-port-nocache-wrap', 'd-port-nocache', 10],
+  ['olt',  'd-olt-nocache-wrap',  'd-olt-nocache',  15],
+  ['olt',  'd-snmp-nocache-wrap', 'd-snmp-nocache', 15],
+];
+
+function _diagCacheTtl(scope, fallback) {
+  const raw = S.settings?.diag_cache_ttl?.[scope];
+  return (typeof raw === 'number' && Number.isFinite(raw)) ? Math.max(0, raw) : fallback;
+}
+
+function _syncDiagCacheControls() {
+  for (const [scope, wrapId, inputId, def] of _DIAG_CACHE_CONTROLS) {
+    const ttl = _diagCacheTtl(scope, def);
+    const wrap = document.getElementById(wrapId);
+    const input = document.getElementById(inputId);
+    const enabled = ttl > 0;
+    if (wrap) {
+      wrap.classList.toggle('h', !enabled);
+      wrap.title = enabled ? `Не использовать кэш (текущий TTL: ${ttl} с)` : '';
+    }
+    if (input && !enabled) input.checked = false;
+  }
+}
+
+function _isNoCache(inputId) {
+  const el = document.getElementById(inputId);
+  return !!(el && el.checked);
+}
+
+function _withNoCache(inputId, body, extraFlag = false) {
+  return (extraFlag || _isNoCache(inputId)) ? { ...body, no_cache: true } : body;
+}
+
 async function brasSearch() {
   const q = gv('bq').trim();
   if (!q) {toast('Введите запрос','warn');return;}
   setBtnLoad('btn-bras-search', true, '🔍 Поиск');
   S.selSess = null; window._selSess = null;
   try {
-    const d = await POST('/bras/search', {query: q});
+    const d = await POST('/bras/search', _withNoCache('bras-nocache', {query: q}));
     renderBrasSessions(d.sessions);
     if (d.errors?.length) document.getElementById('bras-err-lbl').textContent = d.errors.join('; ');
     else document.getElementById('bras-err-lbl').textContent = '';
@@ -1153,7 +1190,7 @@ function _adminLabel(status) {
 }
 
 let _portAdminRequest = 0;
-async function diagPortAdmin() {
+async function diagPortAdmin(opts) {
   _portSync();
   const btn = document.getElementById('d-port-admin');
   const key = btn.dataset.key;
@@ -1165,7 +1202,8 @@ async function diagPortAdmin() {
   btn.textContent = 'Статус порта…';
   btn.title = 'IF-MIB · ifAdminStatus';
   try {
-    const d = await POST('/diag/snmp/port_admin', {olt:gv('d-olt'), olt_port:'gpon-olt_' + _parsePort(gv('d-onu'))});
+    const d = await POST('/diag/snmp/port_admin',
+      _withNoCache('d-port-nocache', {olt:gv('d-olt'), olt_port:'gpon-olt_' + _parsePort(gv('d-onu'))}, !!opts?.noCache));
     if(!current()) return;
     if(d.supported === false) { hide('d-port-admin'); return; }
     const status = d.if_admin_status;
@@ -1203,13 +1241,13 @@ async function diagQuickOlt(what) {   // what: state | signals
   else                    await diagOltStateAll();
 }
 
-function diagTab(id, el) {
+function diagTab(id, el, opts) {
   document.querySelectorAll('.diag-sub').forEach(s => s.classList.add('h'));
   document.querySelectorAll('#diag-tabs .stab').forEach(t => t.classList.remove('act'));
   document.getElementById('dsub-' + id).classList.remove('h');
   el.classList.add('act');
   // When switching to PORT tab, copy olt_port label
-  if (id === 'port') diagPortAdmin();
+  if (id === 'port') diagPortAdmin(opts);
   if (id === 'olt') _syncOltTools();
 }
 
@@ -1224,8 +1262,9 @@ async function diagRun() {
     _portSync();
     termClear('d-term'); termPrint('d-term', `📡 Режим порта: ${olt} / gpon-olt_${port}\nВкладка ONU недоступна — укажите ONU для диагностики.`);
     ['d-port-sigs-card','d-port-state-card','d-port-stats-card'].forEach(id => document.getElementById(id)?.classList.add('h'));
-    diagTab('port', document.getElementById('dtab-port'));
-    await diagPortState();
+    const noCache = _isNoCache('d-port-nocache') || _isNoCache('d-onu-nocache');
+    diagTab('port', document.getElementById('dtab-port'), noCache ? {noCache: true} : undefined);
+    await diagPortState(noCache ? {noCache: true} : undefined);
     return;
   }
   gv2('d-onu', onu);
@@ -1252,7 +1291,7 @@ async function diagRun() {
   // Switch to ONU tab
   diagTab('onu', document.getElementById('dtab-onu'));
   try {
-    const d = await POST('/diag/onu',{olt,onu_addr:onu});
+    const d = await POST('/diag/onu', _withNoCache('d-onu-nocache', {olt,onu_addr:onu}));
     if(olt !== gv('d-olt') || onu !== _normOnu(gv('d-onu'))) return;
     renderDiag(d);
     // Update port tab label
@@ -1411,7 +1450,7 @@ async function refreshCard(type) {
   const btnId = _CARD_BTN[type];
   setBtnLoad(btnId, true, '🔄');
   try {
-    const body = {olt: S.diagOlt, onu_addr: S.diagOnu};
+    const body = _withNoCache('d-onu-nocache', {olt: S.diagOlt, onu_addr: S.diagOnu});
 
     if (type === 'signal') {
       const d = await POST('/diag/card/signal', body);
@@ -1805,18 +1844,19 @@ function _phaseColor(p) {
   return 'var(--txt2)';
 }
 
-async function diagPortState() {
+async function diagPortState(opts) {
   const key = _portKeyNow(), seq = ++PORT.request;
   const _pf = document.getElementById('d-port-filter');
   if(_pf) _pf.value = 'all';
   PORT.timeFilter = null;
   document.getElementById('d-time-filter-wrap')?.classList.add('h');
   if(!_portOlt()||!_portAddr()){ toast('Сначала выполните диагностику','warn'); return; }
-  diagTab('port', document.getElementById('dtab-port'));
+  diagTab('port', document.getElementById('dtab-port'), opts);
   const btn = document.querySelector('button[onclick="diagPortState()"]');
   if(btn) { btn._orig = btn.textContent; btn.textContent = '⏳'; btn.disabled = true; }
   try {
-    const d = await POST('/diag/port_state',{olt:_portOlt(), onu_addr:_portAddr()});
+    const d = await POST('/diag/port_state',
+      _withNoCache('d-port-nocache', {olt:_portOlt(), onu_addr:_portAddr()}, !!opts?.noCache));
     if(key !== _portKeyNow() || seq !== PORT.request) return;
     PORT.key = key;
     PORT.states  = d.states || [];
@@ -2179,7 +2219,7 @@ async function diagPortStateTime() {
     if(PORT.key && PORT.key !== key) return;
     const current = () => states === PORT.states && key === _portKeyNow();
     const d = await _fetchStateTimes('/diag/port_state_time',
-      {olt:_portOlt(), onu_addr:_portAddr()}, offline.map(s => s.idx),
+      _withNoCache('d-port-nocache', {olt:_portOlt(), onu_addr:_portAddr()}), offline.map(s => s.idx),
       n => setBtnLoad('btn-port-time', true, n + '/' + offline.length), current);
     if(!current()) return;
     offline.forEach(s => {
@@ -2273,7 +2313,8 @@ async function diagPortSignals() {
   if(btn) { btn._orig = btn.textContent; btn.textContent = '⏳'; btn.disabled = true; }
   try {
     const key = _portKeyNow();
-    const d = await POST('/diag/port_signals',{olt:_portOlt(), onu_addr:_portAddr()});
+    const d = await POST('/diag/port_signals',
+      _withNoCache('d-port-nocache', {olt:_portOlt(), onu_addr:_portAddr()}));
     if(key !== _portKeyNow()) return;
     S.portSigsData = d.entries || [];
     renderPortSigsTable();
@@ -2289,7 +2330,8 @@ async function diagPortInterface() {
   diagTab('port', document.getElementById('dtab-port'));
   try {
     const key = _portKeyNow();
-    const d = await POST('/diag/port_interface',{olt:_portOlt(), onu_addr:_portAddr()});
+    const d = await POST('/diag/port_interface',
+      _withNoCache('d-port-nocache', {olt:_portOlt(), onu_addr:_portAddr()}));
     if(key !== _portKeyNow()) return;
     const st = d.stats||{};
     const fBps = v => v !== undefined && v !== null ? fmtBps(v) : '—';
@@ -2387,7 +2429,7 @@ async function diagOltVlan() {
   termClear('d-term-olt');
   setBtnLoad('btn-olt-vlan', true, 'Поиск…');
   try {
-    const data = await POST('/diag/olt_vlan', {olt, vlan});
+    const data = await POST('/diag/olt_vlan', _withNoCache('d-olt-nocache', {olt, vlan}));
     if(seq !== _oltVlanRequest || gv('d-olt') !== olt) return;
     const term = document.getElementById('d-term-olt');
     term.textContent = `${olt}#show vlan ${vlan}\n${data.raw}`;
@@ -2418,7 +2460,7 @@ async function diagOltAdmin() {
   const seq = _oltAdmin.request;
   setBtnLoad('btn-olt-admin', true, _oltAdminLabel);
   try {
-    const data = await POST('/diag/snmp/port_admin', {olt, all_ports:true});
+    const data = await POST('/diag/snmp/port_admin', _withNoCache('d-olt-nocache', {olt, all_ports:true}));
     if(seq !== _oltAdmin.request || olt !== gv('d-olt')) return;
     if(data.supported === false) return toast('Проверка GPON доступна для ZTE C320 и C620', 'warn');
     if(!data.ports?.length) return toast('SNMP не вернул GPON-порты для ' + olt, 'warn');
@@ -2461,7 +2503,7 @@ async function diagOltStateAll() {
   termClear('d-term-olt');
   termPrint('d-term-olt', '⏳ Запрос...');
   try {
-    const r = await POST('/diag/olt_state_all', {olt});
+    const r = await POST('/diag/olt_state_all', _withNoCache('d-olt-nocache', {olt}));
     if(!current()) return;
     if(r.error) throw new Error(r.error);
 
@@ -2591,7 +2633,8 @@ async function diagOltStateTime() {
   if(!offlineIdx.length){ toast('Нет оффлайн ONU в текущем фильтре','ok'); return; }
   setBtnLoad('btn-olt-state-time', true, '⏱ Загрузка...');
   try {
-    const d = await _fetchStateTimes('/diag/olt_state_time', {olt}, offlineIdx,
+    const d = await _fetchStateTimes('/diag/olt_state_time',
+      _withNoCache('d-olt-nocache', {olt}), offlineIdx,
       n => setBtnLoad('btn-olt-state-time', true, n + '/' + offlineIdx.length), current);
     if(!current()) return;
     states.forEach(s => {
@@ -2680,8 +2723,8 @@ async function diagLoadCurrentCfg() {
   st.textContent = '⏳ Загрузка...';
   try {
     const [ri, rc] = await Promise.allSettled([
-      POST('/diag/iface_config', {olt: S.diagOlt, onu_addr: S.diagOnu}),
-      POST('/diag/onu_config',   {olt: S.diagOlt, onu_addr: S.diagOnu, vport_idx: vportIdx}),
+      POST('/diag/iface_config', _withNoCache('d-onu-nocache', {olt: S.diagOlt, onu_addr: S.diagOnu})),
+      POST('/diag/onu_config',   _withNoCache('d-onu-nocache', {olt: S.diagOlt, onu_addr: S.diagOnu, vport_idx: vportIdx})),
     ]);
     const ifaceRaw = ri.status === 'fulfilled' ? (ri.value.raw || '') : '';
     const ponRaw   = rc.status === 'fulfilled' ? (rc.value.raw || '') : '';
@@ -2784,7 +2827,7 @@ async function diagONUInterface() {
   if(!S.diagOlt||!S.diagOnu){ toast('Сначала диагностика','warn'); return; }
   setBtnLoad('btn-onu-iface-stats', true, '📊 Int Stats');
   try {
-    const d = await POST('/diag/onu_interface',{olt:S.diagOlt, onu_addr:S.diagOnu});
+    const d = await POST('/diag/onu_interface', _withNoCache('d-onu-nocache', {olt:S.diagOlt, onu_addr:S.diagOnu}));
     const st = d.stats || {};
     const fBps = v => v !== undefined ? fmtBps(v) : '—';
     const fPps = v => v !== undefined ? `${v} pps` : '—';
@@ -2829,7 +2872,7 @@ async function diagONUInterface() {
 async function diagOnuConfig() {
   if(!S.diagOlt||!S.diagOnu){ toast('Сначала диагностика','warn'); return; }
   try {
-    const d = await POST('/diag/onu_config',{olt:S.diagOlt, onu_addr:S.diagOnu});
+    const d = await POST('/diag/onu_config', _withNoCache('d-onu-nocache', {olt:S.diagOlt, onu_addr:S.diagOnu}));
     termClear('d-term');
     termPrint('d-term', '--- ONU Running Config ---\n' + d.raw);
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
@@ -2838,7 +2881,7 @@ async function diagOnuConfig() {
 async function diagIfaceConfig() {
   if(!S.diagOlt||!S.diagOnu){ toast('Сначала диагностика','warn'); return; }
   try {
-    const d = await POST('/diag/iface_config',{olt:S.diagOlt, onu_addr:S.diagOnu});
+    const d = await POST('/diag/iface_config', _withNoCache('d-onu-nocache', {olt:S.diagOlt, onu_addr:S.diagOnu}));
     termClear('d-term');
     termPrint('d-term', '--- Interface Config ---\n' + d.raw);
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
@@ -2860,7 +2903,7 @@ async function diagOltUptime() {
   const olt = gv('d-olt');
   if(!olt){ toast('Выберите OLT','warn'); return; }
   try {
-    const d = await POST('/diag/olt_uptime',{olt});
+    const d = await POST('/diag/olt_uptime', _withNoCache('d-olt-nocache', {olt}));
     termClear('d-term-olt');
     termPrint('d-term-olt', `Uptime: ${d.uptime}\n\n${d.raw}`);
   } catch(e) { toast('Ошибка: '+e.message,'err'); }
@@ -2872,7 +2915,7 @@ async function diagOltSignals() {
   diagTab('olt', document.getElementById('dtab-olt'));
   setBtnLoad('btn-olt-signals', true, '📶 OLT TX Signals');
   try {
-    const d = await POST('/diag/olt_signals', {olt});
+    const d = await POST('/diag/olt_signals', _withNoCache('d-olt-nocache', {olt}));
     if(d.error) throw new Error(d.error);
     renderDbmTable('d-olt-sigs-tbody', d.signals, 'power');
     show('d-olt-sigs-card');
@@ -6443,7 +6486,7 @@ async function snmpSysInfo() {
   card.classList.remove('h');
   card.innerHTML = '⏳ Запрос...';
   try {
-    const d = await POST('/diag/snmp/sysinfo', {olt});
+    const d = await POST('/diag/snmp/sysinfo', _withNoCache('d-snmp-nocache', {olt}));
     if(d.error) { card.innerHTML = `<span style="color:var(--err)">❌ ${E(d.error)}</span>`; return; }
     card.innerHTML = `
       <div class="fr" style="flex-wrap:wrap;gap:12px 24px">

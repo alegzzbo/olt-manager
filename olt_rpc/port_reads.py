@@ -6,9 +6,11 @@ import re
 from typing import Any
 
 from olt_service.diag_cache import (
+    bypass_diag_cache,
     diag_cache,
     host_key,
     is_host_available,
+    parse_no_cache_param,
     port_admin_all_key,
     port_admin_key,
     port_states_key,
@@ -183,19 +185,23 @@ async def port_admin(params: dict) -> dict:
     if isinstance(params, dict) and params.get("all_ports") is True:
         if "olt_port" in params:
             raise ValueError("specify one port or all ports")
-        return await asyncio.to_thread(read_port_admin, _validate_olt(params), None)
+        with bypass_diag_cache(parse_no_cache_param(params)):
+            return await asyncio.to_thread(read_port_admin, _validate_olt(params), None)
     olt, port = _validate(params)
-    return await asyncio.to_thread(read_port_admin, olt, port)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(read_port_admin, olt, port)
 
 
 async def port_state(params: dict) -> dict:
     olt, port = _validate(params)
-    return await asyncio.to_thread(_port_state_sync, olt, port)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_port_state_sync, olt, port)
 
 
 async def port_signals(params: dict) -> dict:
     olt, port = _validate(params)
-    return await asyncio.to_thread(_port_signals_sync, olt, port)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_port_signals_sync, olt, port)
 
 
 def _olt_ports_sync(olt_name: str) -> dict:
@@ -218,4 +224,6 @@ def _olt_ports_sync(olt_name: str) -> dict:
 
 
 async def olt_ports(params: dict) -> dict:
-    return await asyncio.to_thread(_olt_ports_sync, _validate_olt(params))
+    olt = _validate_olt(params)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_olt_ports_sync, olt)

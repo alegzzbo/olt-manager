@@ -1,6 +1,7 @@
 """ONU diagnostics routes — /api/diag/"""
 from olt_service.ownership import olt_rpc_route_enabled
 from olt_service.diag_cache import (
+    bypass_diag_cache,
     diag_cache,
     get_diag_cache_ttl,
     host_key,
@@ -120,6 +121,12 @@ def _parse_eth_mode(raw_mode, raw_no_unlock=None) -> str:
     return mode
 
 
+def _no_cache_flag(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    return _parse_bool_flag(data.get('no_cache'), 'no_cache')
+
+
 def _raise_if_error(outs):
     """'ERROR:' от транспорта (OLT недоступна, обрыв) → OltOutputError."""
     bad = next((o for o in outs or [] if isinstance(o, str) and o.startswith('ERROR:')), None)
@@ -157,6 +164,7 @@ def onu():
     onu_addr = d.get('onu_addr', '').strip()
     try:
         onu_addr = _safe_onu_iface(onu_addr)
+        no_cache = _no_cache_flag(d)
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
     if not olt_name or not onu_addr:
@@ -168,7 +176,8 @@ def onu():
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            return jsonify(OltReadOnlyRpcAdapter(timeout=60.0).onu_aggregate(olt_name, onu_addr))
+            return jsonify(OltReadOnlyRpcAdapter(timeout=60.0).onu_aggregate(
+                olt_name, onu_addr, **({'no_cache': True} if no_cache else {})))
         except Exception as e:
             return _diag_rpc_error(e)
     try:
@@ -176,7 +185,7 @@ def onu():
         prompt   = cfg['prompt']
         host     = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'onu',
             host,
             ('onu_aggregate', *host_key(cfg, olt_name), onu_addr),
@@ -256,22 +265,26 @@ def signal_poll():
     d = request.json or {}
     olt_name = d.get('olt')
     onu_addr = d.get('onu_addr', '')
-    if onu_addr:
-        try: onu_addr = _safe_onu_iface(onu_addr)
-        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    try:
+        if onu_addr:
+            onu_addr = _safe_onu_iface(onu_addr)
+        no_cache = _no_cache_flag(d)
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     if not _RE_ONU.match(onu_addr):
         return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            return jsonify(OltReadOnlyRpcAdapter().signal_poll(olt_name, onu_addr))
+            return jsonify(OltReadOnlyRpcAdapter().signal_poll(
+                olt_name, onu_addr, **({'no_cache': True} if no_cache else {})))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'onu',
             host,
             ('signal_poll', *host_key(cfg, olt_name), onu_addr),
@@ -444,16 +457,20 @@ def port_state():
     d = request.json or {}
     olt_name = d.get('olt')
     onu_addr = d.get('onu_addr', '')
-    if onu_addr:
-        try: onu_addr = _safe_onu_iface(onu_addr)
-        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    try:
+        if onu_addr:
+            onu_addr = _safe_onu_iface(onu_addr)
+        no_cache = _no_cache_flag(d)
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     _, _, olt_port = _onu_parts(onu_addr)
     if not olt_port:
         return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=45.0).port_state(olt_name, olt_port)
+            result = OltReadOnlyRpcAdapter(timeout=45.0).port_state(
+                olt_name, olt_port, **({'no_cache': True} if no_cache else {}))
             return jsonify({'states': result.get('states', [])})
         except ValueError as exc:
             return jsonify({'error': str(exc)}), 400
@@ -462,7 +479,8 @@ def port_state():
             return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg = get_olt_config(olt_name)
-        return jsonify({'states': _port_states_any(olt_name, cfg, olt_port)})
+        with bypass_diag_cache(no_cache):
+            return jsonify({'states': _port_states_any(olt_name, cfg, olt_port)})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 
@@ -473,16 +491,20 @@ def port_signals():
     d = request.json or {}
     olt_name = d.get('olt')
     onu_addr = d.get('onu_addr', '')
-    if onu_addr:
-        try: onu_addr = _safe_onu_iface(onu_addr)
-        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    try:
+        if onu_addr:
+            onu_addr = _safe_onu_iface(onu_addr)
+        no_cache = _no_cache_flag(d)
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     _, _, olt_port = _onu_parts(onu_addr)
     if not olt_port:
         return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=45.0).port_signals(olt_name, olt_port)
+            result = OltReadOnlyRpcAdapter(timeout=45.0).port_signals(
+                olt_name, olt_port, **({'no_cache': True} if no_cache else {}))
             return jsonify({'entries': result.get('entries', []),
                             'source': result.get('source', '')})
         except ValueError as exc:
@@ -495,7 +517,7 @@ def port_signals():
         community = cfg.get('community', '')
         host      = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'port',
             host,
             ('port_signals', *host_key(cfg, olt_name), olt_port),
@@ -763,15 +785,19 @@ def onu_interface():
     """sh interface <onu> — rates/bandwidth for ONU interface"""
     d = request.json or {}
     olt_name = d.get('olt'); onu_addr = d.get('onu_addr', '')
-    if onu_addr:
-        try: onu_addr = _safe_onu_iface(onu_addr)
-        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    try:
+        if onu_addr:
+            onu_addr = _safe_onu_iface(onu_addr)
+        no_cache = _no_cache_flag(d)
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=30.0).onu_interface(olt_name, onu_addr)
+            result = OltReadOnlyRpcAdapter(timeout=30.0).onu_interface(
+                olt_name, onu_addr, **({'no_cache': True} if no_cache else {}))
             raw = result.get('raw', '')
             return jsonify({'raw': raw, 'stats': _parse_interface_stats(raw)})
         except ValueError as exc:
@@ -783,7 +809,7 @@ def onu_interface():
         cfg  = get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'onu',
             host,
             ('interface', *host_key(cfg, olt_name), onu_addr),
@@ -809,16 +835,20 @@ def port_interface():
     """
     d = request.json or {}
     olt_name = d.get('olt'); onu_addr = d.get('onu_addr', '')
-    if onu_addr:
-        try: onu_addr = _safe_onu_iface(onu_addr)
-        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    try:
+        if onu_addr:
+            onu_addr = _safe_onu_iface(onu_addr)
+        no_cache = _no_cache_flag(d)
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     _, _, olt_port = _onu_parts(onu_addr)
     if not olt_port:
         return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=30.0).port_interface(olt_name, olt_port)
+            result = OltReadOnlyRpcAdapter(timeout=30.0).port_interface(
+                olt_name, olt_port, **({'no_cache': True} if no_cache else {}))
             raw = result.get('raw', '')
             return jsonify({'raw': raw, 'stats': _parse_interface_stats(raw, port=True),
                             'source': 'telnet'})
@@ -831,7 +861,7 @@ def port_interface():
         cfg  = get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'port',
             host,
             ('interface', *host_key(cfg, olt_name), olt_port),
@@ -869,9 +899,12 @@ def onu_config():
 
     d = request.json or {}
     olt_name = d.get('olt'); onu_addr = d.get('onu_addr', '')
-    if onu_addr:
-        try: onu_addr = _safe_onu_iface(onu_addr)
-        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    try:
+        if onu_addr:
+            onu_addr = _safe_onu_iface(onu_addr)
+        no_cache = _no_cache_flag(d)
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     try:
@@ -881,14 +914,15 @@ def onu_config():
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            return jsonify(OltReadOnlyRpcAdapter().onu_config(olt_name, onu_addr, vport_idx))
+            return jsonify(OltReadOnlyRpcAdapter().onu_config(
+                olt_name, onu_addr, vport_idx, **({'no_cache': True} if no_cache else {})))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = _od.get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'onu',
             host,
             ('onu_config', *host_key(cfg, olt_name), onu_addr, vport_idx),
@@ -921,22 +955,26 @@ def iface_config():
     """sh running interface <onu>"""
     d = request.json or {}
     olt_name = d.get('olt'); onu_addr = d.get('onu_addr', '')
-    if onu_addr:
-        try: onu_addr = _safe_onu_iface(onu_addr)
-        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    try:
+        if onu_addr:
+            onu_addr = _safe_onu_iface(onu_addr)
+        no_cache = _no_cache_flag(d)
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            return jsonify(OltReadOnlyRpcAdapter().iface_config(olt_name, onu_addr))
+            return jsonify(OltReadOnlyRpcAdapter().iface_config(
+                olt_name, onu_addr, **({'no_cache': True} if no_cache else {})))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg  = get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'onu',
             host,
             ('iface_config', *host_key(cfg, olt_name), onu_addr),
@@ -1105,17 +1143,20 @@ def olt_vlan():
     name = d['olt'].strip()
     try:
         vlan = safe_vlan_id(d.get('vlan'))
+        no_cache = _no_cache_flag(d)
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            return jsonify(OltReadOnlyRpcAdapter().olt_vlan(name, vlan))
+            return jsonify(OltReadOnlyRpcAdapter().olt_vlan(
+                name, vlan, **({'no_cache': True} if no_cache else {})))
         except Exception as exc:
             return _diag_rpc_error(exc)
     try:
         from olt_driver import read_olt_vlan
-        return jsonify(read_olt_vlan(name, vlan))
+        with bypass_diag_cache(no_cache):
+            return jsonify(read_olt_vlan(name, vlan))
     except ValueError as exc:
         return jsonify({'error': str(exc)}), 400
     except OltOutputError as exc:
@@ -1133,17 +1174,22 @@ def olt_uptime():
     """
     d = request.json or {}
     olt_name = d.get('olt')
+    try:
+        no_cache = _no_cache_flag(d)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            return jsonify(OltReadOnlyRpcAdapter().olt_uptime(olt_name))
+            return jsonify(OltReadOnlyRpcAdapter().olt_uptime(
+                olt_name, **({'no_cache': True} if no_cache else {})))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'olt',
             host,
             ('olt_uptime', *host_key(cfg, olt_name)),
@@ -1182,17 +1228,22 @@ def olt_signals_all():
     _RE_POWER = _re.compile(r'(-?\d+\.?\d*)\(dbm\)')
     d = request.json or {}
     olt_name = d.get('olt')
+    try:
+        no_cache = _no_cache_flag(d)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            return jsonify(OltReadOnlyRpcAdapter(timeout=90.0).olt_signals_all(olt_name))
+            return jsonify(OltReadOnlyRpcAdapter(timeout=90.0).olt_signals_all(
+                olt_name, **({'no_cache': True} if no_cache else {})))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg  = get_olt_config(olt_name); p = cfg['prompt']
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'olt',
             host,
             ('olt_signals', *host_key(cfg, olt_name)),
@@ -1314,9 +1365,12 @@ def port_state_time():
     d = request.json or {}
     olt_name = d.get('olt')
     onu_addr = d.get('onu_addr', '')
-    if onu_addr:
-        try: onu_addr = _safe_onu_iface(onu_addr)
-        except ValueError as _e: return jsonify({'error': str(_e)}), 400
+    try:
+        if onu_addr:
+            onu_addr = _safe_onu_iface(onu_addr)
+        no_cache = _no_cache_flag(d)
+    except ValueError as _e:
+        return jsonify({'error': str(_e)}), 400
     try:
         idx_list = _clean_idx_list(d.get('idx_list', []))
     except ValueError as _e:
@@ -1328,7 +1382,7 @@ def port_state_time():
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
             result = OltReadOnlyRpcAdapter(timeout=180.0).port_state_time(
-                olt_name, olt_port, idx_list)
+                olt_name, olt_port, idx_list, **({'no_cache': True} if no_cache else {}))
             return jsonify(result)
         except ValueError as exc:
             return jsonify({'error': str(exc)}), 400
@@ -1342,54 +1396,55 @@ def port_state_time():
         community = cfg.get('community', '')
         host, vendor, _ = host_key(cfg, olt_name)
 
-        reused = reuse_port_offline_from_olt(cfg, community, idx_list, olt_name)
-        if reused is not None:
-            return jsonify(reused)
+        with bypass_diag_cache(no_cache):
+            reused = reuse_port_offline_from_olt(cfg, community, idx_list, olt_name)
+            if reused is not None:
+                return jsonify(reused)
 
-        # Try SNMP first — one walk for entire port
-        if community and vendor in ('zte', 'zte_c620'):
-            from snmp import get_port_offline_info_snmp_sync
-            offline_map = diag_cache.read(
-                'port',
-                host,
-                port_offline_key(cfg, olt_port, olt_name),
-                lambda: get_port_offline_info_snmp_sync(
-                    cfg['host'], community, olt_port, timeout=10.0),
-                valid=bool,
-                available=lambda: is_host_available(host),
-            )
-            if offline_map is not None:
-                times = {}
-                for idx in idx_list:
-                    try:
-                        lead = int(str(idx).rsplit(':', 1)[-1])
-                        info = offline_map.get(lead, {})
-                        t     = info.get('time', '')
-                        cause = info.get('cause', '')
-                        times[idx] = {'time': t or 'N/A', 'cause': cause}
-                    except Exception:
-                        times[idx] = {'time': 'N/A', 'cause': ''}
-                return jsonify({'times': times, 'source': 'snmp'})
+            # Try SNMP first — one walk for entire port
+            if community and vendor in ('zte', 'zte_c620'):
+                from snmp import get_port_offline_info_snmp_sync
+                offline_map = diag_cache.read(
+                    'port',
+                    host,
+                    port_offline_key(cfg, olt_port, olt_name),
+                    lambda: get_port_offline_info_snmp_sync(
+                        cfg['host'], community, olt_port, timeout=10.0),
+                    valid=bool,
+                    available=lambda: is_host_available(host),
+                )
+                if offline_map is not None:
+                    times = {}
+                    for idx in idx_list:
+                        try:
+                            lead = int(str(idx).rsplit(':', 1)[-1])
+                            info = offline_map.get(lead, {})
+                            t     = info.get('time', '')
+                            cause = info.get('cause', '')
+                            times[idx] = {'time': t or 'N/A', 'cause': cause}
+                        except Exception:
+                            times[idx] = {'time': 'N/A', 'cause': ''}
+                    return jsonify({'times': times, 'source': 'snmp'})
 
-        # Fallback: telnet sh gpon onu detail-info per ONU
-        times = reuse_telnet_offline_times(cfg, idx_list, olt_name, scopes=('olt', 'port'))
-        missing = [idx for idx in idx_list if idx not in times]
-        if missing:
-            p = cfg['prompt']
-            cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in missing]
-            outs = olt_run(olt_name, cmds, 15)
-            fetched = {}
-            for idx, raw in zip(missing, outs):
-                _, history = parse_onu_detail_info(raw)
-                offline_times = [
-                    h['OfflineTime'] for h in history
-                    if h['OfflineTime'] != '0000-00-00 00:00:00'
-                ]
-                fetched[idx] = max(offline_times) if offline_times else 'N/A'
-            store_telnet_offline_times(cfg, fetched, olt_name, scope='port')
-            times.update(fetched)
-        return jsonify({'times': {idx: times[idx] for idx in idx_list if idx in times},
-                        'source': 'telnet'})
+            # Fallback: telnet sh gpon onu detail-info per ONU
+            times = reuse_telnet_offline_times(cfg, idx_list, olt_name, scopes=('olt', 'port'))
+            missing = [idx for idx in idx_list if idx not in times]
+            if missing:
+                p = cfg['prompt']
+                cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in missing]
+                outs = olt_run(olt_name, cmds, 15)
+                fetched = {}
+                for idx, raw in zip(missing, outs):
+                    _, history = parse_onu_detail_info(raw)
+                    offline_times = [
+                        h['OfflineTime'] for h in history
+                        if h['OfflineTime'] != '0000-00-00 00:00:00'
+                    ]
+                    fetched[idx] = max(offline_times) if offline_times else 'N/A'
+                store_telnet_offline_times(cfg, fetched, olt_name, scope='port')
+                times.update(fetched)
+            return jsonify({'times': {idx: times[idx] for idx in idx_list if idx in times},
+                            'source': 'telnet'})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 
@@ -1474,10 +1529,15 @@ def olt_state_all():
     if not isinstance(olt_name, str) or not olt_name.strip():
         return jsonify({'error': 'olt required'}), 400
     olt_name = olt_name.strip()
+    try:
+        no_cache = _no_cache_flag(d)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=90.0).state_all(olt_name)
+            result = OltReadOnlyRpcAdapter(timeout=90.0).state_all(
+                olt_name, **({'no_cache': True} if no_cache else {}))
             states = result.get('states', [])
             return jsonify({'states': states, 'summary': _states_summary(states)})
         except Exception as e:
@@ -1487,7 +1547,8 @@ def olt_state_all():
     except ValueError as e:
         return jsonify({'error': str(e)}), 404
     try:
-        states = _olt_states_any(olt_name, cfg)
+        with bypass_diag_cache(no_cache):
+            states = _olt_states_any(olt_name, cfg)
         return jsonify({'states': states, 'summary': _states_summary(states)})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
@@ -1507,6 +1568,7 @@ def olt_state_time():
     olt_name = d.get('olt')
     try:
         idx_list = _clean_idx_list(d.get('idx_list', []))
+        no_cache = _no_cache_flag(d)
     except ValueError as _e:
         return jsonify({'error': str(_e)}), 400
     if not idx_list:
@@ -1515,7 +1577,7 @@ def olt_state_time():
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
             return jsonify(OltReadOnlyRpcAdapter(timeout=180.0).olt_state_time(
-                olt_name, idx_list))
+                olt_name, idx_list, **({'no_cache': True} if no_cache else {})))
         except ValueError as exc:
             return jsonify({'error': str(exc)}), 400
         except Exception:
@@ -1526,30 +1588,31 @@ def olt_state_time():
         p    = cfg['prompt']
         times = {}
         community = _sf.community_of(cfg)
-        if community:
-            try:
-                by_idx = olt_offline_by_idx(cfg, community)
-                times = {idx: by_idx[idx] for idx in idx_list if idx in by_idx}
-            except Exception as e:
-                log.debug(f'olt_state_time SNMP: {e}')
-        rest = [i_ for i_ in idx_list if i_ not in times]
-        if rest:
-            reused = reuse_telnet_offline_times(cfg, rest, olt_name, scopes=('olt',))
-            times.update(reused)
-            missing = [i_ for i_ in rest if i_ not in times]
-            if missing:
-                cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in missing]
-                outs = olt_run(olt_name, cmds, max(30, len(cmds) * 3))
-                fetched = {}
-                for idx, raw in zip(missing, outs):
-                    _, history = parse_onu_detail_info(raw)
-                    offline_times = [
-                        h['OfflineTime'] for h in history
-                        if h.get('OfflineTime', '0000-00-00 00:00:00') != '0000-00-00 00:00:00'
-                    ]
-                    fetched[idx] = max(offline_times) if offline_times else 'N/A'
-                store_telnet_offline_times(cfg, fetched, olt_name, scope='olt')
-                times.update(fetched)
+        with bypass_diag_cache(no_cache):
+            if community:
+                try:
+                    by_idx = olt_offline_by_idx(cfg, community)
+                    times = {idx: by_idx[idx] for idx in idx_list if idx in by_idx}
+                except Exception as e:
+                    log.debug(f'olt_state_time SNMP: {e}')
+            rest = [i_ for i_ in idx_list if i_ not in times]
+            if rest:
+                reused = reuse_telnet_offline_times(cfg, rest, olt_name, scopes=('olt',))
+                times.update(reused)
+                missing = [i_ for i_ in rest if i_ not in times]
+                if missing:
+                    cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in missing]
+                    outs = olt_run(olt_name, cmds, max(30, len(cmds) * 3))
+                    fetched = {}
+                    for idx, raw in zip(missing, outs):
+                        _, history = parse_onu_detail_info(raw)
+                        offline_times = [
+                            h['OfflineTime'] for h in history
+                            if h.get('OfflineTime', '0000-00-00 00:00:00') != '0000-00-00 00:00:00'
+                        ]
+                        fetched[idx] = max(offline_times) if offline_times else 'N/A'
+                    store_telnet_offline_times(cfg, fetched, olt_name, scope='olt')
+                    times.update(fetched)
         return jsonify({'times': times})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
@@ -1635,10 +1698,15 @@ def card_signal():
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        no_cache = _no_cache_flag(d)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=30.0).optical(olt_name, onu_addr)
+            result = OltReadOnlyRpcAdapter(timeout=30.0).optical(
+                olt_name, onu_addr, **({'no_cache': True} if no_cache else {}))
             return jsonify({'signals': result.get('signals', {}),
                             'raw_signal': '', 'source': result.get('source', 'rpc')})
         except ValueError as exc:
@@ -1650,7 +1718,7 @@ def card_signal():
         cfg  = get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'onu',
             host,
             ('onu_optical', *host_key(cfg, olt_name), onu_addr),
@@ -1676,10 +1744,15 @@ def card_mac():
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        no_cache = _no_cache_flag(d)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=30.0).mac(olt_name, onu_addr)
+            result = OltReadOnlyRpcAdapter(timeout=30.0).mac(
+                olt_name, onu_addr, **({'no_cache': True} if no_cache else {}))
             return jsonify({'macs': result.get('macs', []),
                             'source': result.get('source', 'rpc')})
         except ValueError as exc:
@@ -1692,7 +1765,7 @@ def card_mac():
         community = cfg.get('community', '')
         host      = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'onu',
             host,
             ('onu_mac', *host_key(cfg, olt_name), onu_addr),
@@ -1736,10 +1809,15 @@ def card_eth():
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        no_cache = _no_cache_flag(d)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=30.0).eth(olt_name, onu_addr)
+            result = OltReadOnlyRpcAdapter(timeout=30.0).eth(
+                olt_name, onu_addr, **({'no_cache': True} if no_cache else {}))
             return jsonify({'eth_ifaces': result.get('eth_ifaces', [])})
         except ValueError as exc:
             return jsonify({'error': str(exc)}), 400
@@ -1750,7 +1828,7 @@ def card_eth():
         cfg  = get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'onu',
             host,
             ('onu_eth', *host_key(cfg, olt_name), onu_addr),
@@ -1775,11 +1853,16 @@ def card_info():
     olt_name, onu_addr = d.get('olt'), d.get('onu_addr', '')
     onu_addr = _canon_iface(onu_addr)
     if not _RE_ONU.match(onu_addr): return jsonify({'error': 'bad onu_addr'}), 400
+    try:
+        no_cache = _no_cache_flag(d)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     from parsers import onu_status_from_history
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_CARDS"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=60.0).detail(olt_name, onu_addr)
+            result = OltReadOnlyRpcAdapter(timeout=60.0).detail(
+                olt_name, onu_addr, **({'no_cache': True} if no_cache else {}))
             status = onu_status_from_history(result.get('history', []),
                                              result.get('info', {}))
             return jsonify({'info': result.get('info', {}),
@@ -1796,7 +1879,7 @@ def card_info():
         cfg  = get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
 
-        with diag_cache.fetch(
+        with bypass_diag_cache(no_cache), diag_cache.fetch(
             'onu',
             host,
             ('onu_card_info', *host_key(cfg, olt_name), onu_addr),
@@ -1824,6 +1907,7 @@ def snmp_port_admin():
         return jsonify(error='Укажите OLT'), 400
     olt_name = d['olt'].strip()
     try:
+        no_cache = _no_cache_flag(d)
         if d.get('all_ports') is True:
             if 'olt_port' in d:
                 return jsonify(error='Укажите один порт или все порты'), 400
@@ -1832,9 +1916,11 @@ def snmp_port_admin():
             olt_port = _safe_olt_port(d.get('olt_port'))
         if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            return jsonify(OltReadOnlyRpcAdapter().port_admin(olt_name, olt_port))
+            return jsonify(OltReadOnlyRpcAdapter().port_admin(
+                olt_name, olt_port, **({'no_cache': True} if no_cache else {})))
         from olt_rpc.port_reads import read_port_admin
-        return jsonify(read_port_admin(olt_name, olt_port))
+        with bypass_diag_cache(no_cache):
+            return jsonify(read_port_admin(olt_name, olt_port))
     except Exception as exc:
         return _diag_rpc_error(exc, fallback_msg='Не удалось прочитать ifAdminStatus')
 
@@ -1848,24 +1934,30 @@ def snmp_sysinfo():
     """
     d = request.json or {}
     olt_name = d.get('olt', '')
+    try:
+        no_cache = _no_cache_flag(d)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
     if olt_rpc_route_enabled("OLT_RPC_DIAGNOSTICS_EXTRA"):
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            return jsonify(OltReadOnlyRpcAdapter().snmp_sysinfo(olt_name))
+            return jsonify(OltReadOnlyRpcAdapter().snmp_sysinfo(
+                olt_name, **({'no_cache': True} if no_cache else {})))
         except Exception as e:
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
         host = host_key(cfg, olt_name)[0]
         from snmp import snmp_sys_info_sync
-        info = diag_cache.read(
-            'olt',
-            host,
-            ('snmp_sysinfo', *host_key(cfg, olt_name)),
-            lambda: snmp_sys_info_sync(cfg['host'], cfg['community']),
-            valid=lambda r: isinstance(r, dict) and 'error' not in r,
-            available=lambda: is_host_available(host),
-        )
+        with bypass_diag_cache(no_cache):
+            info = diag_cache.read(
+                'olt',
+                host,
+                ('snmp_sysinfo', *host_key(cfg, olt_name)),
+                lambda: snmp_sys_info_sync(cfg['host'], cfg['community']),
+                valid=lambda r: isinstance(r, dict) and 'error' not in r,
+                available=lambda: is_host_available(host),
+            )
         return jsonify(info)
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500

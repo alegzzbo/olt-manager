@@ -61,7 +61,9 @@
 
 <!-- ═══ BRAS ═══ -->
 <div class="panel act" id="p-bras">
-  <div class="sh"><div class="st">BRAS — Сессии</div></div>
+  <div class="sh"><div class="st">BRAS — Сессии</div>
+    <label class="chk-row h" id="bras-nocache-wrap" style="margin-left:auto"><input type="checkbox" id="bras-nocache"> Не использовать кэш</label>
+  </div>
   <div class="card">
     <div class="fr">
       <div class="fg" style="flex:3">
@@ -220,6 +222,9 @@
 
   <!-- ══ ONU TAB ══ -->
   <div id="dsub-onu" class="diag-sub">
+    <div id="d-onu-nocache-wrap" class="h" style="display:flex;justify-content:flex-end;margin:-6px 0 8px">
+      <label class="chk-row"><input type="checkbox" id="d-onu-nocache"> Не использовать кэш</label>
+    </div>
     <div class="g2">
       <div>
         <!-- Smart diagnostics summary -->
@@ -364,6 +369,7 @@
           <div class="ct" style="flex-wrap:wrap">📡 Порт OLT <span id="d-port-label" style="color:var(--acc);font-size:11px"></span>
             <button type="button" class="btn bg bsm h" id="d-port-admin" onclick="diagPortAdmin()"
               aria-live="polite" title="Обновить административное состояние порта по SNMP"></button>
+            <label class="chk-row h" id="d-port-nocache-wrap" style="margin-left:auto;font-weight:normal"><input type="checkbox" id="d-port-nocache"> Не использовать кэш</label>
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px">
             <button class="btn bg bsm" onclick="diagPortState()">📊 Состояние ONU</button>
@@ -467,7 +473,9 @@
     <div class="g2">
       <div>
         <div class="card">
-          <div class="ct">🖥️ OLT команды</div>
+          <div class="ct" style="flex-wrap:wrap">🖥️ OLT команды
+            <label class="chk-row h" id="d-olt-nocache-wrap" style="margin-left:auto;font-weight:normal"><input type="checkbox" id="d-olt-nocache"> Не использовать кэш</label>
+          </div>
           <div style="display:flex;flex-wrap:wrap;gap:6px">
             <button class="btn bg bsm" onclick="diagOltClock('show')">🕐 Show Clock</button>
             <button class="btn bg bsm" onclick="diagOltClock('set')">🕐 Set Clock</button>
@@ -556,7 +564,9 @@
   <!-- ══ SNMP ══ -->
   <div id="dsub-snmp" class="diag-sub h">
     <div class="card">
-      <div class="ct">SNMP — <span id="snmp-host" style="color:var(--acc);font-weight:normal"></span></div>
+      <div class="ct" style="flex-wrap:wrap">SNMP — <span id="snmp-host" style="color:var(--acc);font-weight:normal"></span>
+        <label class="chk-row h" id="d-snmp-nocache-wrap" style="margin-left:auto;font-weight:normal"><input type="checkbox" id="d-snmp-nocache"> Не использовать кэш</label>
+      </div>
       <div class="fr" style="gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center">
         <button class="btn bg bsm" id="btn-snmp-sys"
           onclick="snmpSysInfo()">🖥 Системная информация</button>

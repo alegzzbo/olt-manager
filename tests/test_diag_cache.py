@@ -262,7 +262,7 @@ class OltToPortReuseAndDiagTests(unittest.TestCase):
         }
         self.ttls = {"olt": 15, "port": 10, "onu": 5, "bras": 0}
         self.enterContext(patch("olt_service.diag_cache.get_diag_cache_ttl", side_effect=lambda s: self.ttls[s]))
-        self.enterContext(patch("olt_service.diag_cache.is_host_available", return_value=True))
+        self.enterContext(patch("connection_manager.host_is_down", return_value=None))
         self.enterContext(patch("olt_driver.get_olt_config", return_value=self.cfg))
 
     def test_rpc_olt_states_reused_by_port_state_and_respects_zero_ttl(self):
@@ -526,6 +526,347 @@ class BrasCacheTests(unittest.TestCase):
             cm.bras_search("bob")
             cm.bras_search("bob")
         self.assertEqual(err_calls, 2)
+
+
+class NoCacheBypassTests(unittest.TestCase):
+    def setUp(self):
+        diag_cache.clear()
+        self.addCleanup(diag_cache.clear)
+        from olt_rpc import state
+        state._offline_cache.clear()
+        self.addCleanup(state._offline_cache.clear)
+        self.cfg = {
+            "name": "OLT-1",
+            "host": "192.0.2.50",
+            "vendor": "zte",
+            "community": "pub",
+            "prompt": "#",
+            "username": "u",
+            "password": "p",
+            "username_prompt": "Username:",
+            "password_prompt": "Password:",
+            "cmds": {
+                "onu_state": "sh gpon onu state {olt_port}",
+                "baseinfo": "show gpon onu baseinfo {olt_port}",
+                "detail_info": "sh gpon onu detail-info {onu}",
+                "eth_interfaces": "sh gpon remote-onu interface eth {onu}",
+                "signal": "sh pon power attenuation {onu}",
+                "mac_table": "sh mac-real-time gpon onu {onu}",
+            },
+        }
+        self.ttls = {"olt": 15, "port": 10, "onu": 5, "bras": 10}
+        import connection_manager
+        self.addCleanup(connection_manager._down_hosts.pop, "192.0.2.50", None)
+        self.enterContext(patch("olt_service.diag_cache.get_diag_cache_ttl", side_effect=lambda s: self.ttls[s]))
+        self.enterContext(patch("connection_manager.host_is_down", return_value=None))
+        self.enterContext(patch("olt_driver.get_olt_config", return_value=self.cfg))
+
+    def test_bypass_refreshes_cache_and_respects_barrier(self):
+        from olt_service.diag_cache import bypass_diag_cache
+
+        cache = DiagReadCache()
+        calls = 0
+
+        def op():
+            nonlocal calls
+            calls += 1
+            return {"v": calls}
+
+        self.assertEqual(cache.read("olt", "h1", ("k",), op, ttl=30), {"v": 1})
+        self.assertEqual(cache.read("olt", "h1", ("k",), op, ttl=30), {"v": 1})
+        with bypass_diag_cache(True):
+            self.assertEqual(cache.read("olt", "h1", ("k",), op, ttl=30), {"v": 2})
+            self.assertEqual(cache.read("olt", "h1", ("k",), op, ttl=30), {"v": 3})
+        # Subsequent normal read sees the refreshed value from the last bypass read
+        self.assertEqual(cache.read("olt", "h1", ("k",), op, ttl=30), {"v": 3})
+        self.assertEqual(calls, 3)
+
+        # fetch() bypass skips cached hit and refreshes on slot.set()
+        with bypass_diag_cache(True):
+            with cache.fetch("olt", "h1", ("k",), ttl=30) as slot:
+                self.assertFalse(slot.hit)
+                slot.set({"v": 99})
+        self.assertEqual(cache.get("olt", "h1", ("k",), ttl=30), (True, {"v": 99}))
+
+        # In-flight bypass read racing with a write barrier must not repopulate stale value
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_bypass():
+            with bypass_diag_cache(True):
+                def inner():
+                    entered.set()
+                    assert release.wait(5)
+                    return {"stale": True}
+                return cache.read("olt", "h1", ("k",), inner, ttl=30)
+
+        with ThreadPoolExecutor(1) as ex:
+            fut = ex.submit(slow_bypass)
+            self.assertTrue(entered.wait(5))
+            with cache.barrier("h1"):
+                pass
+            release.set()
+            self.assertEqual(fut.result(5), {"stale": True})
+        self.assertEqual(cache.get("olt", "h1", ("k",), ttl=30), (False, None))
+
+    def test_no_cache_bypasses_olt_to_port_reuse(self):
+        from olt_service.diag_cache import bypass_diag_cache
+        from olt_rpc.state import _olt_state_time_sync, _port_state_time_sync, _state_all_sync
+        from olt_rpc.port_reads import _port_state_sync, read_port_admin
+
+        rows_olt = [{"idx": "1/1/2:1", "admin": "enable", "omcc": "", "phase": "working", "channel": "", "sn": "SN1"}]
+        rows_port = [{"idx": "1/1/2:1", "admin": "enable", "omcc": "", "phase": "LOS", "channel": "", "sn": "SN1"}]
+        with patch("snmp_first.olt_states", return_value=rows_olt), \
+             patch("snmp_first.port_states", return_value=rows_port) as p_snmp:
+            _state_all_sync("OLT-1")
+            self.assertEqual(_port_state_sync("OLT-1", "gpon-olt_1/1/2")["source"], "olt_cache")
+            with bypass_diag_cache(True):
+                live = _port_state_sync("OLT-1", "gpon-olt_1/1/2")
+            self.assertEqual(live["source"], "snmp")
+            self.assertEqual(live["states"][0]["phase"], "LOS")
+            p_snmp.assert_called_once()
+
+        # SNMP offline time & cause reuse bypassed
+        olt_info = {("268435712", "5"): {"time": "2026-12-30 12:00:00", "cause": "DyingGasp"}}
+        port_info = {5: {"time": "2026-12-30 13:00:00", "cause": "LOS"}}
+        with patch("snmp.detect_platform_sync", return_value="c300"), \
+             patch("snmp._decode_port_ifindex", return_value="1/1/2"), \
+             patch("snmp.get_olt_offline_info_snmp_sync", return_value=olt_info), \
+             patch("snmp.get_port_offline_info_snmp_sync", return_value=port_info) as p_walk:
+            _olt_state_time_sync("OLT-1", ["1/1/2:5"])
+            with bypass_diag_cache(True):
+                res = _port_state_time_sync("OLT-1", "gpon-olt_1/1/2", ["1/1/2:5"])
+            self.assertEqual(res["times"]["1/1/2:5"], {"time": "2026-12-30 13:00:00", "cause": "LOS"})
+            p_walk.assert_called_once()
+
+        # Telnet offline fallback reuse bypassed
+        diag_cache.clear()
+        self.cfg["community"] = ""
+        d1 = "1   2026-12-30 08:00:00   2026-12-30 09:00:00   DyingGasp\n"
+        d2 = "1   2026-12-30 08:00:00   2026-12-30 10:00:00   LOS\n"
+        with patch("olt_driver.olt_run", side_effect=[[d1], [d2]]) as run_mock:
+            _olt_state_time_sync("OLT-1", ["1/1/2:5"])
+            with bypass_diag_cache(True):
+                res = _port_state_time_sync("OLT-1", "gpon-olt_1/1/2", ["1/1/2:5"])
+            self.assertEqual(res["times"]["1/1/2:5"], "2026-12-30 10:00:00")
+            self.assertEqual(run_mock.call_count, 2)
+
+        # port_admin all_ports reuse bypassed
+        self.cfg["community"] = "pub"
+        all_payload = {"ports": [{"olt_port": "gpon-olt_1/1/2", "ifindex": 101, "if_admin_status": 2}]}
+        one_payload = {"ifindex": 101, "if_admin_status": 1}
+        with patch("snmp.get_gpon_admin", new_callable=AsyncMock, side_effect=[all_payload, one_payload]) as adm:
+            read_port_admin("OLT-1", None)
+            self.assertEqual(read_port_admin("OLT-1", "gpon-olt_1/1/2")["if_admin_status"], 2)
+            with bypass_diag_cache(True):
+                self.assertEqual(read_port_admin("OLT-1", "gpon-olt_1/1/2")["if_admin_status"], 1)
+            self.assertEqual(adm.await_count, 2)
+
+    def test_flask_routes_honor_no_cache_and_validate_boolean(self):
+        from routes.diag import diag_bp
+        from routes.bras import bras_bp
+        app = Flask(__name__)
+        app.secret_key = "test"
+        app.register_blueprint(diag_bp)
+        app.register_blueprint(bras_bp)
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess["user"] = "op"
+        xhr = {"X-Requested-With": "XMLHttpRequest"}
+
+        env = {
+            "OLT_CONNECTION_OWNER": "flask",
+            "OLT_RPC_ROUTING": "0",
+            "OLT_RPC_STATE_DIAGNOSTICS": "0",
+            "OLT_RPC_DIAGNOSTICS_EXTRA": "0",
+            "OLT_RPC_DIAGNOSTICS_CARDS": "0",
+        }
+        with patch.dict(os.environ, env), \
+             patch("routes.diag.get_olt_config", return_value=self.cfg), \
+             patch("routes.diag.olt_run", return_value=["Phase state: working\n", ""]), \
+             patch("olt_driver.olt_run", return_value=["vlanid :100\nname :INET\nport(untagged):\nport(tagged):\n  xgei_1/1/1\n"]) as vlan_run, \
+             patch("snmp_first.olt_states", return_value=[{"idx": "1/1/2:1", "admin": "enable", "omcc": "", "phase": "working", "channel": "", "sn": "S1"}]) as olt_st, \
+             patch("snmp_first.port_states", return_value=[{"idx": "1/1/2:1", "admin": "enable", "omcc": "", "phase": "LOS", "channel": "", "sn": "S1"}]) as port_st, \
+             patch("snmp.get_olt_offline_info_snmp_sync", return_value={("1", "5"): {"time": "2026-12-30 12:00:00", "cause": "LOS"}}) as off_olt, \
+             patch("snmp.detect_platform_sync", return_value="c300"), \
+             patch("snmp._decode_port_ifindex", return_value="1/1/2"), \
+             patch("snmp.get_port_offline_info_snmp_sync", return_value={5: {"time": "2026-12-30 13:00:00", "cause": "DyingGasp"}}) as off_port, \
+             patch("snmp_first.onu_signals", return_value={"onu_rx": -20.0}) as sig_m, \
+             patch("snmp_first.onu_macs", return_value=[{"mac": "aa:bb:cc:dd:ee:ff", "vlan": "100"}]), \
+             patch("snmp.get_gpon_admin", new_callable=AsyncMock, return_value={"ifindex": 10, "if_admin_status": 1}) as adm, \
+             patch("snmp.snmp_sys_info_sync", return_value={"name": "OLT-1"}) as sysi:
+            # Validation errors
+            for path, body in (
+                ("/api/diag/olt_state_all", {"olt": "OLT-1", "no_cache": "maybe"}),
+                ("/api/diag/port_state", {"olt": "OLT-1", "onu_addr": "gpon-onu_1/1/2:1", "no_cache": 123}),
+                ("/api/diag/olt_vlan", {"olt": "OLT-1", "vlan": 100, "no_cache": []}),
+                ("/api/diag/snmp/port_admin", {"olt": "OLT-1", "olt_port": "gpon-olt_1/1/2", "no_cache": "invalid"}),
+                ("/api/diag/snmp/sysinfo", {"olt": "OLT-1", "no_cache": "bad"}),
+                ("/api/bras/search", {"query": "alice", "no_cache": "nope"}),
+            ):
+                self.assertEqual(client.post(path, json=body, headers=xhr).status_code, 400, path)
+
+            # olt_state_all
+            self.assertEqual(client.post("/api/diag/olt_state_all", json={"olt": "OLT-1"}, headers=xhr).status_code, 200)
+            self.assertEqual(client.post("/api/diag/olt_state_all", json={"olt": "OLT-1"}, headers=xhr).status_code, 200)
+            self.assertEqual(client.post("/api/diag/olt_state_all", json={"olt": "OLT-1", "no_cache": True}, headers=xhr).status_code, 200)
+            self.assertEqual(olt_st.call_count, 2)
+
+            # port_state
+            self.assertEqual(client.post("/api/diag/port_state", json={"olt": "OLT-1", "onu_addr": "gpon-onu_1/1/2:1"}, headers=xhr).status_code, 200)
+            self.assertEqual(client.post("/api/diag/port_state", json={"olt": "OLT-1", "onu_addr": "gpon-onu_1/1/2:1", "no_cache": True}, headers=xhr).status_code, 200)
+            self.assertEqual(port_st.call_count, 1)
+
+            # olt_state_time & port_state_time
+            self.assertEqual(client.post("/api/diag/olt_state_time", json={"olt": "OLT-1", "idx_list": ["1/1/2:5"]}, headers=xhr).status_code, 200)
+            self.assertEqual(client.post("/api/diag/olt_state_time", json={"olt": "OLT-1", "idx_list": ["1/1/2:5"], "no_cache": True}, headers=xhr).status_code, 200)
+            self.assertEqual(off_olt.call_count, 2)
+            self.assertEqual(client.post("/api/diag/port_state_time", json={"olt": "OLT-1", "onu_addr": "gpon-onu_1/1/2:5", "idx_list": ["1/1/2:5"], "no_cache": True}, headers=xhr).status_code, 200)
+            self.assertEqual(off_port.call_count, 1)
+
+            # onu
+            self.assertEqual(client.post("/api/diag/onu", json={"olt": "OLT-1", "onu_addr": "gpon-onu_1/1/2:1"}, headers=xhr).status_code, 200)
+            self.assertEqual(client.post("/api/diag/onu", json={"olt": "OLT-1", "onu_addr": "gpon-onu_1/1/2:1", "no_cache": True}, headers=xhr).status_code, 200)
+            self.assertEqual(sig_m.call_count, 2)
+
+            # snmp/port_admin
+            self.assertEqual(client.post("/api/diag/snmp/port_admin", json={"olt": "OLT-1", "olt_port": "gpon-olt_1/1/2"}, headers=xhr).status_code, 200)
+            self.assertEqual(client.post("/api/diag/snmp/port_admin", json={"olt": "OLT-1", "olt_port": "gpon-olt_1/1/2", "no_cache": True}, headers=xhr).status_code, 200)
+            self.assertEqual(adm.await_count, 2)
+
+            # olt_vlan
+            self.assertEqual(client.post("/api/diag/olt_vlan", json={"olt": "OLT-1", "vlan": 100}, headers=xhr).status_code, 200)
+            before_vlan = vlan_run.call_count
+            self.assertEqual(client.post("/api/diag/olt_vlan", json={"olt": "OLT-1", "vlan": 100, "no_cache": True}, headers=xhr).status_code, 200)
+            self.assertEqual(vlan_run.call_count, before_vlan + 1)
+
+            # snmp/sysinfo
+            self.assertEqual(client.post("/api/diag/snmp/sysinfo", json={"olt": "OLT-1"}, headers=xhr).status_code, 200)
+            self.assertEqual(client.post("/api/diag/snmp/sysinfo", json={"olt": "OLT-1", "no_cache": True}, headers=xhr).status_code, 200)
+            self.assertEqual(sysi.call_count, 2)
+
+        # BRAS search
+        from connection_manager import cm
+        b_calls = 0
+
+        def fake_bras_submit(coro, timeout=60):
+            nonlocal b_calls
+            close = getattr(coro, "close", None)
+            if close:
+                close()
+            b_calls += 1
+            return ([{"bras": "B1", "user": "alice"}], [])
+
+        with patch.dict(os.environ, env), \
+             patch("routes.bras.load_settings", return_value={"olts": [], "bras": []}), \
+             patch.object(cm, "_submit", side_effect=fake_bras_submit):
+            self.assertEqual(client.post("/api/bras/search", json={"query": "alice"}, headers=xhr).status_code, 200)
+            self.assertEqual(client.post("/api/bras/search", json={"query": "alice"}, headers=xhr).status_code, 200)
+            self.assertEqual(client.post("/api/bras/search", json={"query": "alice", "no_cache": True}, headers=xhr).status_code, 200)
+            self.assertEqual(b_calls, 2)
+
+    def test_rpc_adapter_and_handlers_no_cache_contract(self):
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
+        from olt_rpc.state import state_all, port_state_time
+        from olt_rpc.port_reads import port_state, port_admin
+        from olt_rpc.diagnostics import detail
+        from olt_rpc.diag_extra import onu_aggregate
+        from olt_connection_service import build_handlers
+
+        adapter = OltReadOnlyRpcAdapter(token="t" * 40)
+        with patch.object(adapter, "_call", return_value={}) as call:
+            adapter.state_all("OLT-1")
+            self.assertNotIn("no_cache", call.call_args.args[1])
+            adapter.state_all("OLT-1", no_cache=True)
+            self.assertIs(call.call_args.args[1]["no_cache"], True)
+
+            adapter.bras_search("alice")
+            self.assertNotIn("no_cache", call.call_args.args[1])
+            adapter.bras_search("alice", no_cache=True)
+            self.assertIs(call.call_args.args[1]["no_cache"], True)
+
+            adapter.port_admin("OLT-1", None)
+            self.assertNotIn("no_cache", call.call_args.args[1])
+            adapter.port_admin("OLT-1", None, no_cache=True)
+            self.assertIs(call.call_args.args[1]["no_cache"], True)
+
+        # Non-bool rejected by RPC handlers
+        for coro in (
+            state_all({"olt": "OLT-1", "no_cache": "yes"}),
+            port_state({"olt": "OLT-1", "olt_port": "gpon-olt_1/1/1", "no_cache": 1}),
+            port_state_time({"olt": "OLT-1", "olt_port": "gpon-olt_1/1/1", "idx_list": ["1/1/1:1"], "no_cache": "true"}),
+            port_admin({"olt": "OLT-1", "all_ports": True, "no_cache": "no"}),
+            detail({"olt": "OLT-1", "onu": "gpon-onu_1/1/1:1", "no_cache": 0}),
+            onu_aggregate({"olt": "OLT-1", "onu": "gpon-onu_1/1/1:1", "no_cache": []}),
+        ):
+            with self.assertRaises(ValueError):
+                asyncio.run(coro)
+
+        # Verify ContextVar propagates into asyncio.to_thread and bras.search handler
+        from olt_service.diag_cache import is_cache_bypassed
+        seen = []
+
+        def check_state(_olt):
+            seen.append(is_cache_bypassed())
+            return {"states": []}
+
+        with patch("olt_rpc.state._state_all_sync", side_effect=check_state):
+            asyncio.run(state_all({"olt": "OLT-1"}))
+            asyncio.run(state_all({"olt": "OLT-1", "no_cache": True}))
+        self.assertEqual(seen, [False, True])
+
+        bras_seen = []
+        manager = Mock()
+
+        def fake_bras_search(q):
+            bras_seen.append(is_cache_bypassed())
+            return ([{"user": q}], [])
+
+        manager.bras_search.side_effect = fake_bras_search
+        handlers = build_handlers(manager)
+        with patch("db.load_settings", return_value={"olts": [], "bras": []}):
+            asyncio.run(handlers["bras.search"]({"query": "alice"}))
+            asyncio.run(handlers["bras.search"]({"query": "alice", "no_cache": True}))
+            with self.assertRaises(ValueError):
+                asyncio.run(handlers["bras.search"]({"query": "alice", "no_cache": "1"}))
+        self.assertEqual(bras_seen, [False, True])
+
+    def test_telnet_read_cache_bypassed_under_no_cache(self):
+        from connection_manager import cm
+        from olt_service.diag_cache import bypass_diag_cache
+
+        old_reads = cm._telnet_reads
+        cm._telnet_reads = old_reads.__class__(ttl=10)
+        self.addCleanup(setattr, cm, "_telnet_reads", old_reads)
+        cmd_str = "sh pon power attenuation gpon-onu_1/1/1:1"
+        reply = ["up      Rx :-18.5(dbm)      Tx:2.2(dbm)        20.7(dB)\n"
+                 "down    Tx :3.1(dbm)        Rx:-19.2(dbm)    22.3(dB)\n"]
+
+        def fake_submit(coro, timeout=60):
+            close = getattr(coro, "close", None)
+            if close:
+                close()
+            return reply
+
+        with patch.object(cm, "_submit", side_effect=fake_submit) as sub:
+            cm.olt_run("192.0.2.50", "u", "p", [cmd_str])
+            cm.olt_run("192.0.2.50", "u", "p", [cmd_str])
+            self.assertEqual(sub.call_count, 1)
+            with bypass_diag_cache(True):
+                cm.olt_run("192.0.2.50", "u", "p", [cmd_str])
+            self.assertEqual(sub.call_count, 2)
+
+    def test_template_contains_all_nocache_checkboxes(self):
+        from pathlib import Path
+        html = (Path(__file__).resolve().parents[1] / "templates" / "index.html").read_text(encoding="utf-8")
+        for el_id in (
+            "bras-nocache-wrap", "bras-nocache",
+            "d-onu-nocache-wrap", "d-onu-nocache",
+            "d-port-nocache-wrap", "d-port-nocache",
+            "d-olt-nocache-wrap", "d-olt-nocache",
+            "d-snmp-nocache-wrap", "d-snmp-nocache",
+        ):
+            self.assertIn(f'id="{el_id}"', html)
 
 
 if __name__ == "__main__":

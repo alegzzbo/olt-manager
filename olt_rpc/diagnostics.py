@@ -8,7 +8,13 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from olt_service.diag_cache import diag_cache, host_key, is_host_available
+from olt_service.diag_cache import (
+    bypass_diag_cache,
+    diag_cache,
+    host_key,
+    is_host_available,
+    parse_no_cache_param,
+)
 
 _ONU_RE = re.compile(r"^gpon-onu_\d+/\d+/\d+:\d+$")
 _OLT_NAME_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f]{1,128}$")
@@ -171,13 +177,15 @@ def _detail_sync(olt_name: str, onu: str) -> dict:
 async def optical(params: dict) -> dict:
     import asyncio
     olt, onu = _identity(params)
-    return await asyncio.to_thread(_optical_sync, olt, onu)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_optical_sync, olt, onu)
 
 
 async def mac(params: dict) -> dict:
     import asyncio
     olt, onu = _identity(params)
-    return await asyncio.to_thread(_mac_sync, olt, onu)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_mac_sync, olt, onu)
 
 
 async def olt_status(manager, params: dict) -> dict:
@@ -196,7 +204,8 @@ async def olt_status(manager, params: dict) -> dict:
 async def detail(params: dict) -> dict:
     import asyncio
     olt, onu = _identity(params)
-    return await asyncio.to_thread(_detail_sync, olt, onu)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_detail_sync, olt, onu)
 
 
 def _eth_sync(olt_name: str, onu: str) -> dict:
@@ -228,4 +237,5 @@ def _eth_sync(olt_name: str, onu: str) -> dict:
 async def eth(params: dict) -> dict:
     import asyncio
     olt, onu = _identity(params)
-    return await asyncio.to_thread(_eth_sync, olt, onu)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_eth_sync, olt, onu)

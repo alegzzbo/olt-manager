@@ -21,7 +21,7 @@ import telnetlib3
 from parsers import check_write_reply, OltOutputError
 from cli_safe import assert_safe_cmd
 from timeutil import utcnow
-from olt_service.diag_cache import BRAS_CACHE_TAG, diag_cache
+from olt_service.diag_cache import BRAS_CACHE_TAG, diag_cache, is_cache_bypassed
 from olt_service.telnet_read_cache import TelnetReadCache, optical_read
 from contextlib import nullcontext
 from hashlib import sha256
@@ -1685,6 +1685,8 @@ class ConnectionManager:
         if reads is None:
             return execute()
         if optical_read(commands, shell_prompt, checked):
+            if is_cache_bypassed():
+                return execute()
             from parsers import parse_signals
             key = (host, user, sha256(pw.encode()).digest(), tuple(commands), timeout,
                    username_prompt, password_prompt, shell_prompt)

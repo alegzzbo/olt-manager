@@ -9,6 +9,7 @@ per-port diagnostics.
 from __future__ import annotations
 
 import copy
+import contextvars
 import hashlib
 import logging
 import threading
@@ -19,6 +20,38 @@ from contextlib import contextmanager
 from typing import Any, Callable
 
 log = logging.getLogger(__name__)
+
+_bypass_cache: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "diag_cache_bypass", default=False
+)
+
+
+def is_cache_bypassed() -> bool:
+    """Return True when the current execution context requests live data."""
+    return bool(_bypass_cache.get())
+
+
+@contextmanager
+def bypass_diag_cache(enabled: bool = True):
+    """Temporarily bypass diagnostic read caches and cross-endpoint reuse."""
+    if not enabled:
+        yield
+        return
+    token = _bypass_cache.set(True)
+    try:
+        yield
+    finally:
+        _bypass_cache.reset(token)
+
+
+def parse_no_cache_param(params: Any) -> bool:
+    """Validate optional boolean no_cache parameter in an RPC payload."""
+    if isinstance(params, dict) and "no_cache" in params:
+        val = params["no_cache"]
+        if not isinstance(val, bool):
+            raise ValueError("no_cache must be boolean")
+        return val
+    return False
 
 DIAG_CACHE_TTL_DEFAULTS: dict[str, int] = {
     "olt": 15,
@@ -170,6 +203,8 @@ class DiagReadCache:
         available: Callable[[], bool] | None = None,
     ) -> tuple[bool, Any]:
         """Non-blocking cache lookup. Returns (hit, deepcopy(value))."""
+        if is_cache_bypassed():
+            return False, None
         effective_ttl = get_diag_cache_ttl(scope) if ttl is None else max(0, int(ttl))
         if effective_ttl <= 0:
             return False, None
@@ -208,9 +243,11 @@ class DiagReadCache:
         available: Callable[[], bool] | None = None,
     ) -> Any:
         """Read through TTL cache and coalesce concurrent identical operations."""
+        force_fresh = is_cache_bypassed()
         effective_ttl = get_diag_cache_ttl(scope) if ttl is None else max(0, int(ttl))
         avail = True if available is None else bool(available())
         bypass = False
+        refresh_only = False
         leader = False
         future: Future | None = None
         gen: tuple[int, int] = (0, 0)
@@ -220,6 +257,11 @@ class DiagReadCache:
             if self._active_writes[host] > 0 or not avail:
                 self._stats["bypass"] += 1
                 bypass = True
+            elif force_fresh:
+                self._stats["bypass"] += 1
+                self._stats["executed"] += 1
+                gen = (self._global_gen, self._host_gen[host])
+                refresh_only = True
             else:
                 if effective_ttl > 0:
                     entry = self._cache.get(key)
@@ -243,6 +285,23 @@ class DiagReadCache:
 
         if bypass:
             return operation()
+        if refresh_only:
+            try:
+                result = operation()
+            except BaseException:
+                with self._lock:
+                    self._stats["errors"] += 1
+                raise
+            still_available = True if available is None else bool(available())
+            should_store = effective_ttl > 0 and still_available and bool(valid(result))
+            if should_store:
+                with self._lock:
+                    if (
+                        self._active_writes[host] == 0
+                        and (self._global_gen, self._host_gen[host]) == gen
+                    ):
+                        self._store_locked(host, key, result)
+            return result
         if not leader:
             assert future is not None
             return copy.deepcopy(future.result())
@@ -284,9 +343,11 @@ class DiagReadCache:
         available: Callable[[], bool] | None = None,
     ):
         """Scope-preserving context manager equivalent to read()."""
+        force_fresh = is_cache_bypassed()
         effective_ttl = get_diag_cache_ttl(scope) if ttl is None else max(0, int(ttl))
         avail = True if available is None else bool(available())
         bypass = False
+        refresh_only = False
         leader = False
         future: Future | None = None
         gen: tuple[int, int] = (0, 0)
@@ -298,6 +359,11 @@ class DiagReadCache:
             if self._active_writes[host] > 0 or not avail:
                 self._stats["bypass"] += 1
                 bypass = True
+            elif force_fresh:
+                self._stats["bypass"] += 1
+                self._stats["executed"] += 1
+                gen = (self._global_gen, self._host_gen[host])
+                refresh_only = True
             else:
                 if effective_ttl > 0:
                     entry = self._cache.get(key)
@@ -327,6 +393,27 @@ class DiagReadCache:
             return
         if bypass:
             yield _ReadSlot(False)
+            return
+        if refresh_only:
+            slot = _ReadSlot(False)
+            try:
+                yield slot
+            except BaseException:
+                with self._lock:
+                    self._stats["errors"] += 1
+                raise
+            else:
+                if slot._has_value:
+                    result = slot.value
+                    still_available = True if available is None else bool(available())
+                    should_store = effective_ttl > 0 and still_available and bool(valid(result))
+                    if should_store:
+                        with self._lock:
+                            if (
+                                self._active_writes[host] == 0
+                                and (self._global_gen, self._host_gen[host]) == gen
+                            ):
+                                self._store_locked(host, key, result)
             return
         if not leader:
             assert future is not None
@@ -443,7 +530,7 @@ def reuse_port_states_from_olt(
     olt_name: str = "",
 ) -> list[dict] | None:
     """Return port ONU states sliced from a fresh OLT-wide state cache, or None."""
-    if get_diag_cache_ttl("port") <= 0 or get_diag_cache_ttl("olt") <= 0:
+    if is_cache_bypassed() or get_diag_cache_ttl("port") <= 0 or get_diag_cache_ttl("olt") <= 0:
         return None
     host = host_key(cfg, olt_name)[0]
     hit, cached = diag_cache.get(
@@ -472,7 +559,7 @@ def reuse_port_offline_from_olt(
     olt_name: str = "",
 ) -> dict | None:
     """Return SNMP port offline times/causes from a fresh OLT-wide walk, or None."""
-    if get_diag_cache_ttl("port") <= 0 or get_diag_cache_ttl("olt") <= 0:
+    if is_cache_bypassed() or get_diag_cache_ttl("port") <= 0 or get_diag_cache_ttl("olt") <= 0:
         return None
     host, vendor, _ = host_key(cfg, olt_name)
     if not is_host_available(host):
@@ -506,6 +593,8 @@ def reuse_telnet_offline_times(
     scopes: tuple[str, ...] = ("olt", "port"),
 ) -> dict[str, str]:
     """Return cached per-ONU Telnet offline timestamps found in any active scope."""
+    if is_cache_bypassed():
+        return {}
     active_scopes = [s for s in scopes if get_diag_cache_ttl(s) > 0]
     if not active_scopes or not idx_list:
         return {}
@@ -549,7 +638,7 @@ def reuse_port_admin_from_olt(
     olt_name: str = "",
 ) -> dict | None:
     """Return single-port ifAdminStatus from a fresh all-ports cache, or None."""
-    if get_diag_cache_ttl("port") <= 0 or get_diag_cache_ttl("olt") <= 0:
+    if is_cache_bypassed() or get_diag_cache_ttl("port") <= 0 or get_diag_cache_ttl("olt") <= 0:
         return None
     host = host_key(cfg, olt_name)[0]
     hit, cached = diag_cache.get(

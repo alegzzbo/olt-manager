@@ -5,10 +5,12 @@ import re
 from typing import Any
 
 from olt_service.diag_cache import (
+    bypass_diag_cache,
     diag_cache,
     get_diag_cache_ttl,
     host_key,
     is_host_available,
+    parse_no_cache_param,
 )
 
 _OLT_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f]{1,128}$")
@@ -86,7 +88,8 @@ async def onu_config(params: dict) -> dict:
         raise ValueError("vport_idx must be an integer from 1 to 64")
     if not 1 <= idx <= 64:
         raise ValueError("vport_idx must be an integer from 1 to 64")
-    return await asyncio.to_thread(_onu_config_sync, name, onu, idx)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_onu_config_sync, name, onu, idx)
 
 
 def _iface_config_sync(name: str, onu: str) -> dict:
@@ -114,7 +117,8 @@ def _iface_config_sync(name: str, onu: str) -> dict:
 async def iface_config(params: dict) -> dict:
     import asyncio
     name, onu = _onu(params)
-    return await asyncio.to_thread(_iface_config_sync, name, onu)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_iface_config_sync, name, onu)
 
 
 def _apply_cfg_sync(name: str, onu: str, iface_lines: list[str], vport_lines: list[str],
@@ -229,7 +233,9 @@ def _uptime_sync(name: str) -> dict:
 
 async def olt_uptime(params: dict) -> dict:
     import asyncio
-    return await asyncio.to_thread(_uptime_sync, _olt(params))
+    name = _olt(params)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_uptime_sync, name)
 
 
 async def olt_vlan(params: dict) -> dict:
@@ -238,7 +244,8 @@ async def olt_vlan(params: dict) -> dict:
     from validators import safe_vlan_id
     name = _olt(params)
     vlan = safe_vlan_id(params.get("vlan"))
-    return await asyncio.to_thread(read_olt_vlan, name, vlan)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(read_olt_vlan, name, vlan)
 
 
 def _signals_all_sync(name: str) -> dict:
@@ -290,7 +297,9 @@ def _signals_all_sync(name: str) -> dict:
 
 async def olt_signals_all(params: dict) -> dict:
     import asyncio
-    return await asyncio.to_thread(_signals_all_sync, _olt(params))
+    name = _olt(params)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_signals_all_sync, name)
 
 
 def _snmp_sysinfo_sync(name: str) -> dict:
@@ -309,7 +318,9 @@ def _snmp_sysinfo_sync(name: str) -> dict:
 
 async def snmp_sysinfo(params: dict) -> dict:
     import asyncio
-    return await asyncio.to_thread(_snmp_sysinfo_sync, _olt(params))
+    name = _olt(params)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_snmp_sysinfo_sync, name)
 
 
 def _snmp_interfaces_sync(name: str, interval: float) -> dict:
@@ -400,7 +411,8 @@ def _signal_poll_sync(name: str, onu: str) -> dict:
 async def signal_poll(params: dict) -> dict:
     import asyncio
     name, onu = _onu(params)
-    return await asyncio.to_thread(_signal_poll_sync, name, onu)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_signal_poll_sync, name, onu)
 
 
 async def onu_aggregate(params: dict) -> dict:
@@ -408,31 +420,33 @@ async def onu_aggregate(params: dict) -> dict:
     from olt_rpc.diagnostics import _detail_sync, _eth_sync
     from parsers import onu_status_from_history
     name, onu = _onu(params)
-    detail, eth = await asyncio.gather(
-        asyncio.to_thread(_detail_sync, name, onu),
-        asyncio.to_thread(_eth_sync, name, onu),
-    )
-    info, history = detail["info"], detail["history"]
-    status = onu_status_from_history(history, info)
-    port_path = onu.split(":", 1)[0].replace("gpon-onu_", "gpon-olt_")
-    cfg = _cfg(name)
-    host = host_key(cfg, name)[0]
-    port_summary = None
-    if status["status"] not in ("working", "unknown"):
-        sum_key = ("port_offline_summary", *host_key(cfg, name), port_path)
-        hit, cached_summary = diag_cache.get(
-            "port", host, sum_key, available=lambda: is_host_available(host))
-        if hit:
-            port_summary = cached_summary
-        else:
-            try:
-                from olt_rpc.incidents import port_offline_summary
-                incident = await port_offline_summary({"olt": name, "olt_port": port_path, "timeout": 4.0})
-                port_summary = incident.get("summary")
-                if port_summary and get_diag_cache_ttl("port") > 0:
-                    diag_cache.put(host, sum_key, port_summary)
-            except Exception:
-                port_summary = None
+    no_cache = parse_no_cache_param(params)
+    with bypass_diag_cache(no_cache):
+        detail, eth = await asyncio.gather(
+            asyncio.to_thread(_detail_sync, name, onu),
+            asyncio.to_thread(_eth_sync, name, onu),
+        )
+        info, history = detail["info"], detail["history"]
+        status = onu_status_from_history(history, info)
+        port_path = onu.split(":", 1)[0].replace("gpon-onu_", "gpon-olt_")
+        cfg = _cfg(name)
+        host = host_key(cfg, name)[0]
+        port_summary = None
+        if status["status"] not in ("working", "unknown"):
+            sum_key = ("port_offline_summary", *host_key(cfg, name), port_path)
+            hit, cached_summary = diag_cache.get(
+                "port", host, sum_key, available=lambda: is_host_available(host))
+            if hit:
+                port_summary = cached_summary
+            else:
+                try:
+                    from olt_rpc.incidents import port_offline_summary
+                    incident = await port_offline_summary({"olt": name, "olt_port": port_path, "timeout": 4.0})
+                    port_summary = incident.get("summary")
+                    if port_summary and get_diag_cache_ttl("port") > 0:
+                        diag_cache.put(host, sum_key, port_summary)
+                except Exception:
+                    port_summary = None
     return {
         "offline_cause": status["status"] if status["status"] not in ("working", "unknown") else "",
         "port_causes": port_summary,

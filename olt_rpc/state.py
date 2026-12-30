@@ -9,10 +9,13 @@ import time
 from typing import Any
 
 from olt_service.diag_cache import (
+    bypass_diag_cache,
     diag_cache,
     host_key,
+    is_cache_bypassed,
     is_host_available,
     olt_states_key,
+    parse_no_cache_param,
     port_offline_key,
     reuse_port_offline_from_olt,
     reuse_telnet_offline_times,
@@ -200,6 +203,8 @@ def _port_state_time_sync(olt_name: str, olt_port: str, indices: list[str]) -> d
 
 def cached_olt_offline_info(cfg: dict, community: str) -> dict | None:
     """Non-blocking lookup in the OLT-wide offline cache ({idx: {time, cause}})."""
+    if is_cache_bypassed():
+        return None
     ttl = _offline_ttl()
     if ttl <= 0:
         return None
@@ -228,8 +233,9 @@ def olt_offline_by_idx(cfg: dict, community: str) -> dict:
     key = (host, community, cfg.get("vendor", "zte"))
 
     def lookup():
+        bypass = is_cache_bypassed()
         ttl = _offline_ttl()
-        if ttl > 0:
+        if not bypass and ttl > 0:
             now = time.monotonic()
             with _offline_lock:
                 cached = _offline_cache.get(key)
@@ -255,6 +261,8 @@ def olt_offline_by_idx(cfg: dict, community: str) -> dict:
                 _offline_cache[key] = (time.monotonic(), copy.deepcopy(info_map))
         return {idx: val["time"] for idx, val in info_map.items()}
 
+    if is_cache_bypassed():
+        return lookup()
     return read_once(("olt_offline", *key), lookup)
 
 
@@ -315,7 +323,8 @@ async def state_all(params: dict) -> dict:
     if not isinstance(params, dict):
         raise ValueError("invalid parameters")
     olt = _olt(params.get("olt"))
-    return await asyncio.to_thread(_state_all_sync, olt)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_state_all_sync, olt)
 
 
 async def port_state_time(params: dict) -> dict:
@@ -326,7 +335,8 @@ async def port_state_time(params: dict) -> dict:
     if not isinstance(port, str) or not _PORT_RE.fullmatch(port):
         raise ValueError("valid GPON OLT port is required")
     indices = _indices(params.get("idx_list", []))
-    return await asyncio.to_thread(_port_state_time_sync, olt, port, indices)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_port_state_time_sync, olt, port, indices)
 
 
 async def olt_state_time(params: dict) -> dict:
@@ -334,12 +344,14 @@ async def olt_state_time(params: dict) -> dict:
         raise ValueError("invalid parameters")
     olt = _olt(params.get("olt"))
     indices = _indices(params.get("idx_list", []))
-    return await asyncio.to_thread(_olt_state_time_sync, olt, indices)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_olt_state_time_sync, olt, indices)
 
 
 async def onu_interface(params: dict) -> dict:
     olt, onu = _identity(params)
-    return await asyncio.to_thread(_interface_sync, olt, onu)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_interface_sync, olt, onu)
 
 
 async def port_interface(params: dict) -> dict:
@@ -349,4 +361,5 @@ async def port_interface(params: dict) -> dict:
     port = params.get("olt_port")
     if not isinstance(port, str) or not _PORT_RE.fullmatch(port):
         raise ValueError("valid GPON OLT port is required")
-    return await asyncio.to_thread(_interface_sync, olt, port)
+    with bypass_diag_cache(parse_no_cache_param(params)):
+        return await asyncio.to_thread(_interface_sync, olt, port)

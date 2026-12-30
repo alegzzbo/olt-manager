@@ -547,3 +547,60 @@ test('slow themeLoad does not overwrite theme selected while /auth/prefs is in f
   assert.equal(h.meta.content, 'light');
   assert.equal(h.ui.state.theme, 'paper');
 });
+
+test('no_cache controls follow diag_cache_ttl and send no_cache only when checked', async () => {
+  const {context: ui, element} = diagnostics();
+  const hidden = new Map();
+  for (const id of [
+    'bras-nocache-wrap', 'd-onu-nocache-wrap', 'd-port-nocache-wrap',
+    'd-olt-nocache-wrap', 'd-snmp-nocache-wrap',
+  ]) {
+    hidden.set(id, true);
+    element(id).classList = {
+      add(cls) { if (cls === 'h') hidden.set(id, true); },
+      remove(cls) { if (cls === 'h') hidden.set(id, false); },
+      toggle(cls, force) {
+        if (cls === 'h') hidden.set(id, force === undefined ? !hidden.get(id) : !!force);
+      },
+      contains(cls) { return cls === 'h' && !!hidden.get(id); },
+    };
+  }
+  ui.state.settings = {olts: [{name: 'OLT', vendor: 'zte'}], diag_cache_ttl: {olt: 15, port: 10, onu: 5, bras: 0}};
+  element('bras-nocache').checked = true;
+  ui._syncDiagCacheControls();
+  assert.equal(hidden.get('bras-nocache-wrap'), true);
+  assert.equal(element('bras-nocache').checked, false);
+  assert.equal(hidden.get('d-onu-nocache-wrap'), false);
+  assert.equal(hidden.get('d-port-nocache-wrap'), false);
+  assert.equal(hidden.get('d-olt-nocache-wrap'), false);
+  assert.equal(hidden.get('d-snmp-nocache-wrap'), false);
+
+  ui.state.settings.diag_cache_ttl.bras = 12;
+  ui._syncDiagCacheControls();
+  assert.equal(hidden.get('bras-nocache-wrap'), false);
+
+  const requests = [];
+  ui.toast = () => {};
+  ui.fetch = async (path, opts) => {
+    requests.push([path, JSON.parse(opts.body)]);
+    return {ok: true, headers: {get: () => 'application/json'}, json: async () => ({sessions: [], states: [], found: false, fields: {}, raw: '', untagged: [], tagged: []})};
+  };
+
+  element('bq').value = 'alice';
+  await ui.brasSearch();
+  element('bras-nocache').checked = true;
+  await ui.brasSearch();
+
+  element('d-olt').value = 'OLT';
+  element('d-olt-vlan').value = '100';
+  await ui.diagOltVlan();
+  element('d-olt-nocache').checked = true;
+  await ui.diagOltVlan();
+
+  assert.deepEqual(requests, [
+    ['/api/bras/search', {query: 'alice'}],
+    ['/api/bras/search', {query: 'alice', no_cache: true}],
+    ['/api/diag/olt_vlan', {olt: 'OLT', vlan: 100}],
+    ['/api/diag/olt_vlan', {olt: 'OLT', vlan: 100, no_cache: true}],
+  ]);
+});

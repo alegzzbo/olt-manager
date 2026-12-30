@@ -257,7 +257,10 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
             r"(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|[0-9a-fA-F]{12}", query))
         if not is_mac and not re.fullmatch(r"[\w.@:+-]{1,128}", query, re.UNICODE):
             raise ValueError("invalid search query")
-        sessions, errors = await asyncio.to_thread(manager.bras_search, query)
+        from olt_service.diag_cache import bypass_diag_cache, parse_no_cache_param
+        no_cache = parse_no_cache_param(params)
+        with bypass_diag_cache(no_cache):
+            sessions, errors = await asyncio.to_thread(manager.bras_search, query)
         return {"sessions": sessions, "errors": errors}
 
     def _validated_bras_target(data: dict, settings: dict) -> tuple[str, str]:

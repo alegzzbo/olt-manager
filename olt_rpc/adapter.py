@@ -104,54 +104,88 @@ class OltReadOnlyRpcAdapter:
         params = {"host": host} if host else {}
         return self._call("olt.status", params)
 
-    def optical(self, olt: str, onu: str) -> dict:
-        return self._call("diagnostics.optical", {"olt": olt, "onu": onu})
+    def optical(self, olt: str, onu: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "onu": onu}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.optical", params)
 
-    def mac(self, olt: str, onu: str) -> dict:
-        return self._call("diagnostics.mac", {"olt": olt, "onu": onu})
+    def mac(self, olt: str, onu: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "onu": onu}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.mac", params)
 
-    def detail(self, olt: str, onu: str) -> dict:
-        return self._call("diagnostics.detail", {"olt": olt, "onu": onu}, timeout=60.0)
+    def detail(self, olt: str, onu: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "onu": onu}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.detail", params, timeout=60.0)
 
-    def eth(self, olt: str, onu: str) -> dict:
-        return self._call("diagnostics.eth", {"olt": olt, "onu": onu}, timeout=30.0)
+    def eth(self, olt: str, onu: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "onu": onu}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.eth", params, timeout=30.0)
 
-    def state_all(self, olt: str) -> dict:
-        return self._call("diagnostics.state_all", {"olt": olt}, timeout=90.0)
+    def state_all(self, olt: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.state_all", params, timeout=90.0)
 
-    def port_admin(self, olt: str, olt_port: str | None) -> dict:
+    def port_admin(self, olt: str, olt_port: str | None, *, no_cache: bool = False) -> dict:
         if olt_port is None:
-            return self._call("diagnostics.port_admin", {"olt": olt, "all_ports": True}, timeout=30.0)
-        return self._call("diagnostics.port_admin",
-                          {"olt": olt, "olt_port": olt_port}, timeout=10.0)
+            params = {"olt": olt, "all_ports": True}
+            if no_cache:
+                params["no_cache"] = True
+            return self._call("diagnostics.port_admin", params, timeout=30.0)
+        params = {"olt": olt, "olt_port": olt_port}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.port_admin", params, timeout=10.0)
 
-    def port_state(self, olt: str, olt_port: str) -> dict:
-        return self._call("diagnostics.port_state",
-                          {"olt": olt, "olt_port": olt_port}, timeout=45.0)
+    def port_state(self, olt: str, olt_port: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "olt_port": olt_port}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.port_state", params, timeout=45.0)
 
-    def port_signals(self, olt: str, olt_port: str) -> dict:
-        return self._call("diagnostics.port_signals",
-                          {"olt": olt, "olt_port": olt_port}, timeout=45.0)
+    def port_signals(self, olt: str, olt_port: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "olt_port": olt_port}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.port_signals", params, timeout=45.0)
 
-    def olt_ports(self, olt: str) -> dict:
-        return self._call("diagnostics.olt_ports", {"olt": olt}, timeout=45.0)
+    def olt_ports(self, olt: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.olt_ports", params, timeout=45.0)
 
-    def port_state_time(self, olt: str, olt_port: str, idx_list: list[str]) -> dict:
-        return self._call("diagnostics.port_state_time",
-                          {"olt": olt, "olt_port": olt_port, "idx_list": idx_list},
-                          timeout=180.0)
+    def port_state_time(self, olt: str, olt_port: str, idx_list: list[str], *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "olt_port": olt_port, "idx_list": idx_list}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.port_state_time", params, timeout=180.0)
 
-    def olt_state_time(self, olt: str, idx_list: list[str]) -> dict:
-        return self._call("diagnostics.olt_state_time",
-                          {"olt": olt, "idx_list": idx_list}, timeout=180.0)
+    def olt_state_time(self, olt: str, idx_list: list[str], *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "idx_list": idx_list}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.olt_state_time", params, timeout=180.0)
 
-    def onu_interface(self, olt: str, onu: str) -> dict:
-        return self._call("diagnostics.onu_interface",
-                          {"olt": olt, "onu": onu}, timeout=30.0)
+    def onu_interface(self, olt: str, onu: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "onu": onu}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.onu_interface", params, timeout=30.0)
 
-    def port_interface(self, olt: str, olt_port: str) -> dict:
-        return self._call("diagnostics.port_interface",
-                          {"olt": olt, "olt_port": olt_port}, timeout=30.0)
+    def port_interface(self, olt: str, olt_port: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "olt_port": olt_port}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.port_interface", params, timeout=30.0)
 
     def search_by_sn(self, olt: str, sn: str) -> dict:
         return self._call("diagnostics.search_by_sn",
@@ -162,19 +196,29 @@ class OltReadOnlyRpcAdapter:
                           {"olt": olt, "mac": mac}, timeout=75.0)
 
     # Delta 4D5E-B2: remaining diagnostics are executed by the service owner.
-    def onu_aggregate(self, olt: str, onu: str) -> dict:
-        return self._call("diagnostics.onu_aggregate", {"olt": olt, "onu": onu}, timeout=60.0)
+    def onu_aggregate(self, olt: str, onu: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "onu": onu}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.onu_aggregate", params, timeout=60.0)
 
-    def signal_poll(self, olt: str, onu: str) -> dict:
-        return self._call("diagnostics.signal_poll", {"olt": olt, "onu": onu}, timeout=30.0)
+    def signal_poll(self, olt: str, onu: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "onu": onu}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.signal_poll", params, timeout=30.0)
 
-    def onu_config(self, olt: str, onu: str, vport_idx: int = 1) -> dict:
-        return self._call("diagnostics.onu_config", {
-            "olt": olt, "onu": onu, "vport_idx": vport_idx,
-        }, timeout=45.0)
+    def onu_config(self, olt: str, onu: str, vport_idx: int = 1, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "onu": onu, "vport_idx": vport_idx}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.onu_config", params, timeout=45.0)
 
-    def iface_config(self, olt: str, onu: str) -> dict:
-        return self._call("diagnostics.iface_config", {"olt": olt, "onu": onu}, timeout=30.0)
+    def iface_config(self, olt: str, onu: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "onu": onu}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.iface_config", params, timeout=30.0)
 
     def apply_cfg(self, params: dict) -> dict:
         return self._call("diagnostics.apply_cfg", params, timeout=120.0)
@@ -182,17 +226,29 @@ class OltReadOnlyRpcAdapter:
     def olt_clock(self, olt: str, action: str = "show") -> dict:
         return self._call("diagnostics.olt_clock", {"olt": olt, "action": action}, timeout=30.0)
 
-    def olt_vlan(self, olt: str, vlan: int) -> dict:
-        return self._call("diagnostics.olt_vlan", {"olt": olt, "vlan": vlan}, timeout=30.0)
+    def olt_vlan(self, olt: str, vlan: int, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt, "vlan": vlan}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.olt_vlan", params, timeout=30.0)
 
-    def olt_uptime(self, olt: str) -> dict:
-        return self._call("diagnostics.olt_uptime", {"olt": olt}, timeout=30.0)
+    def olt_uptime(self, olt: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.olt_uptime", params, timeout=30.0)
 
-    def olt_signals_all(self, olt: str) -> dict:
-        return self._call("diagnostics.olt_signals_all", {"olt": olt}, timeout=90.0)
+    def olt_signals_all(self, olt: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.olt_signals_all", params, timeout=90.0)
 
-    def snmp_sysinfo(self, olt: str) -> dict:
-        return self._call("diagnostics.snmp_sysinfo", {"olt": olt}, timeout=30.0)
+    def snmp_sysinfo(self, olt: str, *, no_cache: bool = False) -> dict:
+        params = {"olt": olt}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("diagnostics.snmp_sysinfo", params, timeout=30.0)
 
     def snmp_interfaces(self, olt: str, interval: float = 5.0) -> dict:
         return self._call("diagnostics.snmp_interfaces", {
@@ -271,8 +327,11 @@ class OltReadOnlyRpcAdapter:
     def bras_connect(self) -> dict:
         return self._call("bras.connect", timeout=60.0)
 
-    def bras_search(self, query: str) -> dict:
-        return self._call("bras.search", {"query": query}, timeout=75.0)
+    def bras_search(self, query: str, *, no_cache: bool = False) -> dict:
+        params = {"query": query}
+        if no_cache:
+            params["no_cache"] = True
+        return self._call("bras.search", params, timeout=75.0)
 
     def bras_clear(self, bras: str, interface: str) -> dict:
         return self._call("bras.clear", {"bras": bras, "interface": interface}, timeout=75.0)

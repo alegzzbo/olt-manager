@@ -4,6 +4,7 @@ from auth import login_required
 from validators import safe_bras_interface, safe_bras_name
 from olt_rpc.adapter import OltRpcBadRequest, OltRpcOltUnreachable
 from olt_service.ownership import olt_rpc_route_enabled
+from olt_service.diag_cache import bypass_diag_cache
 from parsers import enrich_session, parse_traffic
 from db import load_settings
 from logger import audit, get_current_user
@@ -80,12 +81,22 @@ def search():
         r'(?:[0-9a-fA-F]{2}[:-]){5}[0-9a-fA-F]{2}|[0-9a-fA-F]{12}', query))
     if not is_mac and not re.fullmatch(r'[\w.@:+-]{1,128}', query, re.UNICODE):
         return jsonify({'error': 'Некорректный запрос'}), 400
+    raw_nc = body.get('no_cache')
+    if raw_nc is None or raw_nc == '':
+        no_cache = False
+    elif isinstance(raw_nc, bool):
+        no_cache = raw_nc
+    elif isinstance(raw_nc, str) and raw_nc.strip().lower() in ('1', 'true', 'yes', 'on', '0', 'false', 'no', 'off'):
+        no_cache = raw_nc.strip().lower() in ('1', 'true', 'yes', 'on')
+    else:
+        return jsonify({'error': 'no_cache must be a boolean'}), 400
     try:
         if _rpc_enabled():
-            result = _rpc().bras_search(query)
+            result = _rpc().bras_search(query, **({'no_cache': True} if no_cache else {}))
             sessions, errors = result.get('sessions', []), result.get('errors', [])
         else:
-            sessions, errors = _manager().bras_search(query)
+            with bypass_diag_cache(no_cache):
+                sessions, errors = _manager().bras_search(query)
         olts_cfg = load_settings()['olts']
         for sess in sessions:
             enrich_session(sess, olts_cfg)
