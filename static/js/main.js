@@ -1999,6 +1999,13 @@ function _renderSmartDiag(d) {
   const onuTxDbm  = parseFloat(String(onuTxRaw).replace(/[^0-9.\-]/g, ''));
   const oltTxDbm  = parseFloat(String(oltTxRaw).replace(/[^0-9.\-]/g, ''));
 
+  const attenDn = (!isNaN(oltTxDbm) && !isNaN(rxDbm) && rxDbm !== 0)
+    ? +(oltTxDbm - rxDbm).toFixed(2)
+    : parseFloat(String(sig.dn_atten ?? '').replace(/[^0-9.\-]/g, ''));
+  const attenUp = (!isNaN(onuTxDbm) && !isNaN(oltRxDbm) && oltRxDbm !== 0)
+    ? +(onuTxDbm - oltRxDbm).toFixed(2)
+    : parseFloat(String(sig.up_atten ?? '').replace(/[^0-9.\-]/g, ''));
+
   // ONU RX (downstream)
   if(!isNaN(rxDbm) && rxDbm !== 0) {
     if(rxDbm <= RX_ERR)       lines.push(err(`ONU RX: ${rxDbm} дБм — плохой сигнал`));
@@ -2008,22 +2015,25 @@ function _renderSmartDiag(d) {
     lines.push(inf('ONU RX: нет данных'));
   }
 
-  // OLT RX (upstream) — just show value, attenuation check below
+  // OLT RX (upstream) — classify by upstream attenuation (consistent with #d-sig-card)
+  // plus critical absolute RX guard, or fallback to RX thresholds when attenuation is unavailable
   if(!isNaN(oltRxDbm) && oltRxDbm !== 0) {
-    lines.push(inf(`OLT RX: ${oltRxDbm} дБм`));
+    const oltBad  = (!isNaN(attenUp) && attenUp > ATTEN_ERR)  || oltRxDbm <= RX_ERR;
+    const oltWarn = (!isNaN(attenUp) && attenUp > ATTEN_WARN) || (isNaN(attenUp) && oltRxDbm <= RX_WARN);
+    if(oltBad)       lines.push(err(`OLT RX: ${oltRxDbm} дБм — плохой сигнал`));
+    else if(oltWarn) lines.push(warn(`OLT RX: ${oltRxDbm} дБм — слабый сигнал`));
+    else             lines.push(ok(`OLT RX: ${oltRxDbm} дБм`));
   }
 
   // Downstream attenuation: OLT TX - ONU RX
-  if(!isNaN(oltTxDbm) && !isNaN(rxDbm) && rxDbm !== 0) {
-    const attenDn = +(oltTxDbm - rxDbm).toFixed(2);
+  if(!isNaN(attenDn)) {
     if(attenDn > ATTEN_ERR)       lines.push(err(`Затухание ↓: ${attenDn} dB — критично`));
     else if(attenDn > ATTEN_WARN) lines.push(warn(`Затухание ↓: ${attenDn} dB — предупреждение`));
     else if(attenDn > 0)          lines.push(ok(`Затухание ↓: ${attenDn} dB`));
   }
 
   // Upstream attenuation: ONU TX - OLT RX
-  if(!isNaN(onuTxDbm) && !isNaN(oltRxDbm) && oltRxDbm !== 0) {
-    const attenUp = +(onuTxDbm - oltRxDbm).toFixed(2);
+  if(!isNaN(attenUp)) {
     if(attenUp > ATTEN_ERR)       lines.push(err(`Затухание ↑: ${attenUp} dB — критично`));
     else if(attenUp > ATTEN_WARN) lines.push(warn(`Затухание ↑: ${attenUp} dB — предупреждение`));
     else if(attenUp > 0)          lines.push(ok(`Затухание ↑: ${attenUp} dB`));

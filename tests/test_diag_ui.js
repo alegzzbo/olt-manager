@@ -604,3 +604,42 @@ test('no_cache controls follow diag_cache_ttl and send no_cache only when checke
     ['/api/diag/olt_vlan', {olt: 'OLT', vlan: 100, no_cache: true}],
   ]);
 });
+
+test('smart diagnostics colors OLT RX with status icon across ok, warn, err and fallback', () => {
+  const {context: ui, element} = diagnostics();
+  ui.state.diagOlt = 'OLT-1';
+  ui.state.diagOnu = 'gpon-onu_1/1/1:1';
+  const render = signals => {
+    ui._renderSmartDiag({info: {'Phase state': 'working'}, signals});
+    return element('d-smart-body').innerHTML;
+  };
+
+  assert.match(
+    render({onu_tx: 2.5, olt_rx: -21.5}),
+    /color:var\(--ok\)">✔ OLT RX: -21\.5 дБм<\/span>/,
+  );
+  assert.match(
+    render({onu_tx: 2.5, olt_rx: -27}),
+    /color:var\(--warn\)">⚠ OLT RX: -27 дБм — слабый сигнал<\/span>/,
+  );
+  assert.match(
+    render({onu_tx: 4.0, olt_rx: -27.5}),
+    /color:var\(--err\)">✘ OLT RX: -27\.5 дБм — плохой сигнал<\/span>/,
+  );
+  assert.match(
+    render({onu_tx: 0.5, olt_rx: -28.5}),
+    /color:var\(--err\)">✘ OLT RX: -28\.5 дБм — плохой сигнал<\/span>/,
+  );
+  assert.match(
+    render({olt_rx: -26}),
+    /color:var\(--warn\)">⚠ OLT RX: -26 дБм — слабый сигнал<\/span>/,
+  );
+  assert.match(
+    render({olt_rx: -29}),
+    /color:var\(--err\)">✘ OLT RX: -29 дБм — плохой сигнал<\/span>/,
+  );
+  assert.match(
+    render({olt_rx: -21}),
+    /color:var\(--ok\)">✔ OLT RX: -21 дБм<\/span>/,
+  );
+});
