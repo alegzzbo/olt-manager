@@ -18,16 +18,38 @@ from olt_service.signal_monitor import (
 signals_bp = Blueprint("signals", __name__)
 
 _ONU_SORTS = {
+    "olt_asc": "c.olt ASC, c.port ASC, c.onu_iface ASC",
+    "olt_desc": "c.olt DESC, c.port DESC, c.onu_iface DESC",
+    "onu_asc": "c.onu_iface ASC, c.olt ASC",
+    "onu_desc": "c.onu_iface DESC, c.olt ASC",
+    "sn_asc": "CASE WHEN c.sn = '' THEN 1 ELSE 0 END ASC, c.sn ASC, c.olt ASC, c.onu_iface ASC",
+    "sn_desc": "CASE WHEN c.sn = '' THEN 1 ELSE 0 END ASC, c.sn DESC, c.olt ASC, c.onu_iface ASC",
     "dn_desc": (
         "CASE WHEN c.dn_atten_x100 IS NULL THEN 1 ELSE 0 END ASC, "
         "c.dn_atten_x100 DESC, c.olt ASC, c.onu_iface ASC"
+    ),
+    "dn_asc": (
+        "CASE WHEN c.dn_atten_x100 IS NULL THEN 1 ELSE 0 END ASC, "
+        "c.dn_atten_x100 ASC, c.olt ASC, c.onu_iface ASC"
     ),
     "up_desc": (
         "CASE WHEN c.up_atten_x100 IS NULL THEN 1 ELSE 0 END ASC, "
         "c.up_atten_x100 DESC, c.olt ASC, c.onu_iface ASC"
     ),
-    "olt_asc": "c.olt ASC, c.port ASC, c.onu_iface ASC",
+    "up_asc": (
+        "CASE WHEN c.up_atten_x100 IS NULL THEN 1 ELSE 0 END ASC, "
+        "c.up_atten_x100 ASC, c.olt ASC, c.onu_iface ASC"
+    ),
+    "rx_asc": (
+        "CASE WHEN c.onu_rx_x100 IS NULL THEN 1 ELSE 0 END ASC, "
+        "c.onu_rx_x100 ASC, c.olt ASC, c.onu_iface ASC"
+    ),
+    "rx_desc": (
+        "CASE WHEN c.onu_rx_x100 IS NULL THEN 1 ELSE 0 END ASC, "
+        "c.onu_rx_x100 DESC, c.olt ASC, c.onu_iface ASC"
+    ),
     "updated_desc": "c.updated_at DESC, c.olt ASC, c.onu_iface ASC",
+    "updated_asc": "c.updated_at ASC, c.olt ASC, c.onu_iface ASC",
 }
 
 

@@ -446,6 +446,27 @@ class SignalRoutesAndOxidizedVendorTests(unittest.TestCase):
             self.assertEqual(onus_addr["total"], 1)
             self.assertNotIn("JOIN address_book", (ROOT / "routes" / "signals.py").read_text(encoding="utf-8"))
 
+            # Verify server-side sort allowlist on multiple rows
+            sm.ingest_olt_snapshot("OLT-2", "192.0.2.2", {
+                "duration_ms": 400,
+                "onus": [{
+                    "port": "gpon-olt_1/1/1", "onu_iface": "gpon-onu_1/1/1:1",
+                    "sn": "SN_C", "is_online": True, "dn_atten": 33.0, "up_atten": 19.0,
+                    "onu_rx": -26.5, "olt_rx": -17.0, "olt_tx": 6.5, "onu_tx": 2.0,
+                }],
+            }, cfg, now_ts=t0 + 3600, notify=False)
+            for sort_key, first_olt in (
+                ("dn_desc", "OLT-2"), ("dn_asc", "OLT-1"),
+                ("up_desc", "OLT-1"), ("up_asc", "OLT-2"),
+                ("olt_asc", "OLT-1"), ("olt_desc", "OLT-2"),
+                ("sn_asc", "OLT-1"), ("sn_desc", "OLT-2"),
+                ("rx_asc", "OLT-2"), ("rx_desc", "OLT-1"),
+                ("updated_asc", "OLT-2"), ("updated_desc", "OLT-1"),
+                ("invalid_sql; DROP TABLE x", "OLT-2"),
+            ):
+                res_s = self.client.get(f"/api/signals/onus?sort={sort_key}").get_json()
+                self.assertEqual(res_s["items"][0]["olt"], first_olt, sort_key)
+
             hist = self.client.get("/api/signals/history?olt=OLT-1&onu_iface=gpon-onu_1/1/1:5&days=0").get_json()
             self.assertEqual(len(hist["points"]), 2)
             self.assertEqual(len(hist["sn_changes"]), 1)
@@ -523,6 +544,12 @@ class SignalRoutesAndOxidizedVendorTests(unittest.TestCase):
             self.assertIn(f'id="{el_id}"', html)
         for removed_id in ("c-sig-n-onu-prob", "c-sig-n-onu-rec", "c-sig-n-olt-prob", "c-sig-n-olt-rec"):
             self.assertNotIn(f'id="{removed_id}"', html)
+        for hook in ("sigSortPorts('", "sigSortOnus('", "sigSortOlts('"):
+            self.assertIn(hook, html)
+        self.assertNotIn('id="sig-f-dn-min" placeholder="28"', html)
+        self.assertNotIn('id="sig-f-up-min" placeholder="28"', html)
+        js = (ROOT / "static" / "js" / "main.js").read_text(encoding="utf-8")
+        self.assertIn("function _sigSyncThresholdHints(", js)
 
     def test_settings_api_normalizes_and_validates_signal_monitor(self):
         from routes.settings import settings_bp

@@ -1028,9 +1028,14 @@
       </div>
     </div>
     <div class="card"><div class="tw"><table><thead><tr>
-      <th>OLT</th><th>Порт</th><th>Online / Всего</th>
-      <th>Затухание ONU Rx</th><th>Затухание OLT Rx</th>
-      <th title="Какое направление превысило порог m% Online ONU: ONU Rx (OLT TX − ONU RX) и/или OLT Rx (ONU TX − OLT RX); OK — в норме">Статус порта</th><th>С какого времени</th><th>Действия</th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('olt')">OLT<span class="sig-si" data-sig-psort="olt"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('port')">Порт<span class="sig-si" data-sig-psort="port"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('online')">Online / Всего<span class="sig-si" data-sig-psort="online"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('bad_onu')">Затухание ONU Rx<span class="sig-si" data-sig-psort="bad_onu"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('bad_olt')">Затухание OLT Rx<span class="sig-si" data-sig-psort="bad_olt"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('status')" title="Какое направление превысило порог m% Online ONU: ONU Rx (OLT TX − ONU RX) и/или OLT Rx (ONU TX − OLT RX); OK — в норме">Статус порта<span class="sig-si" data-sig-psort="status"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('since')">С какого времени<span class="sig-si" data-sig-psort="since"></span></th>
+      <th>Действия</th>
     </tr></thead><tbody id="sig-ports-tbody"><tr><td colspan="8" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
   </div>
 
@@ -1045,26 +1050,36 @@
         <div class="fg" style="min-width:160px;flex:1"><label class="fl">Поиск (ONU / SN / логин / адрес)</label>
           <input class="fc" id="sig-f-q" placeholder="ZTEG... или логин" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
         <div class="fg" style="max-width:85px"><label class="fl">ONU от, dB</label>
-          <input class="fc" type="number" step="0.5" id="sig-f-dn-min" placeholder="28" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
+          <input class="fc" type="number" step="0.5" id="sig-f-dn-min" placeholder="" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
         <div class="fg" style="max-width:85px"><label class="fl">ONU до, dB</label>
           <input class="fc" type="number" step="0.5" id="sig-f-dn-max" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
         <div class="fg" style="max-width:85px"><label class="fl">OLT от, dB</label>
-          <input class="fc" type="number" step="0.5" id="sig-f-up-min" placeholder="28" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
+          <input class="fc" type="number" step="0.5" id="sig-f-up-min" placeholder="" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
         <div class="fg" style="max-width:85px"><label class="fl">OLT до, dB</label>
           <input class="fc" type="number" step="0.5" id="sig-f-up-max" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
         <div class="fg" style="max-width:170px"><label class="fl">Превышение порога</label>
           <select class="fc" id="sig-f-bad" onchange="sigMonOnus(1)">
             <option value="all">Все</option>
             <option value="any">Любое &gt; порога</option>
-            <option value="onu">Затухание ONU &gt; порога</option>
-            <option value="olt">Затухание OLT &gt; порога</option>
+            <option value="onu">Затухание ONU Rx &gt; порога</option>
+            <option value="olt">Затухание OLT Rx &gt; порога</option>
           </select></div>
         <div class="fg" style="max-width:170px"><label class="fl">Сортировка</label>
-          <select class="fc" id="sig-f-sort" onchange="sigMonOnus(1)">
-            <option value="dn_desc">Затухание ONU ↓</option>
-            <option value="up_desc">Затухание OLT ↓</option>
-            <option value="olt_asc">OLT / порт</option>
+          <select class="fc" id="sig-f-sort" onchange="sigOnuSortSelectChanged()">
+            <option value="dn_desc">Затухание ONU Rx ↓</option>
+            <option value="dn_asc">Затухание ONU Rx ↑</option>
+            <option value="up_desc">Затухание OLT Rx ↓</option>
+            <option value="up_asc">Затухание OLT Rx ↑</option>
+            <option value="olt_asc">OLT / порт ↑</option>
+            <option value="olt_desc">OLT / порт ↓</option>
+            <option value="onu_asc">ONU ↑</option>
+            <option value="onu_desc">ONU ↓</option>
+            <option value="sn_asc">SN ↑</option>
+            <option value="sn_desc">SN ↓</option>
+            <option value="rx_asc">Rx ONU ↑</option>
+            <option value="rx_desc">Rx ONU ↓</option>
             <option value="updated_desc">Обновлено ↓</option>
+            <option value="updated_asc">Обновлено ↑</option>
           </select></div>
       </div>
       <div class="fr" style="align-items:center;gap:12px;margin-top:8px;flex-wrap:wrap">
@@ -1088,9 +1103,15 @@
       <div id="sig-mon-hist-body"></div>
     </div>
     <div class="card"><div class="tw"><table><thead><tr>
-      <th>OLT</th><th>ONU</th><th>SN</th><th>Абонент</th>
-      <th>Затухание ONU</th><th>Затухание OLT</th>
-      <th>Rx ONU / Rx OLT</th><th>Обновлено</th><th></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOnus('olt')">OLT<span class="sig-si" data-sig-osort="olt"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOnus('onu')">ONU<span class="sig-si" data-sig-osort="onu"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOnus('sn')">SN<span class="sig-si" data-sig-osort="sn"></span></th>
+      <th>Абонент</th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOnus('dn')">Затухание ONU Rx<span class="sig-si" data-sig-osort="dn"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOnus('up')">Затухание OLT Rx<span class="sig-si" data-sig-osort="up"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOnus('rx')">Rx ONU / Rx OLT<span class="sig-si" data-sig-osort="rx"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOnus('updated')">Обновлено<span class="sig-si" data-sig-osort="updated"></span></th>
+      <th></th>
     </tr></thead><tbody id="sig-onus-tbody"><tr><td colspan="9" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div>
     <div class="pag" id="sig-onus-pag"></div></div>
   </div>
@@ -1098,8 +1119,14 @@
   <!-- OLTs subtab -->
   <div id="sig-sub-olts" class="sig-sub h">
     <div class="card"><div class="tw"><table><thead><tr>
-      <th>OLT</th><th>Host</th><th>Последний опрос</th><th>Успешно</th>
-      <th>Длительность</th><th>Online / Всего</th><th>Ошибка</th><th></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('olt')">OLT<span class="sig-si" data-sig-lsort="olt"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('host')">Host<span class="sig-si" data-sig-lsort="host"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('last_poll_at')">Последний опрос<span class="sig-si" data-sig-lsort="last_poll_at"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('last_ok_at')">Успешно<span class="sig-si" data-sig-lsort="last_ok_at"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('last_duration_ms')">Длительность<span class="sig-si" data-sig-lsort="last_duration_ms"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('online_onus')">Online / Всего<span class="sig-si" data-sig-lsort="online_onus"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('last_error')">Ошибка<span class="sig-si" data-sig-lsort="last_error"></span></th>
+      <th></th>
     </tr></thead><tbody id="sig-olts-tbody"><tr><td colspan="8" style="color:var(--txt3)">Нет данных</td></tr></tbody></table></div></div>
   </div>
 </div>

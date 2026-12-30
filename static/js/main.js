@@ -436,6 +436,7 @@ function renderCfg() {
   gv2('c-sig-port-pct',   sm.port_bad_pct ?? 30);
   gv2('c-sig-port-min-on',sm.port_min_online ?? 5);
   gv2('c-sig-port-hyst',  sm.port_recover_hysteresis ?? 5);
+  _sigSyncThresholdHints(sm.atten_onu_threshold ?? 28, sm.atten_olt_threshold ?? 28);
   const _kaEl = document.getElementById('c-ka-reconnect');
   if(_kaEl) _kaEl.checked = !!s.olt_keepalive_reconnect;
   // Oxidized
@@ -8236,7 +8237,17 @@ const _sigMonState = {
   diagHistDays: 30,
   thresholds: { atten_onu: 28, atten_olt: 28 },
   summary: null,
+  ports: [],
+  portSort: { col: null, dir: -1 },
+  onuSort: { col: 'dn', dir: -1 },
+  oltSort: { col: 'olt', dir: 1 },
 };
+
+function _sigUpdateSortIndicators(attr, col, dir) {
+  document.querySelectorAll(`[${attr}]`).forEach(el => {
+    el.textContent = el.getAttribute(attr) === col ? (dir === 1 ? ' ↑' : ' ↓') : '';
+  });
+}
 
 function _sigFmtTs(ts) {
   const n = Number(ts);
@@ -8267,6 +8278,28 @@ function _sigUpdateBadge(count) {
   b.classList.toggle('h', n <= 0);
 }
 
+function _sigSyncThresholdHints(thrOnu, thrOlt) {
+  const o = Number(thrOnu);
+  const l = Number(thrOlt);
+  const oTxt = Number.isFinite(o) ? String(o) : '';
+  const lTxt = Number.isFinite(l) ? String(l) : '';
+  const dnMin = document.getElementById('sig-f-dn-min');
+  const dnMax = document.getElementById('sig-f-dn-max');
+  const upMin = document.getElementById('sig-f-up-min');
+  const upMax = document.getElementById('sig-f-up-max');
+  if (dnMin) dnMin.placeholder = oTxt;
+  if (dnMax) dnMax.placeholder = '';
+  if (upMin) upMin.placeholder = lTxt;
+  if (upMax) upMax.placeholder = '';
+  const badSel = document.getElementById('sig-f-bad');
+  if (badSel) {
+    const optOnu = badSel.querySelector('option[value="onu"]');
+    const optOlt = badSel.querySelector('option[value="olt"]');
+    if (optOnu && oTxt) optOnu.textContent = `Затухание ONU Rx > ${oTxt} dB`;
+    if (optOlt && lTxt) optOlt.textContent = `Затухание OLT Rx > ${lTxt} dB`;
+  }
+}
+
 async function sigBadgeLoad() {
   try {
     const d = await GET('/signals/summary');
@@ -8276,6 +8309,7 @@ async function sigBadgeLoad() {
         atten_onu: Number(d.config.atten_onu_threshold ?? 28),
         atten_olt: Number(d.config.atten_olt_threshold ?? 28),
       };
+      _sigSyncThresholdHints(_sigMonState.thresholds.atten_onu, _sigMonState.thresholds.atten_olt);
     }
     _sigUpdateBadge(d?.counts?.problem_ports || 0);
   } catch (e) {}
@@ -8379,6 +8413,7 @@ async function sigMonLoad() {
         atten_onu: Number(d.config.atten_onu_threshold ?? 28),
         atten_olt: Number(d.config.atten_olt_threshold ?? 28),
       };
+      _sigSyncThresholdHints(_sigMonState.thresholds.atten_onu, _sigMonState.thresholds.atten_olt);
     }
     const c = d.counts || {};
     _sigUpdateBadge(c.problem_ports || 0);
@@ -8420,41 +8455,96 @@ async function sigMonPorts() {
   });
   try {
     const d = await GET('/signals/ports?' + params);
-    const ports = d.ports || [];
+    _sigMonState.ports = d.ports || [];
     const totalEl = document.getElementById('sig-p-total');
     if (totalEl) totalEl.textContent = `Портов: ${d.total || 0}`;
-    if (!ports.length) {
-      tbody.innerHTML = `<tr><td colspan="8" style="color:var(--txt3);text-align:center;padding:12px">Нет портов по заданному фильтру</td></tr>`;
-      return;
-    }
-    tbody.innerHTML = ports.map(p => {
-      const onuProb = !!Number(p.onu_problem);
-      const oltProb = !!Number(p.olt_problem);
-      const tags = [];
-      if (onuProb) tags.push('<span class="badge berr2">ONU Rx</span>');
-      if (oltProb) tags.push('<span class="badge bwarn2">OLT Rx</span>');
-      if (!tags.length) tags.push('<span class="badge bok2">OK</span>');
-      const since = Math.min(
-        ...([onuProb ? Number(p.onu_problem_since) : 0, oltProb ? Number(p.olt_problem_since) : 0].filter(Boolean)),
-        Infinity
-      );
-      return `<tr>
-        <td>${E(p.olt)}</td>
-        <td class="mono">${E(p.port)}</td>
-        <td>${E(p.online_count)} / ${E(p.total_count)}</td>
-        <td style="${onuProb ? 'color:var(--err);font-weight:600' : ''}">${E(p.bad_onu_count)} (${Number(p.bad_onu_pct || 0).toFixed(1)}%)</td>
-        <td style="${oltProb ? 'color:var(--warn);font-weight:600' : ''}">${E(p.bad_olt_count)} (${Number(p.bad_olt_pct || 0).toFixed(1)}%)</td>
-        <td><div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${tags.join('')}</div></td>
-        <td class="mono" style="font-size:10.5px">${Number.isFinite(since) ? _sigFmtTs(since) : '—'}</td>
-        <td style="white-space:nowrap">
-          <button class="btn bg bsm" onclick="sigOpenPortOnus('${EA(p.olt)}','${EA(p.port)}')" title="Показать ONU порта">ONU</button>
-          <button class="btn bg bsm bic" onclick="sigOpenDiag('${EA(p.olt)}','${EA(p.port)}',true)" title="Диагностика порта">🔍</button>
-        </td>
-      </tr>`;
-    }).join('');
+    sigMonRenderPorts();
   } catch (e) {
     tbody.innerHTML = `<tr><td colspan="8" style="color:var(--err)">Ошибка: ${E(e.message)}</td></tr>`;
   }
+}
+
+function _sigPortSince(p) {
+  const onuProb = !!Number(p.onu_problem);
+  const oltProb = !!Number(p.olt_problem);
+  const vals = [onuProb ? Number(p.onu_problem_since) : 0, oltProb ? Number(p.olt_problem_since) : 0].filter(Boolean);
+  return vals.length ? Math.min(...vals) : 0;
+}
+
+function sigSortPorts(col) {
+  const st = _sigMonState.portSort;
+  if (st.col === col) {
+    st.dir *= -1;
+  } else {
+    st.col = col;
+    st.dir = ['olt', 'port'].includes(col) ? 1 : -1;
+  }
+  sigMonRenderPorts();
+}
+
+function sigMonRenderPorts() {
+  const tbody = document.getElementById('sig-ports-tbody');
+  if (!tbody) return;
+  const st = _sigMonState.portSort;
+  _sigUpdateSortIndicators('data-sig-psort', st.col, st.dir);
+  const ports = (_sigMonState.ports || []).slice();
+  if (st.col) {
+    const dir = st.dir;
+    ports.sort((a, b) => {
+      let cmp = 0;
+      if (st.col === 'olt') {
+        cmp = String(a.olt || '').localeCompare(String(b.olt || ''), undefined, { numeric: true })
+          || String(a.port || '').localeCompare(String(b.port || ''), undefined, { numeric: true });
+      } else if (st.col === 'port') {
+        cmp = String(a.port || '').localeCompare(String(b.port || ''), undefined, { numeric: true })
+          || String(a.olt || '').localeCompare(String(b.olt || ''), undefined, { numeric: true });
+      } else if (st.col === 'online') {
+        cmp = (Number(a.online_count) || 0) - (Number(b.online_count) || 0);
+      } else if (st.col === 'bad_onu') {
+        cmp = (Number(a.bad_onu_pct) || 0) - (Number(b.bad_onu_pct) || 0)
+          || (Number(a.bad_onu_count) || 0) - (Number(b.bad_onu_count) || 0);
+      } else if (st.col === 'bad_olt') {
+        cmp = (Number(a.bad_olt_pct) || 0) - (Number(b.bad_olt_pct) || 0)
+          || (Number(a.bad_olt_count) || 0) - (Number(b.bad_olt_count) || 0);
+      } else if (st.col === 'status') {
+        const score = x => (Number(x.onu_problem) ? 2 : 0) + (Number(x.olt_problem) ? 1 : 0);
+        cmp = score(a) - score(b);
+      } else if (st.col === 'since') {
+        const sa = _sigPortSince(a), sb = _sigPortSince(b);
+        if (!sa && !sb) cmp = 0;
+        else if (!sa) return 1;
+        else if (!sb) return -1;
+        else cmp = sa - sb;
+      }
+      return cmp * dir;
+    });
+  }
+  if (!ports.length) {
+    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--txt3);text-align:center;padding:12px">Нет портов по заданному фильтру</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = ports.map(p => {
+    const onuProb = !!Number(p.onu_problem);
+    const oltProb = !!Number(p.olt_problem);
+    const tags = [];
+    if (onuProb) tags.push('<span class="badge berr2">ONU Rx</span>');
+    if (oltProb) tags.push('<span class="badge bwarn2">OLT Rx</span>');
+    if (!tags.length) tags.push('<span class="badge bok2">OK</span>');
+    const since = _sigPortSince(p);
+    return `<tr>
+      <td>${E(p.olt)}</td>
+      <td class="mono">${E(p.port)}</td>
+      <td>${E(p.online_count)} / ${E(p.total_count)}</td>
+      <td style="${onuProb ? 'color:var(--err);font-weight:600' : ''}">${E(p.bad_onu_count)} (${Number(p.bad_onu_pct || 0).toFixed(1)}%)</td>
+      <td style="${oltProb ? 'color:var(--warn);font-weight:600' : ''}">${E(p.bad_olt_count)} (${Number(p.bad_olt_pct || 0).toFixed(1)}%)</td>
+      <td><div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${tags.join('')}</div></td>
+      <td class="mono" style="font-size:10.5px">${since ? _sigFmtTs(since) : '—'}</td>
+      <td style="white-space:nowrap">
+        <button class="btn bg bsm" onclick="sigOpenPortOnus('${EA(p.olt)}','${EA(p.port)}')" title="Показать ONU порта">ONU</button>
+        <button class="btn bg bsm bic" onclick="sigOpenDiag('${EA(p.olt)}','${EA(p.port)}',true)" title="Диагностика порта">🔍</button>
+      </td>
+    </tr>`;
+  }).join('');
 }
 
 function sigOpenPortOnus(olt, port) {
@@ -8464,6 +8554,33 @@ function sigOpenPortOnus(olt, port) {
   if (prob) prob.checked = false;
   _sigMonState.page = 1;
   sigSubTab('onus', document.getElementById('sig-tab-onus'));
+}
+
+function sigSortOnus(col) {
+  const st = _sigMonState.onuSort;
+  if (st.col === col) {
+    st.dir *= -1;
+  } else {
+    st.col = col;
+    st.dir = ['dn', 'up', 'updated'].includes(col) ? -1 : 1;
+  }
+  const sortKey = `${st.col}_${st.dir === 1 ? 'asc' : 'desc'}`;
+  const sel = document.getElementById('sig-f-sort');
+  if (sel && Array.from(sel.options).some(o => o.value === sortKey)) sel.value = sortKey;
+  _sigUpdateSortIndicators('data-sig-osort', st.col, st.dir);
+  sigMonOnus(1);
+}
+
+function sigOnuSortSelectChanged() {
+  const val = gv('sig-f-sort') || 'dn_desc';
+  const idx = val.lastIndexOf('_');
+  if (idx > 0) {
+    _sigMonState.onuSort = {
+      col: val.slice(0, idx),
+      dir: val.slice(idx + 1) === 'asc' ? 1 : -1,
+    };
+  }
+  sigMonOnus(1);
 }
 
 function sigMonResetFilters() {
@@ -8476,6 +8593,7 @@ function sigMonResetFilters() {
   gv2('sig-f-up-max', '');
   gv2('sig-f-bad', 'all');
   gv2('sig-f-sort', 'dn_desc');
+  _sigMonState.onuSort = { col: 'dn', dir: -1 };
   const on = document.getElementById('sig-f-online'); if (on) on.checked = true;
   const pr = document.getElementById('sig-f-prob'); if (pr) pr.checked = false;
   sigMonOnus(1);
@@ -8485,6 +8603,9 @@ async function sigMonOnus(page = 1) {
   const tbody = document.getElementById('sig-onus-tbody');
   if (!tbody) return;
   _sigMonState.page = page;
+  const ost = _sigMonState.onuSort;
+  const sortKey = `${ost.col}_${ost.dir === 1 ? 'asc' : 'desc'}`;
+  _sigUpdateSortIndicators('data-sig-osort', ost.col, ost.dir);
   const params = new URLSearchParams({
     olt: gv('sig-f-olt'),
     port: gv('sig-f-port').trim(),
@@ -8494,7 +8615,7 @@ async function sigMonOnus(page = 1) {
     up_min: gv('sig-f-up-min').trim(),
     up_max: gv('sig-f-up-max').trim(),
     bad_dir: gv('sig-f-bad') || 'all',
-    sort: gv('sig-f-sort') || 'dn_desc',
+    sort: sortKey,
     online_only: document.getElementById('sig-f-online')?.checked ? '1' : '0',
     problem_ports_only: document.getElementById('sig-f-prob')?.checked ? '1' : '0',
     page: String(page),
@@ -8505,6 +8626,7 @@ async function sigMonOnus(page = 1) {
     const items = d.items || [];
     const thrOnu = Number(d.thresholds?.atten_onu ?? 28);
     const thrOlt = Number(d.thresholds?.atten_olt ?? 28);
+    _sigSyncThresholdHints(thrOnu, thrOlt);
     const totalEl = document.getElementById('sig-o-total');
     if (totalEl) totalEl.textContent = `Найдено ONU: ${d.total || 0}`;
     const pages = Math.max(1, Math.ceil((d.total || 0) / (d.per_page || 50)));
@@ -8543,14 +8665,43 @@ async function sigMonOnus(page = 1) {
   }
 }
 
+function sigSortOlts(col) {
+  const st = _sigMonState.oltSort;
+  if (st.col === col) {
+    st.dir *= -1;
+  } else {
+    st.col = col;
+    st.dir = ['olt', 'host'].includes(col) ? 1 : -1;
+  }
+  sigMonRenderOlts();
+}
+
 function sigMonRenderOlts() {
   const tbody = document.getElementById('sig-olts-tbody');
   if (!tbody) return;
-  const rows = _sigMonState.summary?.olts || [];
+  const st = _sigMonState.oltSort;
+  _sigUpdateSortIndicators('data-sig-lsort', st.col, st.dir);
+  const rows = (_sigMonState.summary?.olts || []).slice();
   if (!rows.length) {
     tbody.innerHTML = `<tr><td colspan="8" style="color:var(--txt3);text-align:center;padding:12px">Опросы ещё не выполнялись</td></tr>`;
     return;
   }
+  const dir = st.dir;
+  rows.sort((a, b) => {
+    let cmp = 0;
+    if (st.col === 'olt' || st.col === 'host') {
+      cmp = String(a[st.col] || '').localeCompare(String(b[st.col] || ''), undefined, { numeric: true });
+    } else if (st.col === 'last_error') {
+      const ea = String(a.last_error || ''), eb = String(b.last_error || '');
+      if (!ea && !eb) cmp = 0;
+      else if (!ea) return 1;
+      else if (!eb) return -1;
+      else cmp = ea.localeCompare(eb);
+    } else {
+      cmp = (Number(a[st.col]) || 0) - (Number(b[st.col]) || 0);
+    }
+    return cmp * dir;
+  });
   const isAdmin = S.role === 'admin';
   tbody.innerHTML = rows.map(r => `<tr>
     <td>${E(r.olt)}</td>
