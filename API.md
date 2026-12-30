@@ -881,6 +881,19 @@ if state_data['states']:
 
 ---
 
+## Мониторинг оптического затухания (сессионные маршруты `/api/signals/*`)
+
+Все `GET`-маршруты читают только из БД и не обращаются к оборудованию.
+
+- `GET /api/signals/summary` — текущие настройки `signal_monitor`, сводные счётчики (`problem_ports`, `onu_problem_ports`, `olt_problem_ports`, `total_ports`, `total_onus`, `online_onus`, `bad_onu_onus`, `bad_olt_onus`), `last_poll_at`, `next_poll_at` и список `olts` из `signal_olt_state`.
+- `GET /api/signals/ports?olt=&only_problem=1&dir=all|onu|olt&q=` — список портов из `signal_port_state` с раздельными флагами `onu_problem` и `olt_problem`.
+- `GET /api/signals/onus?olt=&port=&q=&online_only=1&problem_ports_only=0&bad_dir=all|any|onu|olt&dn_min=&dn_max=&up_min=&up_max=&sort=dn_desc|up_desc|olt_asc|updated_desc&page=1&per_page=50` — постраничный список ONU с фильтрами по затуханию ONU/OLT, логину/адресу из адресной книги и числом замен серийного номера (`sn_changes_count`).
+- `GET /api/signals/history?olt=&onu_iface=&sn=&days=30` — история замеров (`points`), перечень замен модема (`sn_changes` со значениями до/после), таймлайн SN (`sn_timeline`) и пороги. При передаче `olt` + `onu_iface` возвращается история порта с маркерами смен SN; при передаче одного `sn` — история конкретного серийника. `days=0` возвращает всю доступную историю.
+- `POST /api/signals/poll` (`admin`, CSRF) — запуск внеочередного фонового опроса всех ZTE OLT либо одного OLT (`{"olt": "..."}`). В режиме `OLT_CONNECTION_OWNER=service` вызывается RPC `signals.poll_now`.
+- `POST /api/signals/prune` (`admin`, CSRF) — ручной запуск очистки старой истории (опционально `{"retention_days": 30}`).
+
+---
+
 ## Коды ошибок HTTP
 
 | Код | Причина |

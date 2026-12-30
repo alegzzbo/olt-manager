@@ -1582,6 +1582,11 @@ class ConnectionManager:
         if hasattr(self, "_telnet_reads"):
             self._telnet_reads.invalidate(host)
         diag_cache.invalidate(host)
+        try:
+            from snmp import forget_platform
+            forget_platform(host)
+        except Exception:
+            pass
         self._submit_bg(lambda: _reset())
 
     async def _olt_run_async(self, host: str, user: str, pw: str,

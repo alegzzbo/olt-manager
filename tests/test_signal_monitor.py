@@ -1,0 +1,573 @@
+"""Tests for GPON optical attenuation monitoring, history pruning, SN tracking and APIs."""
+from __future__ import annotations
+
+import asyncio
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
+
+from flask import Flask
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import db as db_mod
+from olt_service import signal_monitor as sm
+
+
+def _temp_sqlite_db(testcase: unittest.TestCase) -> str:
+    tmp = tempfile.TemporaryDirectory()
+    testcase.addCleanup(tmp.cleanup)
+    path = os.path.join(tmp.name, "test.sqlite")
+    old_type = db_mod.DB_TYPE
+    old_path = db_mod.DB_PATH
+    db_mod.DB_TYPE = "sqlite"
+    db_mod.DB_PATH = path
+    while not db_mod._pool.empty():
+        try:
+            c, _ = db_mod._pool.get_nowait()
+            c.close()
+        except Exception:
+            break
+
+    def restore():
+        while not db_mod._pool.empty():
+            try:
+                c, _ = db_mod._pool.get_nowait()
+                c.close()
+            except Exception:
+                break
+        db_mod.DB_TYPE = old_type
+        db_mod.DB_PATH = old_path
+
+    testcase.addCleanup(restore)
+    db_mod.init_db()
+    return path
+
+
+class SignalMonitorSettingsTests(unittest.TestCase):
+    def test_defaults_and_validation(self):
+        norm = sm.normalize_signal_monitor_settings(None)
+        self.assertFalse(norm["enabled"])
+        self.assertEqual(norm["interval_min"], 120)
+        self.assertEqual(norm["retention_days"], 30)
+        self.assertEqual(norm["deadband_db"], 0.5)
+        self.assertEqual(norm["heartbeat_hours"], 24)
+        self.assertEqual(norm["port_min_online"], 5)
+
+        ok, _ = sm.validate_signal_monitor_settings({"enabled": True, "interval_min": 60, "retention_days": 30})
+        self.assertTrue(ok)
+        for bad in (
+            {"interval_min": 59},
+            {"interval_min": 1441},
+            {"interval_min": True},
+            {"interval_min": "120"},
+            {"retention_days": 0},
+            {"deadband_db": -0.1},
+            {"deadband_db": float("nan")},
+            {"atten_onu_threshold": 5.0},
+            {"unknown_key": 1},
+            {"notify_onu_problem": 1},
+            "not-a-dict",
+        ):
+            ok, msg = sm.validate_signal_monitor_settings(bad)
+            self.assertFalse(ok, f"expected invalid for {bad!r}")
+            self.assertTrue(msg)
+
+    def test_to_x100_clamps_outliers(self):
+        self.assertEqual(sm._to_x100(28.456), 2846)
+        self.assertEqual(sm._to_x100(-24.5), -2450)
+        self.assertIsNone(sm._to_x100(999.0))
+        self.assertIsNone(sm._to_x100(-500.0))
+        self.assertIsNone(sm._to_x100(float("inf")))
+        self.assertIsNone(sm._to_x100(None))
+
+
+class SignalMonitorStorageAndIngestionTests(unittest.TestCase):
+    def setUp(self):
+        _temp_sqlite_db(self)
+
+    def test_schema_has_no_phase_in_signal_history_and_without_rowid(self):
+        with db_mod.db_conn() as conn:
+            cols = [r["name"] for r in db_mod.fetchall(conn, "PRAGMA table_info(signal_history)")]
+            self.assertNotIn("phase", cols)
+            self.assertEqual(
+                cols,
+                ["onu_id", "ts", "sn_id", "dn_atten_x100", "up_atten_x100", "onu_rx_x100", "olt_rx_x100"],
+            )
+            ddl = db_mod.fetchone(
+                conn, "SELECT sql FROM sqlite_master WHERE type='table' AND name='signal_history'"
+            )["sql"]
+            self.assertIn("WITHOUT ROWID", ddl.upper())
+
+    def test_deadband_heartbeat_and_sn_replacement_history(self):
+        cfg = sm.normalize_signal_monitor_settings({
+            "enabled": True, "deadband_db": 0.5, "heartbeat_hours": 24,
+            "atten_onu_threshold": 28.0, "atten_olt_threshold": 28.0,
+        })
+        t0 = 1_767_139_200  # 2025-12-31 00:00:00 UTC
+
+        def snap(sn, dn, up, online=True):
+            return {
+                "duration_ms": 1200,
+                "onus": [{
+                    "port": "gpon-olt_1/1/1",
+                    "onu_iface": "gpon-onu_1/1/1:1",
+                    "sn": sn,
+                    "is_online": online,
+                    "dn_atten": dn,
+                    "up_atten": up,
+                    "onu_rx": -22.0,
+                    "olt_rx": -24.0,
+                    "olt_tx": 6.5,
+                    "onu_tx": 2.5,
+                }],
+            }
+
+        # 1. Initial sample -> written
+        r1 = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", snap("SN_OLD", 31.0, 30.0), cfg, now_ts=t0, notify=False)
+        self.assertEqual(r1["history_written"], 1)
+        # 2. Small drift (<0.5 dB) -> skipped
+        r2 = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", snap("SN_OLD", 31.2, 30.1), cfg, now_ts=t0 + 3600, notify=False)
+        self.assertEqual(r2["history_written"], 0)
+        # 3. Large drift (>=0.5 dB) -> written
+        r3 = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", snap("SN_OLD", 31.8, 30.2), cfg, now_ts=t0 + 7200, notify=False)
+        self.assertEqual(r3["history_written"], 1)
+        # 4. Offline -> skipped, keeps previous reading on current
+        r4 = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", snap("SN_OLD", None, None, online=False), cfg, now_ts=t0 + 10800, notify=False)
+        self.assertEqual(r4["history_written"], 0)
+        # 5. Same signal after 24h heartbeat -> written
+        r5 = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", snap("SN_OLD", 31.8, 30.2), cfg, now_ts=t0 + 7200 + 86400, notify=False)
+        self.assertEqual(r5["history_written"], 1)
+        # 6. Modem replacement (SN changed, even with tiny delta) -> MUST write and record SN history
+        r6 = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", snap("SN_NEW", 31.7, 30.1), cfg, now_ts=t0 + 7200 + 90000, notify=False)
+        self.assertEqual(r6["history_written"], 1)
+        self.assertEqual(r6["sn_changes"], 1)
+
+        with db_mod.db_conn() as conn:
+            hist_cnt = db_mod.fetchone(conn, "SELECT COUNT(*) AS n FROM signal_history")["n"]
+            sn_rows = db_mod.fetchall(conn, "SELECT sn, first_seen_at, last_seen_at FROM signal_sn_history ORDER BY id")
+        self.assertEqual(hist_cnt, 4)
+        self.assertEqual([r["sn"] for r in sn_rows], ["SN_OLD", "SN_NEW"])
+        self.assertGreaterEqual(sn_rows[0]["last_seen_at"], t0 + 7200 + 86400)
+
+    def test_port_thresholds_hysteresis_and_per_direction_notifications(self):
+        cfg = sm.normalize_signal_monitor_settings({
+            "enabled": True,
+            "atten_onu_threshold": 28.0,
+            "atten_olt_threshold": 30.0,
+            "port_bad_pct": 50,
+            "port_min_online": 4,
+            "port_recover_hysteresis": 10,
+            "notify_onu_problem": True,
+            "notify_onu_recovered": False,
+            "notify_olt_problem": False,
+            "notify_olt_recovered": True,
+        })
+        t0 = 1_767_139_200
+        sent: list[str] = []
+        emitter = Mock()
+
+        def make_snap(dn_list, up_list):
+            return {
+                "duration_ms": 500,
+                "onus": [
+                    {
+                        "port": "gpon-olt_1/1/2",
+                        "onu_iface": f"gpon-onu_1/1/2:{i + 1}",
+                        "sn": f"SN{i + 1}",
+                        "is_online": True,
+                        "dn_atten": dn_list[i],
+                        "up_atten": up_list[i],
+                        "onu_rx": -22.0,
+                        "olt_rx": -24.0,
+                        "olt_tx": 6.5,
+                        "onu_tx": 2.5,
+                    }
+                    for i in range(len(dn_list))
+                ],
+            }
+
+        with patch("incidents._send", side_effect=sent.append):
+            # Only 3 online (< port_min_online=4) -> never problem
+            res = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", make_snap([35, 35, 35], [35, 35, 35]),
+                                         cfg, now_ts=t0, notify=True, emitter=emitter)
+            self.assertEqual(res["summary_counts"]["problem_ports"], 0)
+            self.assertEqual(sent, [])
+
+            # 4 online, 2 bad ONU (50%), 2 bad OLT (50%) -> both directions enter problem; only ONU notify enabled
+            res = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", make_snap([30, 30, 20, 20], [32, 32, 20, 20]),
+                                         cfg, now_ts=t0 + 60, notify=True, emitter=emitter)
+            self.assertEqual(res["summary_counts"]["problem_ports"], 1)
+            self.assertEqual(res["summary_counts"]["onu_problem_ports"], 1)
+            self.assertEqual(res["summary_counts"]["olt_problem_ports"], 1)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("Затухание ONU", sent[0])
+
+            # Hysteresis: 5 online, 2 bad = 40% (== recover threshold 50-10) -> stays in problem
+            res = sm.ingest_olt_snapshot(
+                "OLT-1", "192.0.2.1", make_snap([30, 30, 20, 20, 20], [32, 32, 20, 20, 20]),
+                cfg, now_ts=t0 + 120, notify=True, emitter=emitter,
+            )
+            self.assertEqual(res["summary_counts"]["problem_ports"], 1)
+
+            # Drop below recover threshold (1/5 = 20% < 40%) -> both recover; only OLT recovered notify enabled
+            res = sm.ingest_olt_snapshot(
+                "OLT-1", "192.0.2.1", make_snap([30, 20, 20, 20, 20], [32, 20, 20, 20, 20]),
+                cfg, now_ts=t0 + 180, notify=True, emitter=emitter,
+            )
+            self.assertEqual(res["summary_counts"]["problem_ports"], 0)
+            self.assertEqual(len(sent), 2)
+            self.assertIn("Затухание OLT", sent[1])
+            self.assertIn("восстановлен", sent[1])
+
+    def test_sqlite_prune_and_mariadb_partition_helpers(self):
+        cfg = sm.normalize_signal_monitor_settings({"retention_days": 30})
+        now_ts = 1_767_139_200
+        old_ts = now_ts - 35 * 86400
+        new_ts = now_ts - 5 * 86400
+        with db_mod.db_conn() as conn:
+            db_mod.execute(conn, "INSERT INTO signal_history (onu_id, ts, sn_id, dn_atten_x100) VALUES (1, ?, 1, 2500)", (old_ts,))
+            db_mod.execute(conn, "INSERT INTO signal_history (onu_id, ts, sn_id, dn_atten_x100) VALUES (1, ?, 1, 2600)", (old_ts + 3600,))
+            db_mod.execute(conn, "INSERT INTO signal_history (onu_id, ts, sn_id, dn_atten_x100) VALUES (1, ?, 1, 2700)", (new_ts,))
+        pruned = sm.prune_signal_history(30, now_ts=now_ts)
+        self.assertEqual(pruned["backend"], "sqlite")
+        self.assertEqual(pruned["deleted_rows"], 2)
+        with db_mod.db_conn() as conn:
+            remaining = db_mod.fetchall(conn, "SELECT ts FROM signal_history")
+        self.assertEqual([r["ts"] for r in remaining], [new_ts])
+
+        # MariaDB partition DDL & drop selection (regex-validated)
+        stmts = sm._signal_mariadb_statements(now_ts=now_ts)
+        hist_ddl = next(s for s in stmts if "CREATE TABLE IF NOT EXISTS signal_history" in s)
+        self.assertIn("PARTITION BY RANGE (ts)", hist_ddl)
+        self.assertIn("p_future VALUES LESS THAN MAXVALUE", hist_ddl)
+        self.assertNotIn("phase", hist_ddl.lower())
+
+        cutoff = now_ts - 30 * 86400
+        drop = sm._mariadb_prunable_partitions([
+            {"PARTITION_NAME": "p20251120", "PARTITION_DESCRIPTION": str(cutoff - 86400)},
+            {"PARTITION_NAME": "p20251201", "PARTITION_DESCRIPTION": str(cutoff)},
+            {"PARTITION_NAME": "p20251225", "PARTITION_DESCRIPTION": str(cutoff + 86400)},
+            {"PARTITION_NAME": "p_future", "PARTITION_DESCRIPTION": "MAXVALUE"},
+            {"PARTITION_NAME": "bad; DROP TABLE x", "PARTITION_DESCRIPTION": "1"},
+        ], cutoff)
+        self.assertEqual(drop, ["p20251120", "p20251201"])
+
+        # ensure_mariadb_partitions reorganizes p_future
+        day_base = sm._utc_day_start(now_ts)
+        fake_cur = Mock()
+        fake_cur.fetchall.return_value = [
+            {"PARTITION_NAME": "p20251230", "PARTITION_DESCRIPTION": str(day_base)},
+            {"PARTITION_NAME": "p_future", "PARTITION_DESCRIPTION": "MAXVALUE"},
+        ]
+        fake_conn = Mock()
+        fake_conn.cursor.return_value.__enter__ = Mock(return_value=fake_cur)
+        fake_conn.cursor.return_value.__exit__ = Mock(return_value=False)
+        added = sm.ensure_mariadb_partitions(fake_conn, now_ts=now_ts, ahead_days=2)
+        self.assertEqual(added, 3)
+        executed_sql = fake_cur.execute.call_args_list[-1].args[0]
+        self.assertIn("REORGANIZE PARTITION p_future INTO", executed_sql)
+        self.assertIn("p_future VALUES LESS THAN MAXVALUE", executed_sql)
+
+    def test_worker_skips_recently_polled_olts_after_restart(self):
+        t0 = 1_767_139_200
+        cfg = sm.normalize_signal_monitor_settings({"enabled": True, "interval_min": 120})
+        sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", {"duration_ms": 100, "onus": []}, cfg, now_ts=t0, notify=False)
+        settings = {
+            "signal_monitor": cfg,
+            "olt_credentials": {"community": "pub"},
+            "olts": [
+                {"name": "OLT-1", "host": "192.0.2.1", "vendor": "zte"},
+                {"name": "OLT-2", "host": "192.0.2.2", "vendor": "zte_c620"},
+            ],
+        }
+        collected: list[str] = []
+
+        def fake_collector(target):
+            collected.append(target["name"])
+            return {"duration_ms": 50, "onus": []}
+
+        worker = sm.SignalMonitorWorker(collector=fake_collector)
+        with patch("db.load_settings", return_value=settings), \
+             patch("connection_manager.host_is_down", return_value=None):
+            res = worker.run_once(now_ts=t0 + 600)
+        self.assertEqual(collected, ["OLT-2"])
+        self.assertEqual(res["polled"], 1)
+        self.assertEqual(res["skipped"], 1)
+
+
+class SignalCollectorTests(unittest.TestCase):
+    def test_c300_uses_online_only_get_many_and_redetects_on_empty_phase(self):
+        import snmp
+        p_c300 = snmp._ZTE_PROFILES["c300"]
+        p_c600 = snmp._ZTE_PROFILES["c600"]
+        pidx_c300 = p_c300["encode"](1, 1, 2)
+        pidx_c600 = p_c600["encode"](1, 1, 2)
+        sn_bytes = b"ZTEG" + bytes.fromhex("11223344")
+
+        class FakeSession:
+            def __init__(self, mode):
+                self.mode = mode
+                self.get_many_calls = []
+                self.walk_calls = []
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def getbulk(self, base):
+                self.walk_calls.append(base)
+                if self.mode == "c300_online":
+                    if base == p_c300["phase"]:
+                        yield f"{base}.{pidx_c300}.1", 3
+                        yield f"{base}.{pidx_c300}.2", 6  # offline
+                    elif base == p_c300["sn_port"]:
+                        yield f"{base}.{pidx_c300}.1", sn_bytes
+                        yield f"{base}.{pidx_c300}.2", b"ZTEG" + bytes.fromhex("55667788")
+                    elif base == p_c300["olt_tx"]:
+                        yield f"{base}.{(1<<28)|(1<<16)|(1<<8)|2}", 6500
+                    elif base == p_c300["olt_rx"]:
+                        yield f"{base}.{pidx_c300}.1", -25500
+                elif self.mode == "c600":
+                    if base == p_c600["phase"]:
+                        yield f"{base}.{pidx_c600}.1", 4
+                    elif base == p_c600["sn_port"]:
+                        yield f"{base}.{pidx_c600}.1", sn_bytes
+                    elif base == p_c600["olt_tx"]:
+                        yield f"{base}.{pidx_c600}", 6700
+                    elif base == p_c600["olt_rx"]:
+                        yield f"{base}.{pidx_c600}.1", -24000
+                    elif base == p_c600["onu_rx"]:
+                        yield f"{base}.{pidx_c600}.1.1", 5000  # -20.0 dBm
+                    elif base == p_c600["onu_tx"]:
+                        yield f"{base}.{pidx_c600}.1.1", 16250  # +2.5 dBm
+
+            async def get_many(self, oids):
+                self.get_many_calls.append(list(oids))
+                return {
+                    f"{p_c300['onu_rx']}.{pidx_c300}.1.1": 4000,   # -22.0 dBm
+                    f"{p_c300['onu_tx']}.{pidx_c300}.1.1": 16250,  # +2.5 dBm
+                }
+
+        sess = FakeSession("c300_online")
+        with patch("snmp._profile", new=AsyncMock(return_value=p_c300)), \
+             patch("snmp._session", side_effect=lambda *a, **k: sess):
+            snap = asyncio.run(sm.collect_olt_signals_async("192.0.2.10", "pub", "zte"))
+        self.assertEqual(snap["online_onus"], 1)
+        self.assertEqual(snap["total_onus"], 2)
+        self.assertEqual(len(sess.get_many_calls), 1)
+        self.assertEqual(len(sess.get_many_calls[0]), 2)  # ONLY online ONU #1 (rx+tx)
+        onu1 = next(o for o in snap["onus"] if o["onu_iface"] == "gpon-onu_1/1/2:1")
+        self.assertEqual(onu1["dn_atten"], 28.5)  # 6.5 - (-22.0)
+        self.assertEqual(onu1["up_atten"], 28.0)  # 2.5 - (-25.5)
+
+        # C320 -> C620 auto re-detect on empty phase walk
+        sess600 = FakeSession("c600")
+        profiles = [p_c300, p_c600]
+        with patch("snmp._profile", new=AsyncMock(side_effect=profiles)), \
+             patch("snmp.forget_platform") as forget_m, \
+             patch("snmp._session", side_effect=lambda *a, **k: sess600):
+            snap6 = asyncio.run(sm.collect_olt_signals_async("192.0.2.10", "pub", "zte"))
+        forget_m.assert_called_once_with("192.0.2.10")
+        self.assertEqual(snap6["family"], "c600")
+        self.assertEqual(snap6["online_onus"], 1)
+        self.assertEqual(snap6["onus"][0]["dn_atten"], 26.7)
+
+
+class SignalRoutesAndOxidizedVendorTests(unittest.TestCase):
+    def setUp(self):
+        _temp_sqlite_db(self)
+        from routes.signals import signals_bp
+        self.app = Flask(__name__)
+        self.app.secret_key = "test"
+        self.app.register_blueprint(signals_bp)
+        self.client = self.app.test_client()
+        with self.client.session_transaction() as sess:
+            sess["user"] = "admin"
+            sess["role"] = "admin"
+
+    def test_db_backed_endpoints_and_admin_controls(self):
+        cfg = sm.normalize_signal_monitor_settings({
+            "enabled": True, "interval_min": 120,
+            "atten_onu_threshold": 28.0, "atten_olt_threshold": 28.0,
+            "port_bad_pct": 30, "port_min_online": 1,
+        })
+        t0 = 1_767_139_200
+        sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", {
+            "duration_ms": 800,
+            "onus": [{
+                "port": "gpon-olt_1/1/1", "onu_iface": "gpon-onu_1/1/1:5",
+                "sn": "SN_A", "is_online": True, "dn_atten": 31.0, "up_atten": 29.0,
+                "onu_rx": -24.5, "olt_rx": -26.5, "olt_tx": 6.5, "onu_tx": 2.5,
+            }],
+        }, cfg, now_ts=t0, notify=False)
+        sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", {
+            "duration_ms": 800,
+            "onus": [{
+                "port": "gpon-olt_1/1/1", "onu_iface": "gpon-onu_1/1/1:5",
+                "sn": "SN_B", "is_online": True, "dn_atten": 22.0, "up_atten": 23.0,
+                "onu_rx": -15.5, "olt_rx": -20.5, "olt_tx": 6.5, "onu_tx": 2.5,
+            }],
+        }, cfg, now_ts=t0 + 7200, notify=False)
+
+        with patch("routes.signals.load_settings", return_value={"signal_monitor": cfg}):
+            s = self.client.get("/api/signals/summary").get_json()
+            self.assertEqual(s["counts"]["total_onus"], 1)
+            self.assertEqual(s["counts"]["online_onus"], 1)
+
+            ports = self.client.get("/api/signals/ports?only_problem=0").get_json()
+            self.assertEqual(ports["total"], 1)
+
+            onus = self.client.get("/api/signals/onus?dn_min=20&dn_max=25").get_json()
+            self.assertEqual(onus["total"], 1)
+            self.assertEqual(onus["items"][0]["sn_changes_count"], 1)
+            self.assertEqual(self.client.get("/api/signals/onus?dn_min=30").get_json()["total"], 0)
+
+            hist = self.client.get("/api/signals/history?olt=OLT-1&onu_iface=gpon-onu_1/1/1:5&days=0").get_json()
+            self.assertEqual(len(hist["points"]), 2)
+            self.assertEqual(len(hist["sn_changes"]), 1)
+            self.assertEqual(hist["sn_changes"][0]["old_sn"], "SN_A")
+            self.assertEqual(hist["sn_changes"][0]["new_sn"], "SN_B")
+            self.assertEqual(hist["sn_changes"][0]["dn_before"], 31.0)
+            self.assertEqual(hist["sn_changes"][0]["dn_after"], 22.0)
+
+            hist_sn = self.client.get("/api/signals/history?sn=SN_A&days=0").get_json()
+            self.assertEqual(len(hist_sn["points"]), 1)
+
+        # Poll endpoint routes through RPC when service owns connections
+        xhr = {"X-Requested-With": "XMLHttpRequest"}
+        with patch.dict(os.environ, {"OLT_CONNECTION_OWNER": "service", "OLT_RPC_TOKEN": "t" * 40}), \
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.signals_poll_now", return_value={"started": True}) as rpc_poll:
+            r = self.client.post("/api/signals/poll", json={"olt": "OLT-1"}, headers=xhr)
+            self.assertEqual(r.status_code, 200)
+            rpc_poll.assert_called_once_with("OLT-1")
+
+        # Non-admin denied (real refresh_session checks DB role for sess["user"])
+        with self.client.session_transaction() as sess:
+            sess["user"] = "op"
+            sess["role"] = "user"
+        with patch("auth.load_users", return_value={"op": {"role": "user"}}), \
+             patch("routes.signals.signal_monitor.trigger_poll") as local_poll:
+            self.assertEqual(self.client.post("/api/signals/poll", json={}, headers=xhr).status_code, 403)
+            self.assertEqual(self.client.post("/api/signals/prune", json={}, headers=xhr).status_code, 403)
+            local_poll.assert_not_called()
+
+    def test_oxidized_sync_updates_vendor_c320_to_c620(self):
+        from routes import oxidized
+        old_settings = {
+            "olts": [{"name": "OLT-SWAP", "host": "192.0.2.50", "vendor": "zte", "aliases": []}],
+            "oxidized": {"auto_update_ip": False, "auto_add_olts": False},
+        }
+        nodes = [{"name": "olt-swap", "ip": "192.0.2.50", "model": "ZTEOLT620"}]
+        saved = {}
+
+        def capture_save(key, val):
+            saved[key] = val
+
+        with patch("routes.oxidized.db_conn"), \
+             patch("db.fetchall", return_value=[{"oxd_name": "olt-swap", "hostname": "OLT-SWAP", "ip": "192.0.2.50"}]), \
+             patch("routes.oxidized.load_settings", return_value=old_settings), \
+             patch("routes.oxidized.save_setting_key", side_effect=capture_save), \
+             patch("routes.oxidized.invalidate_settings_cache"), \
+             patch("routes.oxidized.flask_owns_olt_connections", return_value=True), \
+             patch("connection_manager.cm.reset_olt_pool") as reset_pool:
+            oxidized._sync_olts_from_nodes(nodes, {"ZTEOLT620"}, old_settings)
+
+        self.assertEqual(saved["olts"][0]["vendor"], "zte_c620")
+        reset_pool.assert_called_once_with("192.0.2.50")
+
+    def test_rpc_events_methods_and_template_ids(self):
+        from olt_rpc.events import ALLOWED_EVENTS
+        from olt_rpc.server import ALLOWED_METHODS
+        from olt_connection_service import build_handlers
+        from types import SimpleNamespace
+
+        self.assertIn("signal_monitor_update", ALLOWED_EVENTS)
+        self.assertIn("signal_port_event", ALLOWED_EVENTS)
+        for m in ("signals.configure", "signals.poll_now", "signals.status"):
+            self.assertIn(m, ALLOWED_METHODS)
+        self.assertEqual(set(build_handlers(SimpleNamespace())), set(ALLOWED_METHODS))
+
+        html = (ROOT / "templates" / "index.html").read_text(encoding="utf-8")
+        for el_id in (
+            "sig-badge", "p-signals", "sig-summary", "sig-ports-tbody", "sig-onus-tbody",
+            "sig-olts-tbody", "sig-mon-hist-card", "d-sig-hist-card", "d-sig-hist-body",
+            "cfg-signals", "c-sig-enabled", "c-sig-interval", "c-sig-retention",
+            "c-sig-atten-onu", "c-sig-atten-olt", "c-sig-port-pct", "c-sig-port-min-on",
+            "c-sig-n-onu-prob", "c-sig-n-onu-rec", "c-sig-n-olt-prob", "c-sig-n-olt-rec",
+        ):
+            self.assertIn(f'id="{el_id}"', html)
+
+    def test_settings_api_normalizes_and_validates_signal_monitor(self):
+        from routes.settings import settings_bp
+        app = Flask(__name__)
+        app.secret_key = "test"
+        app.register_blueprint(settings_bp)
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess["user"] = "admin"
+            sess["role"] = "admin"
+        xhr = {"X-Requested-With": "XMLHttpRequest"}
+
+        stored = {}
+
+        def fake_load():
+            return dict(stored)
+
+        def fake_save(d):
+            stored.clear()
+            stored.update(d)
+
+        with patch("routes.settings.load_settings", side_effect=fake_load), \
+             patch("routes.settings.save_settings", side_effect=fake_save), \
+             patch("routes.settings.invalidate_settings_cache"), \
+             patch("db.load_users", return_value={"admin": {"role": "admin"}}), \
+             patch("olt_service.ownership.flask_owns_olt_connections", return_value=True), \
+             patch("routes.settings._apply_local_olt_runtime_settings"), \
+             patch("routes.settings.signal_monitor.configure_from_settings"), \
+             patch("routes.settings.recompute_port_states"):
+            g = client.get("/api/settings")
+            self.assertEqual(g.status_code, 200)
+            self.assertEqual(g.get_json()["signal_monitor"]["interval_min"], 120)
+            self.assertEqual(g.get_json()["signal_monitor"]["retention_days"], 30)
+
+            bad = client.post("/api/settings", json={"signal_monitor": {"interval_min": 30}}, headers=xhr)
+            self.assertEqual(bad.status_code, 400)
+
+            ok = client.post(
+                "/api/settings",
+                json={"signal_monitor": {"enabled": True, "interval_min": 180, "atten_onu_threshold": 29.5}},
+                headers=xhr,
+            )
+            self.assertEqual(ok.status_code, 200)
+            self.assertTrue(stored["signal_monitor"]["enabled"])
+            self.assertEqual(stored["signal_monitor"]["interval_min"], 180)
+            self.assertEqual(stored["signal_monitor"]["atten_onu_threshold"], 29.5)
+            self.assertEqual(stored["signal_monitor"]["retention_days"], 30)
+
+        with patch.dict(os.environ, {"OLT_CONNECTION_OWNER": "service", "OLT_RPC_TOKEN": "t" * 40}), \
+             patch("routes.settings.load_settings", side_effect=fake_load), \
+             patch("routes.settings.save_settings", side_effect=fake_save), \
+             patch("routes.settings.invalidate_settings_cache"), \
+             patch("db.load_users", return_value={"admin": {"role": "admin"}}), \
+             patch("routes.settings.recompute_port_states"), \
+             patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.signals_configure", return_value={"enabled": True}) as sig_rpc:
+            r = client.post(
+                "/api/settings",
+                json={"signal_monitor": {"interval_min": 240}},
+                headers=xhr,
+            )
+            self.assertEqual(r.status_code, 200)
+            sig_rpc.assert_called_once_with()
+
+
+if __name__ == "__main__":
+    unittest.main()

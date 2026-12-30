@@ -390,11 +390,12 @@ def create_app() -> Flask:
     from routes.oxidized   import oxidized_bp
     from routes.incidents  import incidents_bp
     from routes.monitor    import monitor_bp
+    from routes.signals    import signals_bp
     from auth import auth_bp
 
     for bp in (auth_bp, address_bp, esb_bp, bras_bp, diag_bp, reg_bp, copy_bp,
                rogue_bp, mig_bp, settings_bp, pages_bp, api_v1, zabbix_bp,
-               oxidized_bp, incidents_bp, monitor_bp):
+               oxidized_bp, incidents_bp, monitor_bp, signals_bp):
         app.register_blueprint(bp)
 
     # ── One-time background init (safe under gunicorn --preload or not) ──────
@@ -527,6 +528,7 @@ def _stop_background(remaining):
     from incidents import stop_background
     from routes.copy_onu import wait_for_local_copies
     from socket_access import stop_session_watcher
+    from olt_service.signal_monitor import signal_monitor
 
     _stopping.set()
     # Local transfers return a task ID before they finish. cm.shutdown()
@@ -536,7 +538,7 @@ def _stop_background(remaining):
     if not _init_done.wait(1):
         log.warning('Web shutdown: background initialization still pending')
     for stop, timeout in ((stop_session_watcher, 1), (stop_control_subscriber, 1),
-                          (stop_background, 3), (cm.shutdown, 5)):
+                          (stop_background, 3), (signal_monitor.stop, 3), (cm.shutdown, 5)):
         try:
             stop(timeout=timeout)
         except Exception:
@@ -555,11 +557,13 @@ def _do_background_init(cm, load_settings):
         try:
             from db import init_db, migrate_db, ensure_default_users, schema_init_lock
             from incidents import ensure_tables, start_background
+            from olt_service.signal_monitor import ensure_signal_tables, signal_monitor
             with schema_init_lock():
                 init_db()
                 migrate_db()
                 ensure_default_users()
                 ensure_tables()
+                ensure_signal_tables()
             if _stopping.is_set():
                 return
             start_background()
@@ -586,6 +590,7 @@ def _do_background_init(cm, load_settings):
                 )
 
             if flask_owns_olt_connections():
+                signal_monitor.configure_from_settings(s)
                 oxd = s.get('oxidized', {})
                 if oxd.get('auto_sync') and oxd.get('url'):
                     cm.start_oxidized_timer(

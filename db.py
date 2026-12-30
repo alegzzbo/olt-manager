@@ -579,6 +579,8 @@ def init_db() -> None:
                         s = stmt.strip()
                         if s:
                             cur.execute(s)
+                from olt_service.signal_monitor import ensure_signal_tables_on_conn
+                ensure_signal_tables_on_conn(conn, t)
                 conn.commit()
             finally:
                 conn.close()
@@ -586,6 +588,8 @@ def init_db() -> None:
             conn = _connect_sqlite()
             try:
                 conn.executescript(_SCHEMA_SQLITE)
+                from olt_service.signal_monitor import ensure_signal_tables_on_conn
+                ensure_signal_tables_on_conn(conn, t)
                 conn.commit()
             finally:
                 conn.close()

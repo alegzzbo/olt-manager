@@ -528,8 +528,20 @@ def _sync_olts_from_nodes(nodes: list, models: set, settings: dict) -> None:
                         if old_ip in ip_map: del ip_map[old_ip]
                         ip_map[ip] = matched_idx
                         log.info(f'Oxidized auto-sync: {olt["name"]} IP {old_ip} → {ip}')
-                        reset_ips.append(old_ip)
+                        if old_ip and old_ip not in reset_ips:
+                            reset_ips.append(old_ip)
                         changed = True
+                old_vendor = (olt.get('vendor') or '').lower()
+                new_vendor = _vendor_from_oxd_model(node.get('model', ''))
+                if (old_vendor in ('zte', 'zte_c620')
+                        and new_vendor in ('zte', 'zte_c620')
+                        and new_vendor != old_vendor):
+                    olt['vendor'] = new_vendor
+                    log.info(f'Oxidized auto-sync: {olt["name"]} vendor {old_vendor} → {new_vendor}')
+                    cur_ip = olt.get('host', '').strip()
+                    if cur_ip and cur_ip not in reset_ips:
+                        reset_ips.append(cur_ip)
+                    changed = True
             else:
                 if not auto_add_olts or not ip:
                     continue

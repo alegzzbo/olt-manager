@@ -47,6 +47,7 @@
   <div class="ni" onclick="nav('mon',this);monLoad()"><span class="ic">📊</span>Статус OLT<span class="nbadge w h" id="mon-badge">0</span></div>
   <div class="ni" onclick="nav('rogue',this)"><span class="ic">⚠️</span>Unconfigured ONU<span class="nbadge w h" id="rogue-badge">0</span></div>
   <div class="ni" onclick="nav('inc',this);incLoad()"><span class="ic">🚨</span>Аварии<span class="nbadge w h" id="inc-badge">0</span></div>
+  <div class="ni" onclick="nav('signals',this);sigMonLoad()"><span class="ic">📶</span>Сигналы<span class="nbadge w h" id="sig-badge">0</span></div>
   <div class="nsec">Журнал</div>
   <div class="ni" onclick="nav('oxd',this);oxdInit()"><span class="ic">🔄</span>Oxidized</div>
   <div class="ni" onclick="nav('mig',this);auditInit()"><span class="ic">📜</span>Аудит</div>
@@ -242,6 +243,23 @@
             <button class="btn bg bsm bic" style="margin-left:auto" onclick="cpText(diagSigsAll())" title="Копировать">📋</button>
           </div>
           <div id="d-sigs"></div>
+        </div>
+
+        <!-- Signal attenuation history -->
+        <div class="card h" id="d-sig-hist-card">
+          <div class="ct" style="flex-wrap:wrap;gap:6px">📈 История затухания
+            <div style="display:flex;gap:4px;margin-left:auto;align-items:center;flex-wrap:wrap">
+              <button class="btn bg bsm" id="d-sig-hist-d7" onclick="diagSetSigHistDays(7)">7д</button>
+              <button class="btn bp bsm" id="d-sig-hist-d30" onclick="diagSetSigHistDays(30)">30д</button>
+              <button class="btn bg bsm" id="d-sig-hist-d0" onclick="diagSetSigHistDays(0)">Все</button>
+              <select class="fc" id="d-sig-hist-mode" onchange="diagLoadSignalHistory()" style="width:auto;padding:2px 6px;font-size:10.5px">
+                <option value="onu">Порт ONU</option>
+                <option value="sn">По SN</option>
+              </select>
+              <button class="btn bg bsm bic" onclick="diagLoadSignalHistory()" title="Обновить историю">🔄</button>
+            </div>
+          </div>
+          <div id="d-sig-hist-body"></div>
         </div>
 
         <!-- MACs -->
@@ -967,6 +985,114 @@
   </tr></thead><tbody id="mon-bras-tbody"><tr><td colspan="6" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
 </div>
 
+<!-- ═══ SIGNALS (мониторинг затухания) ═══ -->
+<div class="panel" id="p-signals">
+  <div class="sh"><div class="st">Мониторинг затухания GPON</div>
+    <label style="font-size:11px;margin-left:auto" title="Браузерные уведомления о переходе портов в проблемное состояние / восстановлении"><input type="checkbox" id="sig-notify" onchange="sigNotifyToggle(this)"> 🔔 уведомления</label>
+    <button class="btn bw bsm h" id="btn-sig-poll" onclick="sigPollNow()">▶ Опросить сейчас</button>
+    <button class="btn bg bsm" onclick="sigMonLoad()">🔄 Обновить</button>
+  </div>
+  <div id="sig-summary" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:11px"></div>
+  <div class="stabs" id="sig-tabs">
+    <div class="stab act" id="sig-tab-ports" onclick="sigSubTab('ports',this)">Проблемные порты</div>
+    <div class="stab" id="sig-tab-onus" onclick="sigSubTab('onus',this)">Все ONU</div>
+    <div class="stab" id="sig-tab-olts" onclick="sigSubTab('olts',this)">Статус OLT</div>
+  </div>
+
+  <!-- Ports subtab -->
+  <div id="sig-sub-ports" class="sig-sub">
+    <div class="card">
+      <div class="fr" style="align-items:center;gap:8px;flex-wrap:wrap">
+        <select class="fc" id="sig-p-olt" onchange="sigMonPorts()" style="max-width:220px">
+          <option value="">Все OLT</option>
+        </select>
+        <input class="fc" id="sig-p-q" placeholder="Фильтр по порту / OLT" oninput="sigMonPorts()" style="max-width:200px">
+        <select class="fc" id="sig-p-dir" onchange="sigMonPorts()" style="width:auto">
+          <option value="all">Все направления</option>
+          <option value="onu">Затухание ONU (down)</option>
+          <option value="olt">Затухание OLT (up)</option>
+        </select>
+        <label style="font-size:11px"><input type="checkbox" id="sig-p-only-prob" checked onchange="sigMonPorts()"> только проблемные</label>
+        <span id="sig-p-total" style="font-size:11px;color:var(--txt3);margin-left:auto"></span>
+      </div>
+    </div>
+    <div class="card"><div class="tw"><table><thead><tr>
+      <th>OLT</th><th>Порт</th><th>Online / Всего</th>
+      <th>Затухание ONU (down)</th><th>Затухание OLT (up)</th>
+      <th>Статус</th><th>С какого времени</th><th>Действия</th>
+    </tr></thead><tbody id="sig-ports-tbody"><tr><td colspan="8" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
+  </div>
+
+  <!-- ONUs subtab -->
+  <div id="sig-sub-onus" class="sig-sub h">
+    <div class="card">
+      <div class="fr" style="align-items:flex-end;gap:8px;flex-wrap:wrap">
+        <div class="fg" style="max-width:190px"><label class="fl">OLT</label>
+          <select class="fc" id="sig-f-olt" onchange="sigMonOnus(1)"><option value="">Все OLT</option></select></div>
+        <div class="fg" style="max-width:130px"><label class="fl">Порт</label>
+          <input class="fc" id="sig-f-port" placeholder="1/1/1" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
+        <div class="fg" style="min-width:160px;flex:1"><label class="fl">Поиск (ONU / SN / логин / адрес)</label>
+          <input class="fc" id="sig-f-q" placeholder="ZTEG... или логин" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
+        <div class="fg" style="max-width:85px"><label class="fl">ONU от, dB</label>
+          <input class="fc" type="number" step="0.5" id="sig-f-dn-min" placeholder="28" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
+        <div class="fg" style="max-width:85px"><label class="fl">ONU до, dB</label>
+          <input class="fc" type="number" step="0.5" id="sig-f-dn-max" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
+        <div class="fg" style="max-width:85px"><label class="fl">OLT от, dB</label>
+          <input class="fc" type="number" step="0.5" id="sig-f-up-min" placeholder="28" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
+        <div class="fg" style="max-width:85px"><label class="fl">OLT до, dB</label>
+          <input class="fc" type="number" step="0.5" id="sig-f-up-max" onkeydown="if(event.key==='Enter')sigMonOnus(1)"></div>
+        <div class="fg" style="max-width:170px"><label class="fl">Превышение порога</label>
+          <select class="fc" id="sig-f-bad" onchange="sigMonOnus(1)">
+            <option value="all">Все</option>
+            <option value="any">Любое &gt; порога</option>
+            <option value="onu">Затухание ONU &gt; порога</option>
+            <option value="olt">Затухание OLT &gt; порога</option>
+          </select></div>
+        <div class="fg" style="max-width:170px"><label class="fl">Сортировка</label>
+          <select class="fc" id="sig-f-sort" onchange="sigMonOnus(1)">
+            <option value="dn_desc">Затухание ONU ↓</option>
+            <option value="up_desc">Затухание OLT ↓</option>
+            <option value="olt_asc">OLT / порт</option>
+            <option value="updated_desc">Обновлено ↓</option>
+          </select></div>
+      </div>
+      <div class="fr" style="align-items:center;gap:12px;margin-top:8px;flex-wrap:wrap">
+        <label style="font-size:11px"><input type="checkbox" id="sig-f-online" checked onchange="sigMonOnus(1)"> только Online</label>
+        <label style="font-size:11px"><input type="checkbox" id="sig-f-prob" onchange="sigMonOnus(1)"> только проблемные порты</label>
+        <button class="btn bp bsm" onclick="sigMonOnus(1)">🔍 Применить</button>
+        <button class="btn bg bsm" onclick="sigMonResetFilters()">Сброс</button>
+        <span id="sig-o-total" style="font-size:11px;color:var(--txt3);margin-left:auto"></span>
+      </div>
+    </div>
+    <div class="card h" id="sig-mon-hist-card">
+      <div class="ct" style="flex-wrap:wrap;gap:6px">
+        <span>📈 История: <span id="sig-mon-hist-title" style="color:var(--acc)"></span></span>
+        <div style="display:flex;gap:4px;margin-left:auto;align-items:center">
+          <button class="btn bg bsm" id="sig-mon-hist-d7" onclick="sigMonSetHistDays(7)">7д</button>
+          <button class="btn bp bsm" id="sig-mon-hist-d30" onclick="sigMonSetHistDays(30)">30д</button>
+          <button class="btn bg bsm" id="sig-mon-hist-d0" onclick="sigMonSetHistDays(0)">Все</button>
+          <button class="btn bg bsm bic" onclick="hide('sig-mon-hist-card')" title="Закрыть">✕</button>
+        </div>
+      </div>
+      <div id="sig-mon-hist-body"></div>
+    </div>
+    <div class="card"><div class="tw"><table><thead><tr>
+      <th>OLT</th><th>ONU</th><th>SN</th><th>Абонент</th>
+      <th>Затухание ONU</th><th>Затухание OLT</th>
+      <th>Rx ONU / Rx OLT</th><th>Обновлено</th><th></th>
+    </tr></thead><tbody id="sig-onus-tbody"><tr><td colspan="9" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div>
+    <div class="pag" id="sig-onus-pag"></div></div>
+  </div>
+
+  <!-- OLTs subtab -->
+  <div id="sig-sub-olts" class="sig-sub h">
+    <div class="card"><div class="tw"><table><thead><tr>
+      <th>OLT</th><th>Host</th><th>Последний опрос</th><th>Успешно</th>
+      <th>Длительность</th><th>Online / Всего</th><th>Ошибка</th><th></th>
+    </tr></thead><tbody id="sig-olts-tbody"><tr><td colspan="8" style="color:var(--txt3)">Нет данных</td></tr></tbody></table></div></div>
+  </div>
+</div>
+
 <!-- ═══ ROGUE ═══ -->
 <div class="panel" id="p-rogue">
   <div class="sh"><div class="st">Unconfigured ONU</div>
@@ -1166,6 +1292,7 @@
     <div class="stab" onclick="cfgTab('olt',this)">OLT / Алиасы</div>
     <div class="stab" onclick="cfgTab('rogue-c',this)">Unconfigured ONU</div>
     <div class="stab" onclick="cfgTab('pools',this)">Соединения</div>
+    <div class="stab" onclick="cfgTab('signals',this)">Сигналы</div>
     <div class="stab" id="cfg-tab-sessions" onclick="cfgTab('sessions',this)">Сеансы</div>
     <div class="stab" onclick="cfgTab('zabbix',this)">Zabbix</div>
     <div class="stab" onclick="cfgTab('esb',this)">ESB</div>
@@ -1376,6 +1503,79 @@
       <div style="font-size:10px;color:var(--txt3);margin-top:8px">0 = кэширование отключено (параллельные одинаковые запросы всё равно объединяются). Кэш OLT сбрасывается при операциях записи.</div>
     </div>
     <button class="btn bp bsm" style="margin-top:10px" onclick="cfgSave()">💾 Сохранить</button>
+  </div>
+
+  <!-- Signal attenuation monitoring tab -->
+  <div id="cfg-signals" class="cfg-sub h">
+    <div class="card">
+      <div class="ct">Мониторинг затухания GPON (SNMP, без Telnet)</div>
+      <div style="font-size:10.5px;color:var(--txt3);margin-bottom:10px">
+        Считает <b>затухание ONU (down = OLT TX − ONU RX)</b> и <b>затухание OLT (up = ONU TX − OLT RX)</b>.
+        Для C300/C320 используется комбинированный <code>get_many</code> только по Online ONU.
+        Время последней проверки сохраняется по каждому OLT — перезапуск не вызывает повторный опрос.
+        На MariaDB история хранится в дневных партициях (<code>DROP PARTITION</code> мгновенно возвращает место на диск).
+      </div>
+      <div style="margin-bottom:10px">
+        <label class="chk-row"><input type="checkbox" id="c-sig-enabled"> Включить периодический опрос сигналов</label>
+      </div>
+      <div class="fr" style="flex-wrap:wrap">
+        <div class="fg" style="max-width:190px">
+          <label class="fl">Интервал опроса, мин (≥ 60)</label>
+          <input class="fc" type="number" id="c-sig-interval" min="60" max="1440" step="10" value="120">
+        </div>
+        <div class="fg" style="max-width:190px">
+          <label class="fl">Хранить историю, дней</label>
+          <input class="fc" type="number" id="c-sig-retention" min="1" max="365" value="30">
+        </div>
+        <div class="fg" style="max-width:190px">
+          <label class="fl">Deadband записи, dB</label>
+          <input class="fc" type="number" id="c-sig-deadband" min="0" max="5" step="0.1" value="0.5">
+          <div style="font-size:9.5px;color:var(--txt3);margin-top:2px">0 = писать каждый опрос</div>
+        </div>
+        <div class="fg" style="max-width:190px">
+          <label class="fl">Heartbeat, часов</label>
+          <input class="fc" type="number" id="c-sig-heartbeat" min="1" max="168" value="24">
+        </div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:10px">
+      <div class="ct">Пороги проблемных портов</div>
+      <div class="fr" style="flex-wrap:wrap">
+        <div class="fg" style="max-width:195px">
+          <label class="fl">Порог затухания ONU (down), dB</label>
+          <input class="fc" type="number" id="c-sig-atten-onu" min="10" max="50" step="0.5" value="28">
+        </div>
+        <div class="fg" style="max-width:195px">
+          <label class="fl">Порог затухания OLT (up), dB</label>
+          <input class="fc" type="number" id="c-sig-atten-olt" min="10" max="50" step="0.5" value="28">
+        </div>
+        <div class="fg" style="max-width:170px">
+          <label class="fl">% Online ONU (m)</label>
+          <input class="fc" type="number" id="c-sig-port-pct" min="1" max="100" value="30">
+        </div>
+        <div class="fg" style="max-width:170px">
+          <label class="fl">Мин. Online ONU на порту</label>
+          <input class="fc" type="number" id="c-sig-port-min-on" min="1" max="128" value="5">
+        </div>
+        <div class="fg" style="max-width:170px">
+          <label class="fl">Гистерезис закрытия, %</label>
+          <input class="fc" type="number" id="c-sig-port-hyst" min="0" max="50" value="5">
+        </div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:10px">
+      <div class="ct">Уведомления о проблемных портах (Telegram / webhook из настроек аварий)</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px">
+        <label class="chk-row"><input type="checkbox" id="c-sig-n-onu-prob"> Затухание ONU (down) — появление проблемы</label>
+        <label class="chk-row"><input type="checkbox" id="c-sig-n-onu-rec"> Затухание ONU (down) — исправление</label>
+        <label class="chk-row"><input type="checkbox" id="c-sig-n-olt-prob"> Затухание OLT (up) — появление проблемы</label>
+        <label class="chk-row"><input type="checkbox" id="c-sig-n-olt-rec"> Затухание OLT (up) — исправление</label>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+      <button class="btn bp bsm" onclick="cfgSave()">💾 Сохранить</button>
+      <button class="btn bg bsm" onclick="sigPruneNow()">🧹 Очистить старую историю</button>
+    </div>
   </div>
 
   <!-- Zabbix tab -->

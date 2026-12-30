@@ -10,6 +10,7 @@ from collections import deque
 ALLOWED_EVENTS = frozenset({
     "rogue_update", "bad_signal", "copy_progress", "copy_read_progress",
     "incident_update", "incident_new", "incident_closed", "health_update",
+    "signal_monitor_update", "signal_port_event",
 })
 
 

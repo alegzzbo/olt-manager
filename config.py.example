@@ -54,6 +54,22 @@ DEFAULT_SETTINGS = {
     'olt_pool_size':  2,
     'olt_keepalive_reconnect': True,   # reconnect in keepalive on dead connection
     'diag_cache_ttl': {'olt': 15, 'port': 10, 'onu': 5, 'bras': 0},
+    'signal_monitor': {
+        'enabled': False,
+        'interval_min': 120,
+        'retention_days': 30,
+        'deadband_db': 0.5,
+        'heartbeat_hours': 24,
+        'atten_onu_threshold': 28.0,
+        'atten_olt_threshold': 28.0,
+        'port_bad_pct': 30,
+        'port_min_online': 5,
+        'port_recover_hysteresis': 5,
+        'notify_onu_problem': False,
+        'notify_onu_recovered': False,
+        'notify_olt_problem': False,
+        'notify_olt_recovered': False,
+    },
     'api_keys': [],
     'monitor_url': '',          # NMS/NAGTECH URL for MAC deep-link
     # Model → ONU type mapping for sh pon onu uncfg auto-detection

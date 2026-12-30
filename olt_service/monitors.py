@@ -96,10 +96,15 @@ def start_service_monitors(manager, *,
             interval = 300
         manager.start_rogue_timer(interval)
 
+    from olt_service.signal_monitor import normalize_signal_monitor_settings, signal_monitor
+    sig_cfg = normalize_signal_monitor_settings(settings.get("signal_monitor"))
+    signal_monitor.configure_from_settings(settings)
+
     return {
         "enabled": True,
         "health_targets": len(build_olt_health_targets(settings)),
         "bras_health_targets": len(build_bras_health_targets(settings)),
         "uncfg_enabled": rogue_enabled,
         "uncfg_interval": interval if rogue_enabled else None,
+        "signal_monitor_enabled": sig_cfg["enabled"],
     }

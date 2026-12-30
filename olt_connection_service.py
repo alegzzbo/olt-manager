@@ -32,6 +32,7 @@ def reconcile_service_pools(manager: Any, settings: dict) -> dict:
         default_pool_size = 1
 
     desired: dict[str, tuple[str, str, int]] = {}
+    desired_vendors: dict[str, str] = {}
     for item in (settings.get("olts", []) if isinstance(settings, dict) else []):
         if not isinstance(item, dict) or not item.get("host"):
             continue
@@ -40,30 +41,61 @@ def reconcile_service_pools(manager: Any, settings: dict) -> dict:
             continue
         user = str(item.get("username") or global_creds.get("username") or "")
         pw = str(item.get("password") or global_creds.get("password") or "")
+        vendor = str(item.get("vendor") or "zte").lower()
         try:
             psize = max(1, int(item.get("pool_size") or default_pool_size))
         except (TypeError, ValueError):
             psize = default_pool_size
         desired[host] = (user, pw, psize)
+        desired_vendors[host] = vendor
+
+    prev_vendors = getattr(manager, "_olt_vendors", None)
+    if not isinstance(prev_vendors, dict):
+        prev_vendors = {}
+    try:
+        from snmp import forget_platform
+    except Exception:
+        forget_platform = None
 
     pools = getattr(manager, "_olt_pools", {})
     existing_hosts = list(pools.keys()) if isinstance(pools, dict) else []
     reset_hosts, closed_hosts = [], []
     for host in existing_hosts:
         if host in desired:
+            vendor_changed = host in prev_vendors and prev_vendors[host] != desired_vendors[host]
             pool = pools.get(host)
             sessions = getattr(pool, "sessions", None)
-            if isinstance(sessions, list) and sessions:
+            if not vendor_changed and isinstance(sessions, list) and sessions:
                 s0 = sessions[0]
                 cur_user = getattr(s0, "user", None)
                 cur_pw = getattr(s0, "pw", None)
                 if (cur_user, cur_pw, len(sessions)) == desired[host]:
                     continue
+            if forget_platform is not None:
+                try:
+                    forget_platform(host)
+                except Exception:
+                    pass
             manager.reset_olt_pool(host, restore=True)
             reset_hosts.append(host)
         else:
+            if forget_platform is not None:
+                try:
+                    forget_platform(host)
+                except Exception:
+                    pass
             manager.close_pool_sync(host)
             closed_hosts.append(host)
+    for host, vendor in desired_vendors.items():
+        if host in prev_vendors and prev_vendors[host] != vendor and forget_platform is not None:
+            try:
+                forget_platform(host)
+            except Exception:
+                pass
+    try:
+        manager._olt_vendors = desired_vendors
+    except (AttributeError, TypeError):
+        pass
     return {"reset": reset_hosts, "closed": closed_hosts}
 
 
@@ -330,6 +362,28 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         settings = await asyncio.to_thread(_service_settings)
         return await asyncio.to_thread(configure_service_oxidized_timer, manager, settings)
 
+    async def signals_configure(params: dict) -> dict:
+        """Apply current DB optical signal monitor settings in the service process."""
+        from db import invalidate_settings_cache
+        from olt_service.signal_monitor import signal_monitor
+        invalidate_settings_cache()
+        settings = await asyncio.to_thread(_service_settings)
+        return await asyncio.to_thread(signal_monitor.configure_from_settings, settings)
+
+    async def signals_poll_now(params: dict) -> dict:
+        """Trigger immediate optical signal poll for one OLT or all eligible ZTE OLTs."""
+        olt = params.get("olt")
+        if olt is not None:
+            if not isinstance(olt, str) or not olt.strip() or len(olt) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in olt):
+                raise ValueError("valid OLT name is required")
+            olt = olt.strip()
+        from olt_service.signal_monitor import signal_monitor
+        return await asyncio.to_thread(signal_monitor.trigger_poll, olt)
+
+    async def signals_status(params: dict) -> dict:
+        from olt_service.signal_monitor import signal_monitor
+        return await asyncio.to_thread(signal_monitor.status)
+
     async def uncfg_configure(params: dict) -> dict:
         """Apply the current DB rogue-polling settings in the service process."""
         if os.environ.get("OLT_ENABLE_SERVICE_MONITORS") != "1":
@@ -497,6 +551,9 @@ def build_handlers(manager: Any, inventory_state: dict | None = None, operation_
         "uncfg.check": uncfg_check,
         "uncfg.remove": uncfg_remove,
         "oxidized.configure": oxidized_configure,
+        "signals.configure": signals_configure,
+        "signals.poll_now": signals_poll_now,
+        "signals.status": signals_status,
     }
 
 
@@ -587,10 +644,12 @@ async def _run() -> None:
         # worker beside the service-owned ConnectionManager, never in Gunicorn.
         from db import schema_init_lock, load_settings
         from incidents import ensure_tables as ensure_incident_tables, start_background as start_incident_background
+        from olt_service.signal_monitor import ensure_signal_tables, signal_monitor
 
         def _init_inc_tables():
             with schema_init_lock():
                 ensure_incident_tables()
+                ensure_signal_tables()
 
         await asyncio.to_thread(_init_inc_tables)
         await asyncio.to_thread(start_incident_background)
@@ -601,10 +660,11 @@ async def _run() -> None:
         monitor_state = start_service_monitors(cm)
         if monitor_state.get("enabled"):
             log.info(
-                "service OLT monitors enabled: health_targets=%s bras_targets=%s uncfg=%s",
+                "service OLT monitors enabled: health_targets=%s bras_targets=%s uncfg=%s signals=%s",
                 monitor_state["health_targets"],
                 monitor_state.get("bras_health_targets", 0),
-                monitor_state["uncfg_enabled"])
+                monitor_state["uncfg_enabled"],
+                monitor_state.get("signal_monitor_enabled", False))
         from olt_service.ownership import olt_rpc_route_enabled
         if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
             bras_warmup_task = asyncio.create_task(_warmup_bras_startup(cm))
@@ -612,6 +672,11 @@ async def _run() -> None:
                 await asyncio.to_thread(lambda: configure_service_oxidized_timer(cm, load_settings()))
             except Exception as exc:
                 log.warning("Oxidized service timer init failed: %s", exc)
+            if not monitor_state.get("enabled"):
+                try:
+                    await asyncio.to_thread(signal_monitor.configure_from_settings)
+                except Exception as exc:
+                    log.warning("Signal monitor service init failed: %s", exc)
         # Read-only config discovery remains active regardless of monitor mode.
         while not stop.is_set():
             try:
@@ -648,6 +713,11 @@ async def _run() -> None:
                     await asyncio.to_thread(stop_incident_background)
                 except Exception:
                     log.exception("incident worker shutdown failed")
+                try:
+                    from olt_service.signal_monitor import signal_monitor
+                    await asyncio.to_thread(signal_monitor.stop, 5.0)
+                except Exception:
+                    log.exception("signal monitor shutdown failed")
                 if cm is not None:
                     closing = time.monotonic()
                     log.info("Connection shutdown: closing %d OLT pools and %d BRAS clients",

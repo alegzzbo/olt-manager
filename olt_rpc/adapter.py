@@ -357,6 +357,16 @@ class OltReadOnlyRpcAdapter:
     def oxidized_configure(self) -> dict:
         return self._call("oxidized.configure", {})
 
+    def signals_configure(self) -> dict:
+        return self._call("signals.configure", {})
+
+    def signals_poll_now(self, olt: str | None = None) -> dict:
+        params = {"olt": olt} if olt is not None else {}
+        return self._call("signals.poll_now", params, timeout=15.0)
+
+    def signals_status(self) -> dict:
+        return self._call("signals.status", {}, timeout=10.0)
+
     # Delta 4D1: ONU registration is executed only by the service-owned manager.
     # Keep these methods alongside Delta 4D2 diagnostics methods.
     def onu_read_by_sn(self, olt: str, sns: list[str], force_iface: str = "") -> dict:

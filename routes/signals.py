@@ -1,0 +1,494 @@
+"""DB-backed GPON optical attenuation monitoring routes (/api/signals/*)."""
+from __future__ import annotations
+
+import math
+import time
+from flask import Blueprint, jsonify, request
+
+from auth import admin_required, csrf_protected, login_required
+from db import db_conn, fetchall, fetchall_in, fetchone, load_settings
+from olt_service.ownership import olt_rpc_route_enabled
+from olt_service.signal_monitor import (
+    from_x100,
+    normalize_signal_monitor_settings,
+    prune_signal_history,
+    signal_monitor,
+)
+
+signals_bp = Blueprint("signals", __name__)
+
+_ONU_SORTS = {
+    "dn_desc": (
+        "CASE WHEN c.dn_atten_x100 IS NULL THEN 1 ELSE 0 END ASC, "
+        "c.dn_atten_x100 DESC, c.olt ASC, c.onu_iface ASC"
+    ),
+    "up_desc": (
+        "CASE WHEN c.up_atten_x100 IS NULL THEN 1 ELSE 0 END ASC, "
+        "c.up_atten_x100 DESC, c.olt ASC, c.onu_iface ASC"
+    ),
+    "olt_asc": "c.olt ASC, c.port ASC, c.onu_iface ASC",
+    "updated_desc": "c.updated_at DESC, c.olt ASC, c.onu_iface ASC",
+}
+
+
+def _parse_opt_float(raw: str | None) -> float | None:
+    if raw is None:
+        return None
+    s = str(raw).strip().replace(",", ".")
+    if not s:
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(v):
+        return None
+    return v
+
+
+def _parse_int(raw: str | None, default: int, lo: int, hi: int) -> int:
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError, AttributeError):
+        return default
+    return max(lo, min(hi, val))
+
+
+def _norm_port_filter(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    s = s.replace("gpon_olt-", "gpon-olt_").replace("gpon_onu-", "gpon-onu_")
+    return s
+
+
+@signals_bp.get("/api/signals/summary")
+@login_required
+def signals_summary():
+    """Return DB-only monitoring summary, counts, per-OLT status and normalized settings."""
+    cfg = normalize_signal_monitor_settings(load_settings().get("signal_monitor"))
+    onu_thr_x100 = int(round(float(cfg["atten_onu_threshold"]) * 100))
+    olt_thr_x100 = int(round(float(cfg["atten_olt_threshold"]) * 100))
+    now_ts = int(time.time())
+
+    with db_conn() as db:
+        p_row = fetchone(
+            db,
+            "SELECT "
+            "COUNT(*) AS total_ports, "
+            "COALESCE(SUM(CASE WHEN onu_problem=1 OR olt_problem=1 THEN 1 ELSE 0 END), 0) AS problem_ports, "
+            "COALESCE(SUM(CASE WHEN onu_problem=1 THEN 1 ELSE 0 END), 0) AS onu_problem_ports, "
+            "COALESCE(SUM(CASE WHEN olt_problem=1 THEN 1 ELSE 0 END), 0) AS olt_problem_ports "
+            "FROM signal_port_state",
+        ) or {}
+        o_row = fetchone(
+            db,
+            "SELECT "
+            "COUNT(*) AS total_onus, "
+            "COALESCE(SUM(CASE WHEN is_online=1 THEN 1 ELSE 0 END), 0) AS online_onus, "
+            "COALESCE(SUM(CASE WHEN is_online=1 AND dn_atten_x100 > ? THEN 1 ELSE 0 END), 0) AS bad_onu_onus, "
+            "COALESCE(SUM(CASE WHEN is_online=1 AND up_atten_x100 > ? THEN 1 ELSE 0 END), 0) AS bad_olt_onus "
+            "FROM signal_onu_current",
+            (onu_thr_x100, olt_thr_x100),
+        ) or {}
+        olt_rows = fetchall(
+            db,
+            "SELECT olt, host, last_poll_at, last_ok_at, last_duration_ms, "
+            "total_onus, online_onus, last_error "
+            "FROM signal_olt_state ORDER BY olt ASC",
+        )
+
+    last_poll_at = max((int(r.get("last_ok_at") or 0) for r in olt_rows), default=0)
+    interval_sec = int(cfg["interval_min"]) * 60
+    next_poll_at = (last_poll_at + interval_sec) if (cfg["enabled"] and last_poll_at) else 0
+    if next_poll_at and next_poll_at < now_ts:
+        next_poll_at = now_ts
+
+    return jsonify({
+        "config": cfg,
+        "counts": {
+            "total_ports": int(p_row.get("total_ports") or 0),
+            "problem_ports": int(p_row.get("problem_ports") or 0),
+            "onu_problem_ports": int(p_row.get("onu_problem_ports") or 0),
+            "olt_problem_ports": int(p_row.get("olt_problem_ports") or 0),
+            "total_onus": int(o_row.get("total_onus") or 0),
+            "online_onus": int(o_row.get("online_onus") or 0),
+            "bad_onu_onus": int(o_row.get("bad_onu_onus") or 0),
+            "bad_olt_onus": int(o_row.get("bad_olt_onus") or 0),
+        },
+        "last_poll_at": last_poll_at,
+        "next_poll_at": next_poll_at,
+        "olts": olt_rows,
+    })
+
+
+@signals_bp.get("/api/signals/ports")
+@login_required
+def signals_ports():
+    olt = (request.args.get("olt") or "").strip()
+    only_problem = (request.args.get("only_problem") or "1").strip() not in ("0", "false", "no")
+    direction = (request.args.get("dir") or "all").strip().lower()
+    q = (request.args.get("q") or "").strip()
+
+    where: list[str] = []
+    params: list = []
+    if olt:
+        where.append("olt = ?")
+        params.append(olt)
+    if only_problem:
+        if direction == "onu":
+            where.append("onu_problem = 1")
+        elif direction == "olt":
+            where.append("olt_problem = 1")
+        else:
+            where.append("(onu_problem = 1 OR olt_problem = 1)")
+    elif direction == "onu":
+        where.append("bad_onu_count > 0")
+    elif direction == "olt":
+        where.append("bad_olt_count > 0")
+    if q:
+        like = f"%{q}%"
+        where.append("(olt LIKE ? OR port LIKE ?)")
+        params.extend([like, like])
+
+    ws = ("WHERE " + " AND ".join(where)) if where else ""
+    sql = (
+        f"SELECT olt, port, online_count, total_count, bad_onu_count, bad_olt_count, "
+        f"bad_onu_pct, bad_olt_pct, onu_problem, olt_problem, "
+        f"onu_problem_since, olt_problem_since, updated_at "
+        f"FROM signal_port_state {ws} "
+        f"ORDER BY (CASE WHEN onu_problem=1 OR olt_problem=1 THEN 0 ELSE 1 END) ASC, "
+        f"(CASE WHEN bad_onu_pct >= bad_olt_pct THEN bad_onu_pct ELSE bad_olt_pct END) DESC, "
+        f"olt ASC, port ASC"
+    )
+    with db_conn() as db:
+        rows = fetchall(db, sql, params)
+    return jsonify({"ports": rows, "total": len(rows)})
+
+
+@signals_bp.get("/api/signals/onus")
+@login_required
+def signals_onus():
+    cfg = normalize_signal_monitor_settings(load_settings().get("signal_monitor"))
+    onu_thr_x100 = int(round(float(cfg["atten_onu_threshold"]) * 100))
+    olt_thr_x100 = int(round(float(cfg["atten_olt_threshold"]) * 100))
+
+    olt = (request.args.get("olt") or "").strip()
+    port = _norm_port_filter(request.args.get("port") or "")
+    q = (request.args.get("q") or "").strip()
+    online_only = (request.args.get("online_only") or "1").strip() not in ("0", "false", "no")
+    problem_ports_only = (request.args.get("problem_ports_only") or "0").strip() in ("1", "true", "yes")
+    bad_dir = (request.args.get("bad_dir") or "all").strip().lower()
+    dn_min = _parse_opt_float(request.args.get("dn_min"))
+    dn_max = _parse_opt_float(request.args.get("dn_max"))
+    up_min = _parse_opt_float(request.args.get("up_min"))
+    up_max = _parse_opt_float(request.args.get("up_max"))
+    sort_key = (request.args.get("sort") or "dn_desc").strip()
+    order_sql = _ONU_SORTS.get(sort_key, _ONU_SORTS["dn_desc"])
+    page = _parse_int(request.args.get("page"), 1, 1, 100000)
+    per_page = _parse_int(request.args.get("per_page"), 50, 1, 200)
+
+    where: list[str] = []
+    params: list = []
+    if olt:
+        where.append("c.olt = ?")
+        params.append(olt)
+    if port:
+        where.append("c.port LIKE ?")
+        params.append(f"%{port}%")
+    if online_only:
+        where.append("c.is_online = 1")
+    if problem_ports_only:
+        where.append("(p.onu_problem = 1 OR p.olt_problem = 1)")
+    if bad_dir == "onu":
+        where.append("c.dn_atten_x100 > ?")
+        params.append(onu_thr_x100)
+    elif bad_dir == "olt":
+        where.append("c.up_atten_x100 > ?")
+        params.append(olt_thr_x100)
+    elif bad_dir == "any":
+        where.append("(c.dn_atten_x100 > ? OR c.up_atten_x100 > ?)")
+        params.extend([onu_thr_x100, olt_thr_x100])
+    if dn_min is not None:
+        where.append("c.dn_atten_x100 >= ?")
+        params.append(int(round(dn_min * 100)))
+    if dn_max is not None:
+        where.append("c.dn_atten_x100 <= ?")
+        params.append(int(round(dn_max * 100)))
+    if up_min is not None:
+        where.append("c.up_atten_x100 >= ?")
+        params.append(int(round(up_min * 100)))
+    if up_max is not None:
+        where.append("c.up_atten_x100 <= ?")
+        params.append(int(round(up_max * 100)))
+    if q:
+        like = f"%{q}%"
+        where.append("(c.onu_iface LIKE ? OR c.sn LIKE ? OR a.login LIKE ? OR a.address LIKE ?)")
+        params.extend([like, like, like, like])
+
+    joins = (
+        "FROM signal_onu_current c "
+        "LEFT JOIN signal_port_state p ON p.olt = c.olt AND p.port = c.port "
+        "LEFT JOIN address_book a ON a.sn = c.sn AND c.sn <> '' "
+    )
+    ws = ("WHERE " + " AND ".join(where)) if where else ""
+
+    with db_conn() as db:
+        total_row = fetchone(db, f"SELECT COUNT(*) AS n {joins} {ws}", params)
+        total = int((total_row or {}).get("n") or 0)
+        rows = fetchall(
+            db,
+            f"SELECT c.id, c.olt, c.port, c.onu_iface, c.sn, c.is_online, "
+            f"c.dn_atten_x100, c.up_atten_x100, c.onu_rx_x100, c.olt_rx_x100, "
+            f"c.olt_tx_x100, c.onu_tx_x100, c.updated_at, "
+            f"p.onu_problem, p.olt_problem, a.login, a.address "
+            f"{joins} {ws} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+            params + [per_page, (page - 1) * per_page],
+        )
+        sn_counts: dict[int, int] = {}
+        if rows:
+            ids = [int(r["id"]) for r in rows]
+            cnt_rows = fetchall_in(
+                db,
+                "SELECT onu_id, COUNT(*) AS cnt FROM signal_sn_history "
+                "WHERE onu_id IN ({ph}) GROUP BY onu_id",
+                ids,
+            )
+            sn_counts = {int(r["onu_id"]): max(0, int(r["cnt"] or 0) - 1) for r in cnt_rows}
+
+    items = []
+    for r in rows:
+        items.append({
+            "id": int(r["id"]),
+            "olt": r["olt"],
+            "port": r["port"],
+            "onu_iface": r["onu_iface"],
+            "sn": r.get("sn") or "",
+            "is_online": int(r.get("is_online") or 0),
+            "dn_atten": from_x100(r.get("dn_atten_x100")),
+            "up_atten": from_x100(r.get("up_atten_x100")),
+            "onu_rx": from_x100(r.get("onu_rx_x100")),
+            "olt_rx": from_x100(r.get("olt_rx_x100")),
+            "olt_tx": from_x100(r.get("olt_tx_x100")),
+            "onu_tx": from_x100(r.get("onu_tx_x100")),
+            "updated_at": int(r.get("updated_at") or 0),
+            "onu_problem": int(r.get("onu_problem") or 0),
+            "olt_problem": int(r.get("olt_problem") or 0),
+            "login": r.get("login") or "",
+            "address": r.get("address") or "",
+            "sn_changes_count": sn_counts.get(int(r["id"]), 0),
+        })
+
+    return jsonify({
+        "items": items,
+        "total": total,
+        "page": page,
+        "per_page": per_page,
+        "thresholds": {
+            "atten_onu": float(cfg["atten_onu_threshold"]),
+            "atten_olt": float(cfg["atten_olt_threshold"]),
+        },
+    })
+
+
+@signals_bp.get("/api/signals/history")
+@login_required
+def signals_history():
+    cfg = normalize_signal_monitor_settings(load_settings().get("signal_monitor"))
+    olt = (request.args.get("olt") or "").strip()
+    onu_iface = _norm_port_filter(request.args.get("onu_iface") or "")
+    sn_query = (request.args.get("sn") or "").strip().upper()
+    days = _parse_int(request.args.get("days"), 30, 0, 365)
+    cutoff_ts = (int(time.time()) - days * 86400) if days > 0 else 0
+
+    if not ((olt and onu_iface) or sn_query):
+        return jsonify({"error": "Укажите olt и onu_iface либо sn"}), 400
+
+    with db_conn() as db:
+        current = None
+        sn_timeline: list[dict] = []
+        pts_raw: list[dict] = []
+        mode = "onu" if (olt and onu_iface) else "sn"
+
+        if mode == "onu":
+            cur_row = fetchone(
+                db,
+                "SELECT id, olt, port, onu_iface, sn, is_online, "
+                "dn_atten_x100, up_atten_x100, onu_rx_x100, olt_rx_x100, updated_at "
+                "FROM signal_onu_current WHERE olt=? AND onu_iface=?",
+                (olt, onu_iface),
+            )
+            if cur_row:
+                onu_id = int(cur_row["id"])
+                current = {
+                    "id": onu_id,
+                    "olt": cur_row["olt"],
+                    "port": cur_row["port"],
+                    "onu_iface": cur_row["onu_iface"],
+                    "sn": cur_row.get("sn") or "",
+                    "is_online": int(cur_row.get("is_online") or 0),
+                    "dn_atten": from_x100(cur_row.get("dn_atten_x100")),
+                    "up_atten": from_x100(cur_row.get("up_atten_x100")),
+                    "onu_rx": from_x100(cur_row.get("onu_rx_x100")),
+                    "olt_rx": from_x100(cur_row.get("olt_rx_x100")),
+                    "updated_at": int(cur_row.get("updated_at") or 0),
+                }
+                sn_timeline = fetchall(
+                    db,
+                    "SELECT sn, first_seen_at, last_seen_at FROM signal_sn_history "
+                    "WHERE onu_id=? ORDER BY first_seen_at ASC, id ASC",
+                    (onu_id,),
+                )
+                if cutoff_ts:
+                    pts_raw = fetchall(
+                        db,
+                        "SELECT h.ts, COALESCE(s.sn, '') AS sn, h.dn_atten_x100, h.up_atten_x100, "
+                        "h.onu_rx_x100, h.olt_rx_x100 "
+                        "FROM signal_history h "
+                        "LEFT JOIN signal_sn s ON s.id = h.sn_id "
+                        "WHERE h.onu_id=? AND h.ts >= ? ORDER BY h.ts ASC",
+                        (onu_id, cutoff_ts),
+                    )
+                else:
+                    pts_raw = fetchall(
+                        db,
+                        "SELECT h.ts, COALESCE(s.sn, '') AS sn, h.dn_atten_x100, h.up_atten_x100, "
+                        "h.onu_rx_x100, h.olt_rx_x100 "
+                        "FROM signal_history h "
+                        "LEFT JOIN signal_sn s ON s.id = h.sn_id "
+                        "WHERE h.onu_id=? ORDER BY h.ts ASC",
+                        (onu_id,),
+                    )
+        else:
+            sn_row = fetchone(db, "SELECT id, sn FROM signal_sn WHERE sn=?", (sn_query,))
+            cur_row = fetchone(
+                db,
+                "SELECT id, olt, port, onu_iface, sn, is_online, "
+                "dn_atten_x100, up_atten_x100, onu_rx_x100, olt_rx_x100, updated_at "
+                "FROM signal_onu_current WHERE sn=? ORDER BY updated_at DESC LIMIT 1",
+                (sn_query,),
+            )
+            if cur_row:
+                current = {
+                    "id": int(cur_row["id"]),
+                    "olt": cur_row["olt"],
+                    "port": cur_row["port"],
+                    "onu_iface": cur_row["onu_iface"],
+                    "sn": cur_row.get("sn") or "",
+                    "is_online": int(cur_row.get("is_online") or 0),
+                    "dn_atten": from_x100(cur_row.get("dn_atten_x100")),
+                    "up_atten": from_x100(cur_row.get("up_atten_x100")),
+                    "onu_rx": from_x100(cur_row.get("onu_rx_x100")),
+                    "olt_rx": from_x100(cur_row.get("olt_rx_x100")),
+                    "updated_at": int(cur_row.get("updated_at") or 0),
+                }
+            sn_timeline = fetchall(
+                db,
+                "SELECT h.sn, h.first_seen_at, h.last_seen_at, c.olt, c.onu_iface "
+                "FROM signal_sn_history h "
+                "LEFT JOIN signal_onu_current c ON c.id = h.onu_id "
+                "WHERE h.sn=? ORDER BY h.first_seen_at ASC, h.id ASC",
+                (sn_query,),
+            )
+            if sn_row:
+                sn_id = int(sn_row["id"])
+                if cutoff_ts:
+                    pts_raw = fetchall(
+                        db,
+                        "SELECT h.ts, ? AS sn, h.dn_atten_x100, h.up_atten_x100, "
+                        "h.onu_rx_x100, h.olt_rx_x100, c.olt, c.onu_iface "
+                        "FROM signal_history h "
+                        "LEFT JOIN signal_onu_current c ON c.id = h.onu_id "
+                        "WHERE h.sn_id=? AND h.ts >= ? ORDER BY h.ts ASC",
+                        (sn_query, sn_id, cutoff_ts),
+                    )
+                else:
+                    pts_raw = fetchall(
+                        db,
+                        "SELECT h.ts, ? AS sn, h.dn_atten_x100, h.up_atten_x100, "
+                        "h.onu_rx_x100, h.olt_rx_x100, c.olt, c.onu_iface "
+                        "FROM signal_history h "
+                        "LEFT JOIN signal_onu_current c ON c.id = h.onu_id "
+                        "WHERE h.sn_id=? ORDER BY h.ts ASC",
+                        (sn_query, sn_id),
+                    )
+
+    points = []
+    sn_changes = []
+    prev_pt = None
+    for r in pts_raw:
+        pt = {
+            "ts": int(r["ts"]),
+            "sn": r.get("sn") or "",
+            "dn_atten": from_x100(r.get("dn_atten_x100")),
+            "up_atten": from_x100(r.get("up_atten_x100")),
+            "onu_rx": from_x100(r.get("onu_rx_x100")),
+            "olt_rx": from_x100(r.get("olt_rx_x100")),
+        }
+        if mode == "sn":
+            pt["olt"] = r.get("olt") or ""
+            pt["onu_iface"] = r.get("onu_iface") or ""
+        points.append(pt)
+        if mode == "onu" and prev_pt and prev_pt["sn"] and pt["sn"] and prev_pt["sn"] != pt["sn"]:
+            sn_changes.append({
+                "ts": pt["ts"],
+                "old_sn": prev_pt["sn"],
+                "new_sn": pt["sn"],
+                "dn_before": prev_pt["dn_atten"],
+                "dn_after": pt["dn_atten"],
+                "up_before": prev_pt["up_atten"],
+                "up_after": pt["up_atten"],
+            })
+        if pt["sn"]:
+            prev_pt = pt
+
+    return jsonify({
+        "mode": mode,
+        "current": current,
+        "points": points,
+        "sn_changes": sn_changes,
+        "sn_timeline": sn_timeline,
+        "thresholds": {
+            "atten_onu": float(cfg["atten_onu_threshold"]),
+            "atten_olt": float(cfg["atten_olt_threshold"]),
+        },
+        "days": days,
+    })
+
+
+@signals_bp.post("/api/signals/poll")
+@csrf_protected
+@login_required
+@admin_required
+def signals_poll_now():
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"error": "Некорректный JSON"}), 400
+    olt = body.get("olt")
+    if olt is not None:
+        if not isinstance(olt, str) or not olt.strip() or len(olt) > 128 or any(ord(c) < 32 or ord(c) == 127 for c in olt):
+            return jsonify({"error": "Некорректное имя OLT"}), 400
+        olt = olt.strip()
+
+    if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
+        res = OltReadOnlyRpcAdapter(timeout=15.0).signals_poll_now(olt)
+    else:
+        res = signal_monitor.trigger_poll(olt)
+    return jsonify({"ok": True, **res})
+
+
+@signals_bp.post("/api/signals/prune")
+@csrf_protected
+@login_required
+@admin_required
+def signals_prune():
+    body = request.get_json(silent=True) or {}
+    days = None
+    if isinstance(body, dict) and "retention_days" in body:
+        val = body["retention_days"]
+        if type(val) is not int or not (1 <= val <= 365):
+            return jsonify({"error": "retention_days — укажите целое число от 1 до 365"}), 400
+        days = val
+    res = prune_signal_history(days)
+    return jsonify({"ok": True, **res})

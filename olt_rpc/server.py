@@ -46,6 +46,7 @@ ALLOWED_METHODS = frozenset({
     "bras.clear_all", "bras.traffic", "monitor.snapshot", "monitor.reset_olt",
     "monitor.reconcile_pools",
     "uncfg.status", "uncfg.check", "uncfg.remove", "uncfg.configure",
+    "signals.configure", "signals.poll_now", "signals.status",
 })
 
 

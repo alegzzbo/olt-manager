@@ -13,6 +13,14 @@ from olt_service.diag_cache import (
     DIAG_CACHE_TTL_KEYS, DIAG_CACHE_TTL_MAX,
     normalize_diag_cache_ttl, valid_diag_cache_ttl,
 )
+from olt_service.signal_monitor import (
+    SIGNAL_THRESHOLD_KEYS,
+    normalize_signal_monitor_settings,
+    prune_signal_history,
+    recompute_port_states,
+    signal_monitor,
+    validate_signal_monitor_settings,
+)
 
 settings_bp = Blueprint('settings', __name__)
 
@@ -26,6 +34,7 @@ def settings_get():
     s.setdefault('session_timeout_mode', 'idle')
     s.setdefault('session_timeout_min', DEFAULT_SESSION_MINUTES)
     s['diag_cache_ttl'] = normalize_diag_cache_ttl(s.get('diag_cache_ttl'))
+    s['signal_monitor'] = normalize_signal_monitor_settings(s.get('signal_monitor'))
     # Never expose secret key to anyone
     s.pop('_secret_key', None)
     if s.get('incidents'):
@@ -124,6 +133,10 @@ def settings_post():
                 return jsonify(
                     error=f'diag_cache_ttl.{key} — укажите целое число секунд от 0 до {DIAG_CACHE_TTL_MAX}'
                 ), 400
+    if 'signal_monitor' in d:
+        ok, msg = validate_signal_monitor_settings(d['signal_monitor'])
+        if not ok:
+            return jsonify(error=msg), 400
     for reserved in ('_secret_key', '_enc_key', '_enc_key_sha256', 'main', 'db'):
         d.pop(reserved, None)  # never allow client to overwrite internal keys
     with settings_write_lock():
@@ -137,6 +150,12 @@ def settings_post():
             d['diag_cache_ttl'] = merged_ttl
         elif 'diag_cache_ttl' in old:
             d.setdefault('diag_cache_ttl', old['diag_cache_ttl'])
+        if 'signal_monitor' in d:
+            merged_sig = normalize_signal_monitor_settings(old.get('signal_monitor'))
+            merged_sig.update(d['signal_monitor'])
+            d['signal_monitor'] = merged_sig
+        elif 'signal_monitor' in old:
+            d.setdefault('signal_monitor', old['signal_monitor'])
 
         # Preserve original api_keys — client only gets masked versions (key[:8]+'…')
         # so we must not overwrite with masked values
@@ -158,12 +177,28 @@ def settings_post():
         except Exception:
             pass
 
+    old_sig = normalize_signal_monitor_settings(old.get('signal_monitor'))
+    new_sig = normalize_signal_monitor_settings(d.get('signal_monitor'))
+    if any(old_sig.get(k) != new_sig.get(k) for k in SIGNAL_THRESHOLD_KEYS):
+        try:
+            recompute_port_states(new_sig, notify=False)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("signal_monitor port recompute failed")
+    if new_sig['retention_days'] < old_sig['retention_days']:
+        try:
+            prune_signal_history(new_sig['retention_days'])
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("signal_monitor prune failed")
+
     from olt_service.ownership import flask_owns_olt_connections
 
     # OLT pools and rogue polling belong to exactly one process. When the
     # standalone service owns OLT sessions, Flask must not mutate its local CM.
     if flask_owns_olt_connections():
         _apply_local_olt_runtime_settings(old, d)
+        signal_monitor.configure_from_settings(d)
     else:
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
@@ -178,6 +213,8 @@ def settings_post():
                 rpc.bras_connect()
             if old.get("oxidized") != d.get("oxidized"):
                 rpc.oxidized_configure()
+            if old.get("signal_monitor") != d.get("signal_monitor"):
+                rpc.signals_configure()
         except Exception:
             import logging
             logging.getLogger(__name__).exception(
