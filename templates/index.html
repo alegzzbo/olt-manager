@@ -988,9 +988,20 @@
 <!-- ═══ SIGNALS (мониторинг затухания) ═══ -->
 <div class="panel" id="p-signals">
   <div class="sh"><div class="st">Мониторинг затухания GPON</div>
-    <label style="font-size:11px;margin-left:auto" title="Браузерные уведомления о переходе портов в проблемное состояние / восстановлении"><input type="checkbox" id="sig-notify" onchange="sigNotifyToggle(this)"> 🔔 уведомления</label>
+    <button class="btn bg bsm" id="btn-sig-notify" onclick="sigNotifyPanelToggle()" style="margin-left:auto" title="Персональные браузерные уведомления для этого браузера">🔔 Уведомления<span id="sig-notify-cnt"></span></button>
     <button class="btn bw bsm h" id="btn-sig-poll" onclick="sigPollNow()">▶ Опросить сейчас</button>
     <button class="btn bg bsm" onclick="sigMonLoad()">🔄 Обновить</button>
+  </div>
+  <div class="card h" id="sig-notify-panel">
+    <div class="ct">Персональные уведомления (в этом браузере)
+      <button class="btn bg bsm bic" style="margin-left:auto" onclick="hide('sig-notify-panel')" title="Закрыть">✕</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px">
+      <label class="chk-row"><input type="checkbox" id="sig-n-onu-prob" onchange="sigNotifyPrefToggle('onu_problem',this)"> Затухание ONU (down) — появление проблемы</label>
+      <label class="chk-row"><input type="checkbox" id="sig-n-onu-rec" onchange="sigNotifyPrefToggle('onu_recovered',this)"> Затухание ONU (down) — исправление</label>
+      <label class="chk-row"><input type="checkbox" id="sig-n-olt-prob" onchange="sigNotifyPrefToggle('olt_problem',this)"> Затухание OLT (up) — появление проблемы</label>
+      <label class="chk-row"><input type="checkbox" id="sig-n-olt-rec" onchange="sigNotifyPrefToggle('olt_recovered',this)"> Затухание OLT (up) — исправление</label>
+    </div>
   </div>
   <div id="sig-summary" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:11px"></div>
   <div class="stabs" id="sig-tabs">
@@ -1535,6 +1546,7 @@
         <div class="fg" style="max-width:190px">
           <label class="fl">Heartbeat, часов</label>
           <input class="fc" type="number" id="c-sig-heartbeat" min="1" max="168" value="24">
+          <div style="font-size:9.5px;color:var(--txt3);margin-top:2px">Макс. пауза между точками при стабильном сигнале</div>
         </div>
       </div>
     </div>
@@ -1561,15 +1573,6 @@
           <label class="fl">Гистерезис закрытия, %</label>
           <input class="fc" type="number" id="c-sig-port-hyst" min="0" max="50" value="5">
         </div>
-      </div>
-    </div>
-    <div class="card" style="margin-top:10px">
-      <div class="ct">Уведомления о проблемных портах (Telegram / webhook из настроек аварий)</div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px">
-        <label class="chk-row"><input type="checkbox" id="c-sig-n-onu-prob"> Затухание ONU (down) — появление проблемы</label>
-        <label class="chk-row"><input type="checkbox" id="c-sig-n-onu-rec"> Затухание ONU (down) — исправление</label>
-        <label class="chk-row"><input type="checkbox" id="c-sig-n-olt-prob"> Затухание OLT (up) — появление проблемы</label>
-        <label class="chk-row"><input type="checkbox" id="c-sig-n-olt-rec"> Затухание OLT (up) — исправление</label>
       </div>
     </div>
     <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">

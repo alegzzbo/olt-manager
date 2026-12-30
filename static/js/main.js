@@ -436,10 +436,6 @@ function renderCfg() {
   gv2('c-sig-port-pct',   sm.port_bad_pct ?? 30);
   gv2('c-sig-port-min-on',sm.port_min_online ?? 5);
   gv2('c-sig-port-hyst',  sm.port_recover_hysteresis ?? 5);
-  _smChk('c-sig-n-onu-prob', sm.notify_onu_problem);
-  _smChk('c-sig-n-onu-rec',  sm.notify_onu_recovered);
-  _smChk('c-sig-n-olt-prob', sm.notify_olt_problem);
-  _smChk('c-sig-n-olt-rec',  sm.notify_olt_recovered);
   const _kaEl = document.getElementById('c-ka-reconnect');
   if(_kaEl) _kaEl.checked = !!s.olt_keepalive_reconnect;
   // Oxidized
@@ -740,10 +736,6 @@ async function cfgSave() {
         port_bad_pct: pp,
         port_min_online: pm,
         port_recover_hysteresis: ph,
-        notify_onu_problem: !!document.getElementById('c-sig-n-onu-prob')?.checked,
-        notify_onu_recovered: !!document.getElementById('c-sig-n-onu-rec')?.checked,
-        notify_olt_problem: !!document.getElementById('c-sig-n-olt-prob')?.checked,
-        notify_olt_recovered: !!document.getElementById('c-sig-n-olt-rec')?.checked,
       };
     }
   }
@@ -6484,7 +6476,7 @@ async function _notifyNewUncfg(results) {
 }
 
 window.addEventListener('storage', e => {
-  if (e.key === 'notify_uncfg') _syncNotifyChecks();
+  if (e.key === 'notify_uncfg' || e.key === 'notify_signals_prefs') _syncNotifyChecks();
 });
 
 // ════════════════════════════════════
@@ -8223,7 +8215,12 @@ function _syncNotifyChecks() {
   set('rogue-notify', _uncfgNotifyOn() && ok);
   set('inc-notify', _incNotifyOn() && ok);
   set('mon-notify', localStorage.getItem('notify_mon') === 'true' && ok);
-  set('sig-notify', localStorage.getItem('notify_signals') === 'true' && ok);
+  const sigPrefs = _sigNotifyPrefs();
+  set('sig-n-onu-prob', sigPrefs.onu_problem && ok);
+  set('sig-n-onu-rec',  sigPrefs.onu_recovered && ok);
+  set('sig-n-olt-prob', sigPrefs.olt_problem && ok);
+  set('sig-n-olt-rec',  sigPrefs.olt_recovered && ok);
+  _sigUpdateNotifyCount(sigPrefs, ok);
   set('reg-bad-signal-notify', _badSignalNotifyOn() && ok);
 }
 
@@ -8284,30 +8281,80 @@ async function sigBadgeLoad() {
   } catch (e) {}
 }
 
-async function sigNotifyToggle(cb) {
-  if (cb.checked) {
-    if (!(await _bnEnable())) { cb.checked = false; return; }
-    localStorage.setItem('notify_signals', 'true');
-    toast('Уведомления о затухании: включены', 'ok', 2500);
-    _bn('🔔 Уведомления включены', 'Мониторинг затухания GPON', { tag: 'test-signals' });
-  } else {
-    localStorage.setItem('notify_signals', 'false');
-    toast('Уведомления о затухании: выключены', 'ok', 2500);
+const _SIG_NOTIFY_KEYS = ['onu_problem', 'onu_recovered', 'olt_problem', 'olt_recovered'];
+const _sigSeenEvents = new Set();
+
+function _sigNotifyPrefs() {
+  const out = { onu_problem: false, onu_recovered: false, olt_problem: false, olt_recovered: false };
+  try {
+    const raw = localStorage.getItem('notify_signals_prefs');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        for (const k of _SIG_NOTIFY_KEYS) out[k] = !!parsed[k];
+      }
+    }
+  } catch (e) {}
+  return out;
+}
+
+function _sigUpdateNotifyCount(prefs = _sigNotifyPrefs(), ok = _bnOk()) {
+  const el = document.getElementById('sig-notify-cnt');
+  if (!el) return;
+  const n = ok ? _SIG_NOTIFY_KEYS.filter(k => prefs[k]).length : 0;
+  el.textContent = n > 0 ? ` (${n}/4)` : '';
+}
+
+function sigNotifyPanelToggle() {
+  const panel = document.getElementById('sig-notify-panel');
+  if (!panel) return;
+  panel.classList.toggle('h');
+  _syncNotifyChecks();
+}
+
+async function sigNotifyPrefToggle(key, cb) {
+  if (!_SIG_NOTIFY_KEYS.includes(key)) return;
+  const prefs = _sigNotifyPrefs();
+  if (cb.checked && !(await _bnEnable())) {
+    cb.checked = false;
+    _sigUpdateNotifyCount(prefs, false);
+    return;
   }
+  prefs[key] = !!cb.checked;
+  localStorage.setItem('notify_signals_prefs', JSON.stringify(prefs));
+  _sigUpdateNotifyCount(prefs, _bnOk());
+  toast('Уведомления о затухании: ' + (cb.checked ? 'включено' : 'выключено'), 'ok', 2000);
+  if (cb.checked) _bn('🔔 Уведомления включены', 'Мониторинг затухания GPON', { tag: `test-sig-${key}` });
 }
 
 function _sigNotifyEvent(d) {
   if (!d) return;
   if (d.problem_ports !== undefined) _sigUpdateBadge(d.problem_ports);
-  if (localStorage.getItem('notify_signals') !== 'true') return;
+  const key = `${d.direction || ''}_${d.event || ''}`;
+  if (!_SIG_NOTIFY_KEYS.includes(key)) return;
+  const seenKey = d._relay_event_id || `${d.olt || ''}|${d.port || ''}|${key}|${d.ts || ''}`;
+  if (seenKey && _sigSeenEvents.has(seenKey)) return;
+  if (seenKey) {
+    _sigSeenEvents.add(seenKey);
+    if (_sigSeenEvents.size > 200) {
+      const first = _sigSeenEvents.values().next().value;
+      _sigSeenEvents.delete(first);
+    }
+  }
+  const prefs = _sigNotifyPrefs();
+  if (!prefs[key]) return;
   const title = d.event === 'recovered' ? '✅ Порт восстановлен' : '⚠️ Проблемный порт';
-  _bn(title, d.text || `${d.olt || ''} ${d.port || ''}`, {
-    tag: `sig-${d.olt || ''}-${d.port || ''}-${d.direction || ''}`,
-    onclick: () => {
-      const ni = document.querySelector('.ni[onclick*="signals"]');
-      if (ni) { nav('signals', ni); sigMonLoad(); }
-    },
-  });
+  const body = d.text || `${d.olt || ''} ${d.port || ''}`;
+  toast(`${title}: ${body.replace(/\n/g, ' · ')}`, d.event === 'recovered' ? 'ok' : 'warn', 6000);
+  if (_bnOk()) {
+    _bn(title, body, {
+      tag: `sig-${d.olt || ''}-${d.port || ''}-${d.direction || ''}`,
+      onclick: () => {
+        const ni = document.querySelector('.ni[onclick*="signals"]');
+        if (ni) { nav('signals', ni); sigMonLoad(); }
+      },
+    });
+  }
 }
 
 function sigSubTab(id, el) {

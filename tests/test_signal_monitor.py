@@ -500,11 +500,14 @@ class SignalRoutesAndOxidizedVendorTests(unittest.TestCase):
         for el_id in (
             "sig-badge", "p-signals", "sig-summary", "sig-ports-tbody", "sig-onus-tbody",
             "sig-olts-tbody", "sig-mon-hist-card", "d-sig-hist-card", "d-sig-hist-body",
+            "btn-sig-notify", "sig-notify-panel",
+            "sig-n-onu-prob", "sig-n-onu-rec", "sig-n-olt-prob", "sig-n-olt-rec",
             "cfg-signals", "c-sig-enabled", "c-sig-interval", "c-sig-retention",
             "c-sig-atten-onu", "c-sig-atten-olt", "c-sig-port-pct", "c-sig-port-min-on",
-            "c-sig-n-onu-prob", "c-sig-n-onu-rec", "c-sig-n-olt-prob", "c-sig-n-olt-rec",
         ):
             self.assertIn(f'id="{el_id}"', html)
+        for removed_id in ("c-sig-n-onu-prob", "c-sig-n-onu-rec", "c-sig-n-olt-prob", "c-sig-n-olt-rec"):
+            self.assertNotIn(f'id="{removed_id}"', html)
 
     def test_settings_api_normalizes_and_validates_signal_monitor(self):
         from routes.settings import settings_bp
