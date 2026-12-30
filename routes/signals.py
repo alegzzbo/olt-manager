@@ -221,19 +221,28 @@ def signals_onus():
     if up_max is not None:
         where.append("c.up_atten_x100 <= ?")
         params.append(int(round(up_max * 100)))
-    if q:
-        like = f"%{q}%"
-        where.append("(c.onu_iface LIKE ? OR c.sn LIKE ? OR a.login LIKE ? OR a.address LIKE ?)")
-        params.extend([like, like, like, like])
-
     joins = (
         "FROM signal_onu_current c "
         "LEFT JOIN signal_port_state p ON p.olt = c.olt AND p.port = c.port "
-        "LEFT JOIN address_book a ON a.sn = c.sn AND c.sn <> '' "
     )
-    ws = ("WHERE " + " AND ".join(where)) if where else ""
 
     with db_conn() as db:
+        if q:
+            like = f"%{q}%"
+            ab_rows = fetchall(
+                db,
+                "SELECT sn FROM address_book WHERE login LIKE ? OR address LIKE ? LIMIT 500",
+                (like, like),
+            )
+            matched_sns = sorted({str(r["sn"]).strip().upper() for r in ab_rows if r.get("sn")})
+            clauses = ["c.onu_iface LIKE ?", "c.sn LIKE ?"]
+            params.extend([like, like])
+            if matched_sns:
+                clauses.append(f"c.sn IN ({','.join('?' * len(matched_sns))})")
+                params.extend(matched_sns)
+            where.append("(" + " OR ".join(clauses) + ")")
+
+        ws = ("WHERE " + " AND ".join(where)) if where else ""
         total_row = fetchone(db, f"SELECT COUNT(*) AS n {joins} {ws}", params)
         total = int((total_row or {}).get("n") or 0)
         rows = fetchall(
@@ -241,11 +250,12 @@ def signals_onus():
             f"SELECT c.id, c.olt, c.port, c.onu_iface, c.sn, c.is_online, "
             f"c.dn_atten_x100, c.up_atten_x100, c.onu_rx_x100, c.olt_rx_x100, "
             f"c.olt_tx_x100, c.onu_tx_x100, c.updated_at, "
-            f"p.onu_problem, p.olt_problem, a.login, a.address "
+            f"p.onu_problem, p.olt_problem "
             f"{joins} {ws} ORDER BY {order_sql} LIMIT ? OFFSET ?",
             params + [per_page, (page - 1) * per_page],
         )
         sn_counts: dict[int, int] = {}
+        addr_map: dict[str, dict] = {}
         if rows:
             ids = [int(r["id"]) for r in rows]
             cnt_rows = fetchall_in(
@@ -255,15 +265,32 @@ def signals_onus():
                 ids,
             )
             sn_counts = {int(r["onu_id"]): max(0, int(r["cnt"] or 0) - 1) for r in cnt_rows}
+            page_sns = sorted({
+                s for r in rows
+                for s in (str(r.get("sn") or "").strip(), str(r.get("sn") or "").strip().upper())
+                if s
+            })
+            if page_sns:
+                ab_info = fetchall_in(
+                    db,
+                    "SELECT sn, login, address FROM address_book WHERE sn IN ({ph})",
+                    page_sns,
+                )
+                for ar in ab_info:
+                    key = str(ar.get("sn") or "").strip().upper()
+                    if key:
+                        addr_map[key] = ar
 
     items = []
     for r in rows:
+        sn_val = r.get("sn") or ""
+        ab = addr_map.get(sn_val.strip().upper()) or {}
         items.append({
             "id": int(r["id"]),
             "olt": r["olt"],
             "port": r["port"],
             "onu_iface": r["onu_iface"],
-            "sn": r.get("sn") or "",
+            "sn": sn_val,
             "is_online": int(r.get("is_online") or 0),
             "dn_atten": from_x100(r.get("dn_atten_x100")),
             "up_atten": from_x100(r.get("up_atten_x100")),
@@ -274,8 +301,8 @@ def signals_onus():
             "updated_at": int(r.get("updated_at") or 0),
             "onu_problem": int(r.get("onu_problem") or 0),
             "olt_problem": int(r.get("olt_problem") or 0),
-            "login": r.get("login") or "",
-            "address": r.get("address") or "",
+            "login": ab.get("login") or "",
+            "address": ab.get("address") or "",
             "sn_changes_count": sn_counts.get(int(r["id"]), 0),
         })
 

@@ -8444,7 +8444,7 @@ async function sigMonPorts() {
         <td>${E(p.online_count)} / ${E(p.total_count)}</td>
         <td style="${onuProb ? 'color:var(--err);font-weight:600' : ''}">${E(p.bad_onu_count)} (${Number(p.bad_onu_pct || 0).toFixed(1)}%)</td>
         <td style="${oltProb ? 'color:var(--warn);font-weight:600' : ''}">${E(p.bad_olt_count)} (${Number(p.bad_olt_pct || 0).toFixed(1)}%)</td>
-        <td style="display:flex;gap:4px;flex-wrap:wrap">${tags.join('')}</td>
+        <td><div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${tags.join('')}</div></td>
         <td class="mono" style="font-size:10.5px">${Number.isFinite(since) ? _sigFmtTs(since) : '—'}</td>
         <td style="white-space:nowrap">
           <button class="btn bg bsm" onclick="sigOpenPortOnus('${EA(p.olt)}','${EA(p.port)}')" title="Показать ONU порта">ONU</button>
@@ -8462,6 +8462,7 @@ function sigOpenPortOnus(olt, port) {
   gv2('sig-f-port', port);
   const prob = document.getElementById('sig-f-prob');
   if (prob) prob.checked = false;
+  _sigMonState.page = 1;
   sigSubTab('onus', document.getElementById('sig-tab-onus'));
 }
 

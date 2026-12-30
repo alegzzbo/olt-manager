@@ -431,6 +431,21 @@ class SignalRoutesAndOxidizedVendorTests(unittest.TestCase):
             self.assertEqual(onus["items"][0]["sn_changes_count"], 1)
             self.assertEqual(self.client.get("/api/signals/onus?dn_min=30").get_json()["total"], 0)
 
+            # Subscriber lookup & search via address_book works without SQL JOIN (avoids MariaDB collation mismatch)
+            with db_mod.db_conn() as conn:
+                db_mod.execute(
+                    conn,
+                    "INSERT INTO address_book (sn, login, address, updated_at) VALUES (?,?,?,?)",
+                    ("SN_B", "user123", "Lenina 10", "2026-12-30 00:00:00"),
+                )
+            onus_q = self.client.get("/api/signals/onus?port=gpon-olt_1/1/1&q=user123").get_json()
+            self.assertEqual(onus_q["total"], 1)
+            self.assertEqual(onus_q["items"][0]["login"], "user123")
+            self.assertEqual(onus_q["items"][0]["address"], "Lenina 10")
+            onus_addr = self.client.get("/api/signals/onus?q=Lenina").get_json()
+            self.assertEqual(onus_addr["total"], 1)
+            self.assertNotIn("JOIN address_book", (ROOT / "routes" / "signals.py").read_text(encoding="utf-8"))
+
             hist = self.client.get("/api/signals/history?olt=OLT-1&onu_iface=gpon-onu_1/1/1:5&days=0").get_json()
             self.assertEqual(len(hist["points"]), 2)
             self.assertEqual(len(hist["sn_changes"]), 1)
