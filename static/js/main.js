@@ -8394,8 +8394,8 @@ async function sigMonLoad() {
         chip('Последний опрос', _sigFmtTs(d.last_poll_at)),
         d.config?.enabled && d.next_poll_at ? chip('Следующий', _sigFmtTs(d.next_poll_at)) : '',
         chip('Проблемные порты', `${c.problem_ports || 0} / ${c.total_ports || 0}`, (c.problem_ports || 0) > 0 ? 'berr2' : ''),
-        chip('ONU (down) портов', c.onu_problem_ports || 0, (c.onu_problem_ports || 0) > 0 ? 'bwarn2' : ''),
-        chip('OLT (up) портов', c.olt_problem_ports || 0, (c.olt_problem_ports || 0) > 0 ? 'bwarn2' : ''),
+        chip('ONU Rx портов', c.onu_problem_ports || 0, (c.onu_problem_ports || 0) > 0 ? 'bwarn2' : ''),
+        chip('OLT Rx портов', c.olt_problem_ports || 0, (c.olt_problem_ports || 0) > 0 ? 'bwarn2' : ''),
         chip('Online ONU', `${c.online_onus || 0} / ${c.total_onus || 0}`),
         chip(`ONU > ${d.config?.atten_onu_threshold ?? 28} dB`, c.bad_onu_onus || 0),
         chip(`OLT > ${d.config?.atten_olt_threshold ?? 28} dB`, c.bad_olt_onus || 0),
@@ -8431,8 +8431,8 @@ async function sigMonPorts() {
       const onuProb = !!Number(p.onu_problem);
       const oltProb = !!Number(p.olt_problem);
       const tags = [];
-      if (onuProb) tags.push('<span class="badge berr2">ONU down</span>');
-      if (oltProb) tags.push('<span class="badge bwarn2">OLT up</span>');
+      if (onuProb) tags.push('<span class="badge berr2">ONU Rx</span>');
+      if (oltProb) tags.push('<span class="badge bwarn2">OLT Rx</span>');
       if (!tags.length) tags.push('<span class="badge bok2">OK</span>');
       const since = Math.min(
         ...([onuProb ? Number(p.onu_problem_since) : 0, oltProb ? Number(p.olt_problem_since) : 0].filter(Boolean)),
@@ -8746,7 +8746,7 @@ function renderSignalHistoryChart(containerId, data) {
       + `<text x="${x}" y="${padT - 4}" text-anchor="middle" fill="var(--err)" font-size="9">SN</text>`;
   }).join('');
 
-  // Two polylines: ONU down attenuation & OLT up attenuation
+  // Two polylines: ONU Rx attenuation & OLT Rx attenuation
   const buildPath = field => {
     const segs = [];
     for (const p of pts) {
@@ -8761,7 +8761,7 @@ function renderSignalHistoryChart(containerId, data) {
   // Interactive points
   const dots = [];
   for (const p of pts) {
-    const tip = `${_sigFmtTs(p.ts)}\nONU (down): ${_sigFmtDb(p.dn_atten)}\nOLT (up): ${_sigFmtDb(p.up_atten)}\nRx ONU: ${_sigFmtDb(p.onu_rx, 'dBm')} | Rx OLT: ${_sigFmtDb(p.olt_rx, 'dBm')}\nSN: ${p.sn || '—'}`;
+    const tip = `${_sigFmtTs(p.ts)}\nONU Rx: ${_sigFmtDb(p.dn_atten)}\nOLT Rx: ${_sigFmtDb(p.up_atten)}\nRx ONU: ${_sigFmtDb(p.onu_rx, 'dBm')} | Rx OLT: ${_sigFmtDb(p.olt_rx, 'dBm')}\nSN: ${p.sn || '—'}`;
     if (p.dn_atten !== null && p.dn_atten !== undefined) {
       dots.push(`<circle cx="${xOf(p.ts).toFixed(1)}" cy="${yOf(p.dn_atten).toFixed(1)}" r="2.8" fill="var(--acc)"><title>${E(tip)}</title></circle>`);
     }
@@ -8771,8 +8771,8 @@ function renderSignalHistoryChart(containerId, data) {
   }
 
   const legend = `<div style="display:flex;gap:14px;flex-wrap:wrap;font-size:10.5px;color:var(--txt2);margin-bottom:6px;align-items:center">
-    <span><span style="display:inline-block;width:14px;height:2px;background:var(--acc);vertical-align:middle;margin-right:4px"></span>Затухание ONU (down, порог ${E(thrOnu)} dB)</span>
-    <span><span style="display:inline-block;width:14px;height:2px;background:var(--warn);vertical-align:middle;margin-right:4px"></span>Затухание OLT (up, порог ${E(thrOlt)} dB)</span>
+    <span><span style="display:inline-block;width:14px;height:2px;background:var(--acc);vertical-align:middle;margin-right:4px"></span>Затухание ONU Rx (порог ${E(thrOnu)} dB)</span>
+    <span><span style="display:inline-block;width:14px;height:2px;background:var(--warn);vertical-align:middle;margin-right:4px"></span>Затухание OLT Rx (порог ${E(thrOlt)} dB)</span>
     ${changes.length ? `<span style="color:var(--err)">┆ Смена SN: ${changes.length}</span>` : ''}
     <span style="margin-left:auto;color:var(--txt3)">точек: ${pts.length}</span>
   </div>`;

@@ -997,10 +997,10 @@
       <button class="btn bg bsm bic" style="margin-left:auto" onclick="hide('sig-notify-panel')" title="Закрыть">✕</button>
     </div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:8px">
-      <label class="chk-row"><input type="checkbox" id="sig-n-onu-prob" onchange="sigNotifyPrefToggle('onu_problem',this)"> Затухание ONU (down) — появление проблемы</label>
-      <label class="chk-row"><input type="checkbox" id="sig-n-onu-rec" onchange="sigNotifyPrefToggle('onu_recovered',this)"> Затухание ONU (down) — исправление</label>
-      <label class="chk-row"><input type="checkbox" id="sig-n-olt-prob" onchange="sigNotifyPrefToggle('olt_problem',this)"> Затухание OLT (up) — появление проблемы</label>
-      <label class="chk-row"><input type="checkbox" id="sig-n-olt-rec" onchange="sigNotifyPrefToggle('olt_recovered',this)"> Затухание OLT (up) — исправление</label>
+      <label class="chk-row"><input type="checkbox" id="sig-n-onu-prob" onchange="sigNotifyPrefToggle('onu_problem',this)"> Затухание ONU Rx — появление проблемы</label>
+      <label class="chk-row"><input type="checkbox" id="sig-n-onu-rec" onchange="sigNotifyPrefToggle('onu_recovered',this)"> Затухание ONU Rx — исправление</label>
+      <label class="chk-row"><input type="checkbox" id="sig-n-olt-prob" onchange="sigNotifyPrefToggle('olt_problem',this)"> Затухание OLT Rx — появление проблемы</label>
+      <label class="chk-row"><input type="checkbox" id="sig-n-olt-rec" onchange="sigNotifyPrefToggle('olt_recovered',this)"> Затухание OLT Rx — исправление</label>
     </div>
   </div>
   <div id="sig-summary" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:11px"></div>
@@ -1020,8 +1020,8 @@
         <input class="fc" id="sig-p-q" placeholder="Фильтр по порту / OLT" oninput="sigMonPorts()" style="max-width:200px">
         <select class="fc" id="sig-p-dir" onchange="sigMonPorts()" style="width:auto">
           <option value="all">Все направления</option>
-          <option value="onu">Затухание ONU (down)</option>
-          <option value="olt">Затухание OLT (up)</option>
+          <option value="onu">Затухание ONU Rx</option>
+          <option value="olt">Затухание OLT Rx</option>
         </select>
         <label style="font-size:11px"><input type="checkbox" id="sig-p-only-prob" checked onchange="sigMonPorts()"> только проблемные</label>
         <span id="sig-p-total" style="font-size:11px;color:var(--txt3);margin-left:auto"></span>
@@ -1029,8 +1029,8 @@
     </div>
     <div class="card"><div class="tw"><table><thead><tr>
       <th>OLT</th><th>Порт</th><th>Online / Всего</th>
-      <th>Затухание ONU (down)</th><th>Затухание OLT (up)</th>
-      <th title="Какое направление превысило порог m% Online ONU: ONU down (OLT TX − ONU RX) и/или OLT up (ONU TX − OLT RX); OK — в норме">Статус порта</th><th>С какого времени</th><th>Действия</th>
+      <th>Затухание ONU Rx</th><th>Затухание OLT Rx</th>
+      <th title="Какое направление превысило порог m% Online ONU: ONU Rx (OLT TX − ONU RX) и/или OLT Rx (ONU TX − OLT RX); OK — в норме">Статус порта</th><th>С какого времени</th><th>Действия</th>
     </tr></thead><tbody id="sig-ports-tbody"><tr><td colspan="8" style="color:var(--txt3)">Загрузка…</td></tr></tbody></table></div></div>
   </div>
 
@@ -1521,7 +1521,7 @@
     <div class="card">
       <div class="ct">Мониторинг затухания GPON (SNMP, без Telnet)</div>
       <div style="font-size:10.5px;color:var(--txt3);margin-bottom:10px">
-        Считает <b>затухание ONU (down = OLT TX − ONU RX)</b> и <b>затухание OLT (up = ONU TX − OLT RX)</b>.
+        Считает <b>затухание ONU Rx (OLT TX − ONU RX)</b> и <b>затухание OLT Rx (ONU TX − OLT RX)</b>.
         Для C300/C320 используется комбинированный <code>get_many</code> только по Online ONU.
         Время последней проверки сохраняется по каждому OLT — перезапуск не вызывает повторный опрос.
         На MariaDB история хранится в дневных партициях (<code>DROP PARTITION</code> мгновенно возвращает место на диск).
@@ -1554,11 +1554,11 @@
       <div class="ct">Пороги проблемных портов</div>
       <div class="fr" style="flex-wrap:wrap">
         <div class="fg" style="max-width:195px">
-          <label class="fl">Порог затухания ONU (down), dB</label>
+          <label class="fl">Порог затухания ONU Rx, dB</label>
           <input class="fc" type="number" id="c-sig-atten-onu" min="10" max="50" step="0.5" value="28">
         </div>
         <div class="fg" style="max-width:195px">
-          <label class="fl">Порог затухания OLT (up), dB</label>
+          <label class="fl">Порог затухания OLT Rx, dB</label>
           <input class="fc" type="number" id="c-sig-atten-olt" min="10" max="50" step="0.5" value="28">
         </div>
         <div class="fg" style="max-width:170px">

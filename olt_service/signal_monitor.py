@@ -1000,7 +1000,7 @@ def _evaluate_olt_ports(
 
 def _format_transition_text(tr: dict[str, Any]) -> str:
     is_onu = tr["direction"] == "onu"
-    dir_label = "Затухание ONU (down)" if is_onu else "Затухание OLT (up)"
+    dir_label = "Затухание ONU Rx" if is_onu else "Затухание OLT Rx"
     if tr["event"] == "problem":
         return (
             f"⚠️ Проблемный порт [{dir_label}]: {tr['olt']} {tr['port']}\n"
