@@ -8429,8 +8429,8 @@ async function sigMonLoad() {
         chip('Последний опрос', _sigFmtTs(d.last_poll_at)),
         d.config?.enabled && d.next_poll_at ? chip('Следующий', _sigFmtTs(d.next_poll_at)) : '',
         chip('Проблемные порты', `${c.problem_ports || 0} / ${c.total_ports || 0}`, (c.problem_ports || 0) > 0 ? 'berr2' : ''),
-        chip('ONU Rx портов', c.onu_problem_ports || 0, (c.onu_problem_ports || 0) > 0 ? 'bwarn2' : ''),
-        chip('OLT Rx портов', c.olt_problem_ports || 0, (c.olt_problem_ports || 0) > 0 ? 'bwarn2' : ''),
+        chip('ONU Rx портов', c.onu_problem_ports || 0, (c.onu_problem_ports || 0) > 0 ? 'berr2' : ''),
+        chip('OLT Rx портов', c.olt_problem_ports || 0, (c.olt_problem_ports || 0) > 0 ? 'berr2' : ''),
         chip('Online ONU', `${c.online_onus || 0} / ${c.total_onus || 0}`),
         chip(`ONU > ${d.config?.atten_onu_threshold ?? 28} dB`, c.bad_onu_onus || 0),
         chip(`OLT > ${d.config?.atten_olt_threshold ?? 28} dB`, c.bad_olt_onus || 0),
@@ -8528,7 +8528,7 @@ function sigMonRenderPorts() {
     const oltProb = !!Number(p.olt_problem);
     const tags = [];
     if (onuProb) tags.push('<span class="badge berr2">ONU Rx</span>');
-    if (oltProb) tags.push('<span class="badge bwarn2">OLT Rx</span>');
+    if (oltProb) tags.push('<span class="badge berr2">OLT Rx</span>');
     if (!tags.length) tags.push('<span class="badge bok2">OK</span>');
     const since = _sigPortSince(p);
     return `<tr>
@@ -8536,7 +8536,7 @@ function sigMonRenderPorts() {
       <td class="mono">${E(p.port)}</td>
       <td>${E(p.online_count)} / ${E(p.total_count)}</td>
       <td style="${onuProb ? 'color:var(--err);font-weight:600' : ''}">${E(p.bad_onu_count)} (${Number(p.bad_onu_pct || 0).toFixed(1)}%)</td>
-      <td style="${oltProb ? 'color:var(--warn);font-weight:600' : ''}">${E(p.bad_olt_count)} (${Number(p.bad_olt_pct || 0).toFixed(1)}%)</td>
+      <td style="${oltProb ? 'color:var(--err);font-weight:600' : ''}">${E(p.bad_olt_count)} (${Number(p.bad_olt_pct || 0).toFixed(1)}%)</td>
       <td><div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${tags.join('')}</div></td>
       <td class="mono" style="font-size:10.5px">${since ? _sigFmtTs(since) : '—'}</td>
       <td style="white-space:nowrap">
@@ -8651,7 +8651,7 @@ async function sigMonOnus(page = 1) {
         <td class="mono" style="font-size:10.5px">${E(r.sn || '—')}${snBadge}</td>
         <td style="font-size:10.5px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${E(sub)}">${E(sub || '—')}</td>
         <td class="mono" style="${dnBad ? 'color:var(--err);font-weight:600' : ''}">${_sigFmtDb(r.dn_atten)}</td>
-        <td class="mono" style="${upBad ? 'color:var(--warn);font-weight:600' : ''}">${_sigFmtDb(r.up_atten)}</td>
+        <td class="mono" style="${upBad ? 'color:var(--err);font-weight:600' : ''}">${_sigFmtDb(r.up_atten)}</td>
         <td class="mono" style="font-size:10.5px">${_sigFmtDb(r.onu_rx, 'dBm')} / ${_sigFmtDb(r.olt_rx, 'dBm')}</td>
         <td class="mono" style="font-size:10px">${_sigFmtTs(r.updated_at)}</td>
         <td style="white-space:nowrap">
