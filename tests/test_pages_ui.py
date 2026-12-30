@@ -101,6 +101,7 @@ class ThemeSupportTests(unittest.TestCase):
         self.assertIsNotNone(light_match, 'LIGHT_THEMES array must exist in main.js')
         js_light_themes = re.findall(r"'([^']+)'", light_match.group(1))
         self.assertIn('paper', js_light_themes)
+        self.assertNotIn('graphite', js_light_themes)
 
         css_path = os.path.join(_ROOT, 'static', 'css', 'style.css')
         with open(css_path, encoding='utf-8') as f:
@@ -113,6 +114,9 @@ class ThemeSupportTests(unittest.TestCase):
         paper_block = re.search(r'\[data-theme="paper"\]\{([^}]+)\}', css)
         self.assertIsNotNone(paper_block, '[data-theme="paper"] block must exist')
         self.assertIn('color-scheme:light', paper_block.group(1))
+        graphite_block = re.search(r'\[data-theme="graphite"\]\{([^}]+)\}', css)
+        self.assertIsNotNone(graphite_block, '[data-theme="graphite"] block must exist')
+        self.assertIn('color-scheme:dark', graphite_block.group(1))
 
     def test_auth_prefs_accepts_paper_theme_and_rejects_unknown(self):
         app = Flask(__name__)
