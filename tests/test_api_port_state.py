@@ -18,6 +18,7 @@ if 'config' not in sys.modules:
         sys.modules['config'] = _mod
 
 from flask import Flask
+from olt_service.diag_cache import diag_cache
 from routes.api_v1 import api_v1
 import routes.diag  # noqa: F401
 
@@ -41,6 +42,8 @@ gpon-onu_1/2/9:2 ZTE-F660  sn      SN:ZTEGC1007AB2    ready
 
 class PortStateRegressionTests(unittest.TestCase):
     def setUp(self):
+        diag_cache.clear()
+        self.addCleanup(diag_cache.clear)
         app = Flask(__name__)
         app.secret_key = 'test'
         app.register_blueprint(api_v1)
@@ -111,6 +114,7 @@ class PortStateRegressionTests(unittest.TestCase):
         self.assertEqual(response.json['data']['states'][0]['onu_addr'], 'gpon-onu_1/2/9:1')
 
         # When SNMP SN lookup returns empty, Telnet fallback must still query baseinfo
+        diag_cache.clear()
         self.cfg['community'] = 'public'
         with (
             patch('snmp_first.port_states', return_value=None),
@@ -128,6 +132,7 @@ class PortStateRegressionTests(unittest.TestCase):
             'OnuIndex   Admin State  OMCC State  Phase State  Channel\n---\nONU Number: 0/0\n',
         ]
         for raw in empty_outputs:
+            diag_cache.clear()
             with patch('olt_driver.olt_run', return_value=[raw]) as run_mock:
                 response = self.client.get('/api/v1/port/OLT_Test/state?port=gpon-olt_1/2/9', headers=self.headers)
             self.assertEqual(response.status_code, 200)
@@ -145,6 +150,7 @@ class PortStateRegressionTests(unittest.TestCase):
             'OnuIndex   Admin State  OMCC State  Phase State  Channel\n---\n1/2/9:1 broken_row\n',
         ]
         for raw in bad_outputs:
+            diag_cache.clear()
             with patch('olt_driver.olt_run', return_value=[raw]):
                 response = self.client.get('/api/v1/port/OLT_Test/state?port=gpon-olt_1/2/9', headers=self.headers)
             self.assertEqual(response.status_code, 502)

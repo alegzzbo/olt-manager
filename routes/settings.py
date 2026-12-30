@@ -9,6 +9,10 @@ except ImportError:
     def safe_error(e): return str(e)
 from db import (load_settings, save_settings, invalidate_settings_cache,
                 settings_write_lock, db_conn, fetchall, test_db_connection)
+from olt_service.diag_cache import (
+    DIAG_CACHE_TTL_KEYS, DIAG_CACHE_TTL_MAX,
+    normalize_diag_cache_ttl, valid_diag_cache_ttl,
+)
 
 settings_bp = Blueprint('settings', __name__)
 
@@ -21,6 +25,7 @@ def settings_get():
     s = load_settings()  # load_settings() already returns an isolated deep copy
     s.setdefault('session_timeout_mode', 'idle')
     s.setdefault('session_timeout_min', DEFAULT_SESSION_MINUTES)
+    s['diag_cache_ttl'] = normalize_diag_cache_ttl(s.get('diag_cache_ttl'))
     # Never expose secret key to anyone
     s.pop('_secret_key', None)
     if s.get('incidents'):
@@ -108,6 +113,17 @@ def settings_post():
         for key in STOP_WINDOW_KEYS:
             if key in inc and not valid_stop_minutes(inc[key]):
                 return jsonify(error=f'{key} — укажите целое число минут от 0 до {MAX_STOP_MINUTES}'), 400
+    if 'diag_cache_ttl' in d:
+        ttl_cfg = d['diag_cache_ttl']
+        if not isinstance(ttl_cfg, dict):
+            return jsonify(error='Некорректные настройки TTL кэша диагностики'), 400
+        for key, value in ttl_cfg.items():
+            if key not in DIAG_CACHE_TTL_KEYS:
+                return jsonify(error=f'Неизвестный параметр diag_cache_ttl.{key}'), 400
+            if not valid_diag_cache_ttl(value):
+                return jsonify(
+                    error=f'diag_cache_ttl.{key} — укажите целое число секунд от 0 до {DIAG_CACHE_TTL_MAX}'
+                ), 400
     for reserved in ('_secret_key', '_enc_key', '_enc_key_sha256', 'main', 'db'):
         d.pop(reserved, None)  # never allow client to overwrite internal keys
     with settings_write_lock():
@@ -115,6 +131,12 @@ def settings_post():
         for key in ('session_timeout_mode', 'session_timeout_min'):
             if key in old:
                 d.setdefault(key, old[key])
+        if 'diag_cache_ttl' in d:
+            merged_ttl = normalize_diag_cache_ttl(old.get('diag_cache_ttl'))
+            merged_ttl.update(d['diag_cache_ttl'])
+            d['diag_cache_ttl'] = merged_ttl
+        elif 'diag_cache_ttl' in old:
+            d.setdefault('diag_cache_ttl', old['diag_cache_ttl'])
 
         # Preserve original api_keys — client only gets masked versions (key[:8]+'…')
         # so we must not overwrite with masked values

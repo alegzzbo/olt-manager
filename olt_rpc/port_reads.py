@@ -5,6 +5,17 @@ import asyncio
 import re
 from typing import Any
 
+from olt_service.diag_cache import (
+    diag_cache,
+    host_key,
+    is_host_available,
+    port_admin_all_key,
+    port_admin_key,
+    port_states_key,
+    reuse_port_admin_from_olt,
+    reuse_port_states_from_olt,
+)
+
 _OLT_RE = re.compile(r"^[^;|\x00-\x1f\x7f-\x9f]{1,128}$")
 _PORT_RE = re.compile(r"^gpon-olt_\d+/\d+/\d+$")
 
@@ -32,42 +43,57 @@ def _port_state_sync(olt_name: str, olt_port: str) -> dict:
     from parsers import parse_onu_state
 
     cfg = get_olt_config(olt_name)
-    states = snmp_first.port_states(cfg, olt_port)
-    if states is not None:
-        return {"states": states, "source": "snmp"}
+    reused = reuse_port_states_from_olt(cfg, olt_port, olt_name)
+    if reused is not None:
+        return {"states": reused, "source": "olt_cache"}
+    host = host_key(cfg, olt_name)[0]
 
-    outputs = olt_run(
-        olt_name, [(cmd(cfg, "onu_state", olt_port=olt_port), cfg["prompt"])],
-        30, cfg=cfg)
-    raw = outputs[0] if outputs else ""
-    states = parse_onu_state(raw, "", strict=True)
-    if not states:
-        return {"states": [], "source": "telnet"}
+    def _fetch() -> dict:
+        states = snmp_first.port_states(cfg, olt_port)
+        if states is not None:
+            return {"states": states, "source": "snmp"}
 
-    community = snmp_first.community_of(cfg)
-    if community:
-        try:
-            from snmp import get_port_onus_snmp_sync
-            snmp_onus = get_port_onus_snmp_sync(
-                cfg["host"], community, olt_port, timeout=5.0)
-            sn_map = {item["lead"]: item["sn"] for item in snmp_onus}
-            for item in states:
-                try:
-                    lead = int(str(item.get("idx", "")).rsplit(":", 1)[-1])
-                    if lead in sn_map:
-                        item["sn"] = sn_map[lead]
-                except (TypeError, ValueError, KeyError):
-                    continue
-            if sn_map:
-                return {"states": states, "source": "telnet+snmp"}
-        except Exception:
-            pass
+        outputs = olt_run(
+            olt_name, [(cmd(cfg, "onu_state", olt_port=olt_port), cfg["prompt"])],
+            30, cfg=cfg)
+        raw = outputs[0] if outputs else ""
+        states = parse_onu_state(raw, "", strict=True)
+        if not states:
+            return {"states": [], "source": "telnet"}
 
-    base = olt_run(
-        olt_name, [(cmd(cfg, "baseinfo", olt_port=olt_port), cfg["prompt"])],
-        30, cfg=cfg)
-    return {"states": parse_onu_state(raw, base[0] if base else ""),
-            "source": "telnet"}
+        community = snmp_first.community_of(cfg)
+        if community:
+            try:
+                from snmp import get_port_onus_snmp_sync
+                snmp_onus = get_port_onus_snmp_sync(
+                    cfg["host"], community, olt_port, timeout=5.0)
+                sn_map = {item["lead"]: item["sn"] for item in snmp_onus}
+                for item in states:
+                    try:
+                        lead = int(str(item.get("idx", "")).rsplit(":", 1)[-1])
+                        if lead in sn_map:
+                            item["sn"] = sn_map[lead]
+                    except (TypeError, ValueError, KeyError):
+                        continue
+                if sn_map:
+                    return {"states": states, "source": "telnet+snmp"}
+            except Exception:
+                pass
+
+        base = olt_run(
+            olt_name, [(cmd(cfg, "baseinfo", olt_port=olt_port), cfg["prompt"])],
+            30, cfg=cfg)
+        return {"states": parse_onu_state(raw, base[0] if base else ""),
+                "source": "telnet"}
+
+    return diag_cache.read(
+        "port",
+        host,
+        port_states_key(cfg, olt_port, olt_name),
+        _fetch,
+        valid=lambda r: isinstance(r, dict) and isinstance(r.get("states"), list),
+        available=lambda: is_host_available(host),
+    )
 
 
 def _port_signals_sync(olt_name: str, olt_port: str) -> dict:
@@ -77,39 +103,50 @@ def _port_signals_sync(olt_name: str, olt_port: str) -> dict:
 
     log = logging.getLogger(__name__)
     cfg = get_olt_config(olt_name)
-    community = cfg.get("community", "")
-    if community and cfg.get("vendor", "zte") in ("zte", "zte_c620"):
-        try:
-            from snmp import snmp_port_signals_sync, get_port_onus_snmp_sync
-            entries = snmp_port_signals_sync(
-                cfg["host"], community, olt_port, timeout=20.0)
-            if entries:
-                snmp_onus = get_port_onus_snmp_sync(
-                    cfg["host"], community, olt_port, timeout=5.0)
-                sn_map = {item["lead"]: item["sn"] for item in snmp_onus}
-                for entry in entries:
-                    try:
-                        lead = int(str(entry.get("onu_iface", "")).rsplit(":", 1)[-1])
-                        if lead in sn_map:
-                            entry["sn"] = sn_map[lead]
-                    except (TypeError, ValueError, KeyError):
-                        continue
-                return {"entries": entries, "source": "snmp"}
-        except Exception as exc:
-            log.warning("port signals SNMP failed for %s %s: %s",
-                        olt_name, olt_port, type(exc).__name__)
+    host = host_key(cfg, olt_name)[0]
 
-    outputs = olt_run(
-        olt_name, [(cmd(cfg, "port_signal_rx", olt_port=olt_port), cfg["prompt"])],
-        30, cfg=cfg)
-    return {"entries": parse_port_signals(outputs[0] if outputs else ""),
-            "source": "telnet"}
+    def _fetch() -> dict:
+        community = cfg.get("community", "")
+        if community and cfg.get("vendor", "zte") in ("zte", "zte_c620"):
+            try:
+                from snmp import snmp_port_signals_sync, get_port_onus_snmp_sync
+                entries = snmp_port_signals_sync(
+                    cfg["host"], community, olt_port, timeout=20.0)
+                if entries:
+                    snmp_onus = get_port_onus_snmp_sync(
+                        cfg["host"], community, olt_port, timeout=5.0)
+                    sn_map = {item["lead"]: item["sn"] for item in snmp_onus}
+                    for entry in entries:
+                        try:
+                            lead = int(str(entry.get("onu_iface", "")).rsplit(":", 1)[-1])
+                            if lead in sn_map:
+                                entry["sn"] = sn_map[lead]
+                        except (TypeError, ValueError, KeyError):
+                            continue
+                    return {"entries": entries, "source": "snmp"}
+            except Exception as exc:
+                log.warning("port signals SNMP failed for %s %s: %s",
+                            olt_name, olt_port, type(exc).__name__)
+
+        outputs = olt_run(
+            olt_name, [(cmd(cfg, "port_signal_rx", olt_port=olt_port), cfg["prompt"])],
+            30, cfg=cfg)
+        return {"entries": parse_port_signals(outputs[0] if outputs else ""),
+                "source": "telnet"}
+
+    return diag_cache.read(
+        "port",
+        host,
+        ("port_signals", *host_key(cfg, olt_name), olt_port),
+        _fetch,
+        valid=lambda r: isinstance(r, dict) and bool(r.get("entries")),
+        available=lambda: is_host_available(host),
+    )
 
 
 def read_port_admin(olt_name: str, olt_port: str | None) -> dict:
     """Shared by the local owner and the Connection Service worker."""
     from olt_driver import get_olt_config
-    from olt_service.singleflight import read_once
     from snmp import get_gpon_admin
 
     cfg = get_olt_config(olt_name)
@@ -120,8 +157,26 @@ def read_port_admin(olt_name: str, olt_port: str | None) -> dict:
     if not community:
         raise ValueError("SNMP community не настроен для этой OLT")
     host = cfg["host"]
-    return read_once(("snmp", "port_admin", host, community, vendor, olt_port),
-                     lambda: asyncio.run(get_gpon_admin(host, community, olt_port, vendor)))
+    if olt_port is None:
+        return diag_cache.read(
+            "olt",
+            host,
+            port_admin_all_key(cfg, olt_name),
+            lambda: asyncio.run(get_gpon_admin(host, community, None, vendor)),
+            valid=lambda r: isinstance(r, dict) and (bool(r.get("ports")) or r.get("supported") is False),
+            available=lambda: is_host_available(host),
+        )
+    reused = reuse_port_admin_from_olt(cfg, olt_port, olt_name)
+    if reused is not None:
+        return reused
+    return diag_cache.read(
+        "port",
+        host,
+        port_admin_key(cfg, olt_port, olt_name),
+        lambda: asyncio.run(get_gpon_admin(host, community, olt_port, vendor)),
+        valid=lambda r: isinstance(r, dict) and (r.get("ifindex") is not None or r.get("supported") is False),
+        available=lambda: is_host_available(host),
+    )
 
 
 async def port_admin(params: dict) -> dict:
@@ -151,8 +206,15 @@ def _olt_ports_sync(olt_name: str) -> dict:
     community = cfg.get("community", "")
     if not community:
         raise ValueError("SNMP community not configured for this OLT")
-    ports = get_gpon_ports_sync(cfg["host"], community)
-    return {"ports": ports, "source": "snmp"}
+    host = cfg["host"]
+    return diag_cache.read(
+        "olt",
+        host,
+        ("olt_ports", *host_key(cfg, olt_name)),
+        lambda: {"ports": get_gpon_ports_sync(host, community), "source": "snmp"},
+        valid=lambda r: isinstance(r, dict) and bool(r.get("ports")),
+        available=lambda: is_host_available(host),
+    )
 
 
 async def olt_ports(params: dict) -> dict:

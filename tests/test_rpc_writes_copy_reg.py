@@ -1349,6 +1349,9 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
 
     def test_port_admin_resolves_verified_interface_and_reads_only_if_admin_status(self):
         import snmp
+        from olt_service.diag_cache import diag_cache
+        diag_cache.clear()
+        self.addCleanup(diag_cache.clear)
         cfg = {"vendor": "zte", "host": "192.0.2.10", "community": "test"}
         params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
         with patch.dict(os.environ, {"OLT_CONNECTION_OWNER": "flask", "OLT_RPC_STATE_DIAGNOSTICS": "0"}), \
@@ -1360,6 +1363,7 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
                 f"{snmp.OID_IF_DESCR}.268502528": b"gpon-olt_1/2/7",
             })
             for value, expected in ((2, 2), (1, 1), (3, None)):
+                diag_cache.clear()
                 agent.get.reset_mock()
                 agent.get.side_effect = [b"ZTE ZXA10 C320", value]
                 result = self.client.post("/api/diag/snmp/port_admin", json=params)
@@ -1367,12 +1371,16 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
                 self.assertEqual(result.json, {"ifindex": 268436736, "if_admin_status": expected})
                 self.assertEqual(agent.get.await_args_list, [
                     call(snmp.OID_SYS_DESCR), call("1.3.6.1.2.1.2.2.1.7.268436736")])
+            diag_cache.clear()
             agent.get.side_effect = TimeoutError()
             self.assertEqual(self.client.post("/api/diag/snmp/port_admin", json=params).status_code, 503)
 
     def test_port_admin_discovery_and_model_guard(self):
         import snmp
         from olt_rpc.port_reads import port_admin
+        from olt_service.diag_cache import diag_cache
+        diag_cache.clear()
+        self.addCleanup(diag_cache.clear)
         cfg = {"vendor": "huawei", "host": "192.0.2.10", "community": "test"}
         params = {"olt": "OLT-A", "olt_port": "gpon-olt_1/1/6"}
 
@@ -1390,8 +1398,10 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
             agent.get_many = AsyncMock(return_value={})
             agent.getbulk = walk
             for _ in range(2):
+                diag_cache.clear()
                 self.assertEqual(asyncio.run(port_admin(params)), {"supported": False})
             agent.get_many.assert_not_awaited()
+            diag_cache.clear()
             self.assertEqual(asyncio.run(port_admin(params)), {"ifindex": 99, "if_admin_status": 1})
             self.assertEqual(agent.get.await_args, call(snmp.OID_IF_ADMIN_STATUS + ".99"))
             params["olt_port"] = "gpon-olt_1/1/8"
@@ -1401,6 +1411,9 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
     def test_c620_admin_excludes_uplinks_and_onu_from_single_and_all_reads(self):
         import snmp
         from olt_rpc.port_reads import port_admin
+        from olt_service.diag_cache import diag_cache
+        diag_cache.clear()
+        self.addCleanup(diag_cache.clear)
         cfg = {"vendor": "zte_c620", "host": "192.0.2.10", "community": "test"}
         gpon = {base + port: f"gpon_olt-1/{slot}/{port}" for slot, base in
                 [(1, 285278464), (2, 285278720)] for port in range(1, 17)}
@@ -1434,11 +1447,13 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
             self.assertEqual(sum(p["if_admin_status"] == 1 for p in rows), 29)
             self.assertEqual([oid for req in agent.get_many.await_args_list for oid in req.args[0]],
                              [f"{snmp.OID_IF_ADMIN_STATUS}.{idx}" for idx in sorted(gpon)])
+            diag_cache.clear()
             for port, expected in [("1/2/13", 2), ("1/2/16", 1), ("1/4/2", None)]:
                 data = asyncio.run(port_admin({"olt": "OLT-A", "olt_port": "gpon-olt_" + port}))
                 self.assertEqual(data["if_admin_status"], expected)
             self.assertEqual(agent.get.await_args_list, [call(f"{snmp.OID_IF_ADMIN_STATUS}.{idx}")
                                                          for idx in (285278733, 285278736)])
+            diag_cache.clear()
             agent.get_many.side_effect = [TimeoutError(), values]
             rows = asyncio.run(port_admin({"olt": "OLT-A", "all_ports": True}))["ports"]
             self.assertTrue(all(p["if_admin_status"] is None for p in rows[:16]))
@@ -1448,6 +1463,9 @@ class Delta4D5DD1RouteTests(unittest.TestCase):
 
     def test_c320_all_ports_keeps_missing_and_unknown_status_separate(self):
         import snmp
+        from olt_service.diag_cache import diag_cache
+        diag_cache.clear()
+        self.addCleanup(diag_cache.clear)
         cfg = {"vendor": "zte", "host": "192.0.2.10", "community": "test"}
 
         async def walk(base):

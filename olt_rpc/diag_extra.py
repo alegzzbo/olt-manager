@@ -4,6 +4,13 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from olt_service.diag_cache import (
+    diag_cache,
+    get_diag_cache_ttl,
+    host_key,
+    is_host_available,
+)
+
 _OLT_RE = re.compile(r"^[^\x00-\x1f\x7f-\x9f]{1,128}$")
 _ONU_RE = re.compile(r"^gpon-onu_\d+/\d+/\d+:\d+$")
 _OID_RE = re.compile(r"^\d+(?:\.\d+){1,127}$")
@@ -46,16 +53,28 @@ def _raw(output) -> str:
 def _onu_config_sync(name: str, onu: str, vport_idx: int) -> dict:
     from olt_driver import cmd, olt_run, onu_to_vport
     cfg = _cfg(name)
-    if cfg.get("vendor") == "zte_c620":
-        vport = onu_to_vport(onu, vport_idx)
-        output = olt_run(name, [
-            (cmd(cfg, "run_onu", onu=onu), cfg["prompt"]),
-            (cmd(cfg, "run_vport", onu=onu, vport_idx=vport_idx), cfg["prompt"]),
-        ], 20, cfg=cfg)
-        return {"raw": "\n".join(x for x in output if x and x.strip()),
-                "vport": vport, "vport_idx": vport_idx, "is_c620": True}
-    output = olt_run(name, [(f"sh onu running config {onu}", cfg["prompt"])], 15, cfg=cfg)
-    return {"raw": _raw(output), "is_c620": False}
+    host = host_key(cfg, name)[0]
+
+    def _fetch() -> dict:
+        if cfg.get("vendor") == "zte_c620":
+            vport = onu_to_vport(onu, vport_idx)
+            output = olt_run(name, [
+                (cmd(cfg, "run_onu", onu=onu), cfg["prompt"]),
+                (cmd(cfg, "run_vport", onu=onu, vport_idx=vport_idx), cfg["prompt"]),
+            ], 20, cfg=cfg)
+            return {"raw": "\n".join(x for x in output if x and x.strip()),
+                    "vport": vport, "vport_idx": vport_idx, "is_c620": True}
+        output = olt_run(name, [(f"sh onu running config {onu}", cfg["prompt"])], 15, cfg=cfg)
+        return {"raw": _raw(output), "is_c620": False}
+
+    return diag_cache.read(
+        "onu",
+        host,
+        ("onu_config", *host_key(cfg, name), onu, vport_idx),
+        _fetch,
+        valid=lambda r: bool(r.get("raw")) and not str(r.get("raw", "")).startswith("ERROR:"),
+        available=lambda: is_host_available(host),
+    )
 
 
 async def onu_config(params: dict) -> dict:
@@ -73,11 +92,23 @@ async def onu_config(params: dict) -> dict:
 def _iface_config_sync(name: str, onu: str) -> dict:
     from olt_driver import cmd, olt_run
     cfg = _cfg(name)
-    command = cmd(cfg, "run_onu", onu=onu) if cfg.get("vendor") == "zte_c620" else f"sh running interface {onu}"
-    if not command:
-        raise RuntimeError("interface configuration command unavailable")
-    output = olt_run(name, [(command, cfg["prompt"])], 15, cfg=cfg)
-    return {"raw": _raw(output)}
+    host = host_key(cfg, name)[0]
+
+    def _fetch() -> dict:
+        command = cmd(cfg, "run_onu", onu=onu) if cfg.get("vendor") == "zte_c620" else f"sh running interface {onu}"
+        if not command:
+            raise RuntimeError("interface configuration command unavailable")
+        output = olt_run(name, [(command, cfg["prompt"])], 15, cfg=cfg)
+        return {"raw": _raw(output)}
+
+    return diag_cache.read(
+        "onu",
+        host,
+        ("iface_config", *host_key(cfg, name), onu),
+        _fetch,
+        valid=lambda r: bool(r.get("raw")) and not str(r.get("raw", "")).startswith("ERROR:"),
+        available=lambda: is_host_available(host),
+    )
 
 
 async def iface_config(params: dict) -> dict:
@@ -115,11 +146,13 @@ def _apply_cfg_sync(name: str, onu: str, iface_lines: list[str], vport_lines: li
         commands.extend((line, pon_prompt) for line in pon_lines)
         commands.append(("!", prompt))
     commands.append(("exit", prompt))
-    if do_write:
-        commands.append((cmd(cfg, "write"), prompt))
-        output = olt_run_write(name, commands, 90, cfg=cfg)
-    else:
-        output = olt_run(name, commands, 30, cfg=cfg)
+    host = host_key(cfg, name)[0]
+    with diag_cache.barrier(host):
+        if do_write:
+            commands.append((cmd(cfg, "write"), prompt))
+            output = olt_run_write(name, commands, 90, cfg=cfg)
+        else:
+            output = olt_run(name, commands, 30, cfg=cfg)
     return {"raw": "\n".join(x for x in output if x), "ok": True, "vport": vport}
 
 
@@ -151,7 +184,8 @@ def _clock_sync(name: str, action: str) -> dict:
         lt = time.localtime()
         now = datetime.datetime(lt.tm_year, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec)
         stamp = now.strftime("%H:%M:%S %b ") + str(now.day) + now.strftime(" %Y")
-        output = olt_run(name, [(f"clock set {stamp}", cfg["prompt"])], 10, cfg=cfg)
+        with diag_cache.barrier(host_key(cfg, name)[0]):
+            output = olt_run(name, [(f"clock set {stamp}", cfg["prompt"])], 10, cfg=cfg)
     else:
         output = olt_run(name, [("show clock", cfg["prompt"])], 10, cfg=cfg)
     return {"raw": _raw(output)}
@@ -170,15 +204,27 @@ def _uptime_sync(name: str) -> dict:
     from olt_driver import olt_run
     from snmp import snmp_uptime_sync
     cfg = _cfg(name)
-    community = cfg.get("community", "")
-    if community:
-        result = snmp_uptime_sync(cfg["host"], community, timeout=5.0)
-        if "error" not in result:
-            return {"raw": result["uptime_str"], "uptime": result["uptime_str"], "source": "snmp"}
-    output = olt_run(name, [("sh system-group", cfg["prompt"])], 10, cfg=cfg)
-    raw = _raw(output)
-    match = re.search(r"Started before:\s*(.+)", raw)
-    return {"raw": raw, "uptime": match.group(1).strip() if match else "N/A", "source": "telnet"}
+    host = host_key(cfg, name)[0]
+
+    def _fetch() -> dict:
+        community = cfg.get("community", "")
+        if community:
+            result = snmp_uptime_sync(cfg["host"], community, timeout=5.0)
+            if "error" not in result:
+                return {"raw": result["uptime_str"], "uptime": result["uptime_str"], "source": "snmp"}
+        output = olt_run(name, [("sh system-group", cfg["prompt"])], 10, cfg=cfg)
+        raw = _raw(output)
+        match = re.search(r"Started before:\s*(.+)", raw)
+        return {"raw": raw, "uptime": match.group(1).strip() if match else "N/A", "source": "telnet"}
+
+    return diag_cache.read(
+        "olt",
+        host,
+        ("olt_uptime", *host_key(cfg, name)),
+        _fetch,
+        valid=lambda r: isinstance(r, dict) and r.get("uptime") not in (None, "", "N/A"),
+        available=lambda: is_host_available(host),
+    )
 
 
 async def olt_uptime(params: dict) -> dict:
@@ -200,34 +246,46 @@ def _signals_all_sync(name: str) -> dict:
     from olt_driver import olt_run
     from snmp import get_olt_tx_signals_snmp_sync
     cfg = _cfg(name)
-    community = cfg.get("snmp_community") or cfg.get("community", "")
-    if community:
-        try:
-            rows = get_olt_tx_signals_snmp_sync(cfg["host"], community, timeout=10.0)
-            if rows:
-                return {"signals": rows}
-        except Exception:
-            pass
-    card = _raw(olt_run(name, [("sh card", cfg["prompt"])], 15, cfg=cfg))
-    card_re = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+\S*\s+(\d+)\s+.*?(INSERVICE)", re.M)
-    power_re = re.compile(r"(-?\d+\.?\d*)\(dbm\)")
-    slots = []
-    for shelf, slot, _card, card_name, ports, _state in card_re.findall(card):
-        prefixes = ("GT", "GF") if cfg.get("vendor") == "zte_c620" else ("GT",)
-        if int(ports) > 0 and card_name.startswith(prefixes):
-            slots.append((shelf, slot, int(ports)))
-    commands, ifaces = [], []
-    for shelf, slot, count in slots:
-        for port in range(1, count + 1):
-            iface = f"gpon-olt_{shelf}/{slot}/{port}"
-            commands.append((f"sh pon power olt-tx {iface}", cfg["prompt"]))
-            ifaces.append(iface)
-    output = olt_run(name, commands, 30, cfg=cfg) if commands else []
-    rows = []
-    for iface, raw in zip(ifaces, output):
-        match = power_re.search(raw)
-        rows.append({"iface": iface, "power": match.group(1) if match else "N/A"})
-    return {"signals": rows}
+    host = host_key(cfg, name)[0]
+
+    def _fetch() -> dict:
+        community = cfg.get("snmp_community") or cfg.get("community", "")
+        if community:
+            try:
+                rows = get_olt_tx_signals_snmp_sync(cfg["host"], community, timeout=10.0)
+                if rows:
+                    return {"signals": rows}
+            except Exception:
+                pass
+        card = _raw(olt_run(name, [("sh card", cfg["prompt"])], 15, cfg=cfg))
+        card_re = re.compile(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+\S*\s+(\d+)\s+.*?(INSERVICE)", re.M)
+        power_re = re.compile(r"(-?\d+\.?\d*)\(dbm\)")
+        slots = []
+        for shelf, slot, _card, card_name, ports, _state in card_re.findall(card):
+            prefixes = ("GT", "GF") if cfg.get("vendor") == "zte_c620" else ("GT",)
+            if int(ports) > 0 and card_name.startswith(prefixes):
+                slots.append((shelf, slot, int(ports)))
+        commands, ifaces = [], []
+        for shelf, slot, count in slots:
+            for port in range(1, count + 1):
+                iface = f"gpon-olt_{shelf}/{slot}/{port}"
+                commands.append((f"sh pon power olt-tx {iface}", cfg["prompt"]))
+                ifaces.append(iface)
+        output = olt_run(name, commands, 30, cfg=cfg) if commands else []
+        rows = []
+        for iface, raw in zip(ifaces, output):
+            match = power_re.search(raw)
+            rows.append({"iface": iface, "power": match.group(1) if match else "N/A"})
+        return {"signals": rows}
+
+    return diag_cache.read(
+        "olt",
+        host,
+        ("olt_signals", *host_key(cfg, name)),
+        _fetch,
+        valid=lambda r: isinstance(r, dict) and bool(r.get("signals")),
+        available=lambda: is_host_available(host),
+    )
 
 
 async def olt_signals_all(params: dict) -> dict:
@@ -238,7 +296,15 @@ async def olt_signals_all(params: dict) -> dict:
 def _snmp_sysinfo_sync(name: str) -> dict:
     from snmp import snmp_sys_info_sync
     cfg = _cfg(name)
-    return snmp_sys_info_sync(cfg["host"], cfg.get("community", ""))
+    host = host_key(cfg, name)[0]
+    return diag_cache.read(
+        "olt",
+        host,
+        ("snmp_sysinfo", *host_key(cfg, name)),
+        lambda: snmp_sys_info_sync(cfg["host"], cfg.get("community", "")),
+        valid=lambda r: isinstance(r, dict) and "error" not in r,
+        available=lambda: is_host_available(host),
+    )
 
 
 async def snmp_sysinfo(params: dict) -> dict:
@@ -309,14 +375,26 @@ def _signal_poll_sync(name: str, onu: str) -> dict:
     from olt_driver import cmd, olt_run
     from parsers import parse_signals
     cfg = _cfg(name)
-    signals = snmp_first.onu_signals(cfg, onu)
-    if signals is not None:
-        return {"signals": signals, "online": bool(signals), "raw": ""}
-    command = cmd(cfg, "signal", onu=onu)
-    output = olt_run(name, [(command, cfg["prompt"])], 15, cfg=cfg)
-    raw = _raw(output)
-    signals = parse_signals(raw)
-    return {"signals": signals, "online": bool(signals), "raw": raw}
+    host = host_key(cfg, name)[0]
+
+    def _fetch() -> dict:
+        signals = snmp_first.onu_signals(cfg, onu)
+        if signals is not None:
+            return {"signals": signals, "online": bool(signals), "raw": ""}
+        command = cmd(cfg, "signal", onu=onu)
+        output = olt_run(name, [(command, cfg["prompt"])], 15, cfg=cfg)
+        raw = _raw(output)
+        signals = parse_signals(raw)
+        return {"signals": signals, "online": bool(signals), "raw": raw}
+
+    return diag_cache.read(
+        "onu",
+        host,
+        ("signal_poll", *host_key(cfg, name), onu),
+        _fetch,
+        valid=lambda r: isinstance(r, dict) and bool(r.get("online") and r.get("signals")),
+        available=lambda: is_host_available(host),
+    )
 
 
 async def signal_poll(params: dict) -> dict:
@@ -337,12 +415,24 @@ async def onu_aggregate(params: dict) -> dict:
     info, history = detail["info"], detail["history"]
     status = onu_status_from_history(history, info)
     port_path = onu.split(":", 1)[0].replace("gpon-onu_", "gpon-olt_")
-    try:
-        from olt_rpc.incidents import port_offline_summary
-        incident = await port_offline_summary({"olt": name, "olt_port": port_path, "timeout": 4.0})
-        port_summary = incident.get("summary")
-    except Exception:
-        port_summary = None
+    cfg = _cfg(name)
+    host = host_key(cfg, name)[0]
+    port_summary = None
+    if status["status"] not in ("working", "unknown"):
+        sum_key = ("port_offline_summary", *host_key(cfg, name), port_path)
+        hit, cached_summary = diag_cache.get(
+            "port", host, sum_key, available=lambda: is_host_available(host))
+        if hit:
+            port_summary = cached_summary
+        else:
+            try:
+                from olt_rpc.incidents import port_offline_summary
+                incident = await port_offline_summary({"olt": name, "olt_port": port_path, "timeout": 4.0})
+                port_summary = incident.get("summary")
+                if port_summary and get_diag_cache_ttl("port") > 0:
+                    diag_cache.put(host, sum_key, port_summary)
+            except Exception:
+                port_summary = None
     return {
         "offline_cause": status["status"] if status["status"] not in ("working", "unknown") else "",
         "port_causes": port_summary,
@@ -351,6 +441,6 @@ async def onu_aggregate(params: dict) -> dict:
         "macs": [{**row, "source": row.get("source", "rpc")} for row in detail.get("macs", [])],
         "eth_ifaces": eth.get("eth_ifaces", []),
         "raw_detail": detail.get("raw_detail", ""), "raw_signal": "",
-        "vendor": _cfg(name)["vendor"], "onu_status": status["status"],
+        "vendor": cfg["vendor"], "onu_status": status["status"],
         "last_change": status.get("last_change"),
     }

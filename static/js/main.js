@@ -413,6 +413,10 @@ function renderCfg() {
   document.getElementById('c-ren').checked = !!s.rogue_enabled;
   gv2('c-bras-pool', s.bras_pool_size||1);
   gv2('c-olt-pool',  s.olt_pool_size||1);
+  gv2('c-cache-olt',  s.diag_cache_ttl?.olt ?? 15);
+  gv2('c-cache-port', s.diag_cache_ttl?.port ?? 10);
+  gv2('c-cache-onu',  s.diag_cache_ttl?.onu ?? 5);
+  gv2('c-cache-bras', s.diag_cache_ttl?.bras ?? 0);
   const _kaEl = document.getElementById('c-ka-reconnect');
   if(_kaEl) _kaEl.checked = !!s.olt_keepalive_reconnect;
   // Oxidized
@@ -646,6 +650,29 @@ async function cfgSave() {
   s.rogue_enabled = document.getElementById('c-ren').checked;
   s.bras_pool_size = parseInt(gv('c-bras-pool'))||1;
   s.olt_pool_size  = parseInt(gv('c-olt-pool'))||2;
+  {
+    const cacheTtl = {};
+    const fields = [
+      ['olt', 'c-cache-olt', 'Весь OLT'],
+      ['port', 'c-cache-port', 'Порт'],
+      ['onu', 'c-cache-onu', 'ONU'],
+      ['bras', 'c-cache-bras', 'BRAS'],
+    ];
+    for (const [k, id, label] of fields) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      const raw = String(el.value ?? '').trim();
+      const num = Number(raw);
+      if (raw === '' || !Number.isInteger(num) || num < 0 || num > 300) {
+        toast(`TTL кэша «${label}»: укажите целое число от 0 до 300`, 'warn');
+        return;
+      }
+      cacheTtl[k] = num;
+    }
+    if (Object.keys(cacheTtl).length) {
+      s.diag_cache_ttl = { ...(s.diag_cache_ttl || {}), ...cacheTtl };
+    }
+  }
   { const _ka = document.getElementById('c-ka-reconnect'); if (_ka) s.olt_keepalive_reconnect = _ka.checked; }
   // Save Zabbix config
   s.zabbix = {

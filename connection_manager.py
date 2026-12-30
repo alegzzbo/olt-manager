@@ -21,6 +21,7 @@ import telnetlib3
 from parsers import check_write_reply, OltOutputError
 from cli_safe import assert_safe_cmd
 from timeutil import utcnow
+from olt_service.diag_cache import BRAS_CACHE_TAG, diag_cache
 from olt_service.telnet_read_cache import TelnetReadCache, optical_read
 from contextlib import nullcontext
 from hashlib import sha256
@@ -1168,7 +1169,11 @@ class ConnectionManager:
         return {n: bool(r) for n, r in zip(names, results)}
 
     def init_bras(self, cfgs: list) -> dict:
-        return self._submit(self._init_bras_async(cfgs))
+        diag_cache.invalidate(BRAS_CACHE_TAG)
+        try:
+            return self._submit(self._init_bras_async(cfgs))
+        finally:
+            diag_cache.invalidate(BRAS_CACHE_TAG)
 
     def bras_status(self) -> dict:
         return {n: c.connected for n, c in self._bras.items()}
@@ -1264,12 +1269,22 @@ class ConnectionManager:
         return sessions, errors
 
     def bras_search(self, query: str) -> tuple[list, list]:
-        return self._submit(self._bras_search_async(query), timeout=60)
+        norm_q = str(query).strip()
+        return diag_cache.read(
+            'bras',
+            BRAS_CACHE_TAG,
+            ('bras_search', norm_q),
+            lambda: self._submit(self._bras_search_async(query), timeout=60),
+            valid=lambda r: isinstance(r, tuple) and len(r) == 2 and not r[1],
+        )
 
     def bras_cmd(self, name: str, cmd: str, timeout: float = 60) -> str | None:
         client = self._bras.get(name)
         if not client:
             raise ValueError(f'BRAS {name!r} not found')
+        if str(cmd).strip().lower().startswith('clear '):
+            with diag_cache.barrier(BRAS_CACHE_TAG):
+                return self._submit(client.send(cmd, timeout))
         return self._submit(client.send(cmd, timeout))
 
     async def _bras_clear_all_async(self, sessions: list) -> tuple[int, int]:
@@ -1300,7 +1315,8 @@ class ConnectionManager:
         return ok, fail
 
     def bras_clear_all(self, sessions: list) -> tuple[int, int]:
-        return self._submit(self._bras_clear_all_async(sessions), timeout=120)
+        with diag_cache.barrier(BRAS_CACHE_TAG):
+            return self._submit(self._bras_clear_all_async(sessions), timeout=120)
 
     # ── OLT POOL management ───────────────────────────────────────────────────
 
@@ -1565,6 +1581,7 @@ class ConnectionManager:
                 raise
         if hasattr(self, "_telnet_reads"):
             self._telnet_reads.invalidate(host)
+        diag_cache.invalidate(host)
         self._submit_bg(lambda: _reset())
 
     async def _olt_run_async(self, host: str, user: str, pw: str,
@@ -1700,6 +1717,7 @@ class ConnectionManager:
             'bras_count': len(self._bras),
             'pools': pools,
             'telnet_read_cache': self._telnet_reads.snapshot(),
+            'diag_read_cache': diag_cache.snapshot(),
         }
 
     def status_snapshot(self) -> dict:
@@ -1872,7 +1890,7 @@ class ConnectionManager:
             for c in commands:
                 assert_safe_cmd(c)
             reads = getattr(self, "_telnet_reads", None)
-            with reads.barrier(host) if reads is not None else nullcontext():
+            with (reads.barrier(host) if reads is not None else nullcontext()), diag_cache.barrier(host):
                 return self._submit(
                     self._olt_run_async(host, user, pw, commands, timeout,
                                         username_prompt, password_prompt, shell_prompt,
@@ -1884,7 +1902,7 @@ class ConnectionManager:
 
     async def _close_pool_async(self, host: str) -> None:
         reads = getattr(self, "_telnet_reads", None)
-        with reads.barrier(host) if reads is not None else nullcontext():
+        with (reads.barrier(host) if reads is not None else nullcontext()), diag_cache.barrier(host):
             locks = getattr(self, '_pool_locks', None)
             if locks is None:
                 locks = self._pool_locks = {}
@@ -1907,11 +1925,13 @@ class ConnectionManager:
         """Close one OLT pool and drain its queue before returning."""
         if hasattr(self, "_telnet_reads"):
             self._telnet_reads.invalidate(host)
+        diag_cache.invalidate(host)
         self._submit(self._close_pool_async(host), timeout=timeout)
 
     def close_olt_pool(self, host: str) -> None:
         if hasattr(self, "_telnet_reads"):
             self._telnet_reads.invalidate(host)
+        diag_cache.invalidate(host)
         self._submit_bg(lambda: self._close_pool_async(host))
 
     def close_removed_olt_pools(self, current_hosts: list[str]) -> None:

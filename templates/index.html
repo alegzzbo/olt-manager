@@ -1340,6 +1340,31 @@
       </div>
       <div style="font-size:10px;color:var(--warn);margin-top:8px">⚠️ Изменение размера пула вступит в силу после перезапуска или при новом подключении к OLT</div>
     </div>
+    <div class="card" style="margin-top:10px"><div class="ct">Кэш диагностики (TTL, сек)</div>
+      <div class="fr" style="flex-wrap:wrap">
+        <div class="fg" style="max-width:200px">
+          <label class="fl">Весь OLT</label>
+          <input class="fc" type="number" id="c-cache-olt" min="0" max="300" value="15">
+          <div style="font-size:10px;color:var(--txt3);margin-top:3px">Состояние ONU, сигналы OLT, время отключения, GPON-порты</div>
+        </div>
+        <div class="fg" style="max-width:200px">
+          <label class="fl">Порт</label>
+          <input class="fc" type="number" id="c-cache-port" min="0" max="300" value="10">
+          <div style="font-size:10px;color:var(--txt3);margin-top:3px">Состояние/сигналы/интерфейс/статус порта (переиспользует кэш OLT)</div>
+        </div>
+        <div class="fg" style="max-width:200px">
+          <label class="fl">ONU</label>
+          <input class="fc" type="number" id="c-cache-onu" min="0" max="300" value="5">
+          <div style="font-size:10px;color:var(--txt3);margin-top:3px">Диагностика ONU, карточки и конфигурация</div>
+        </div>
+        <div class="fg" style="max-width:200px">
+          <label class="fl">BRAS</label>
+          <input class="fc" type="number" id="c-cache-bras" min="0" max="300" value="0">
+          <div style="font-size:10px;color:var(--txt3);margin-top:3px">Поиск сессий BRAS (0 = кэш отключён)</div>
+        </div>
+      </div>
+      <div style="font-size:10px;color:var(--txt3);margin-top:8px">0 = кэширование отключено (параллельные одинаковые запросы всё равно объединяются). Кэш OLT сбрасывается при операциях записи.</div>
+    </div>
     <button class="btn bp bsm" style="margin-top:10px" onclick="cfgSave()">💾 Сохранить</button>
   </div>
 

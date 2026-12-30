@@ -1,21 +1,25 @@
 """ONU diagnostics routes — /api/diag/"""
 from olt_service.ownership import olt_rpc_route_enabled
+from olt_service.diag_cache import (
+    diag_cache,
+    get_diag_cache_ttl,
+    host_key,
+    is_host_available,
+    olt_states_key,
+    port_offline_key,
+    port_states_key,
+    reuse_port_offline_from_olt,
+    reuse_port_states_from_olt,
+    reuse_telnet_offline_times,
+    store_telnet_offline_times,
+)
 from olt_rpc.operations import validate_delete_selection
 from olt_rpc.state import MAX_STATE_TIME_BATCH, olt_offline_by_idx
 import os
 import re
 import logging
-import threading
 import uuid
 log = logging.getLogger(__name__)
-_olt_state_locks: dict = {}
-_olt_state_locks_lock = threading.Lock()
-
-def _get_olt_state_lock(olt_name: str) -> threading.Lock:
-    with _olt_state_locks_lock:
-        if olt_name not in _olt_state_locks:
-            _olt_state_locks[olt_name] = threading.Lock()
-        return _olt_state_locks[olt_name]
 
 from flask import Blueprint, jsonify, request
 from auth import login_required, admin_required
@@ -170,55 +174,78 @@ def onu():
     try:
         cfg = get_olt_config(olt_name)
         prompt   = cfg['prompt']
+        host     = host_key(cfg, olt_name)[0]
 
-        # Telnet is needed only for detail-info (auth history) and ETH link status.
-        # Signals and MAC table: SNMP first, the Telnet command is added only as a fallback.
-        signals   = _sf.onu_signals(cfg, onu_addr)
-        snmp_macs = _sf.onu_macs(cfg, onu_addr)
-        commands  = [(vcmd(cfg, 'detail_info',    onu=onu_addr), prompt),
-                     (vcmd(cfg, 'eth_interfaces', onu=onu_addr), prompt)]
-        if signals is None:
-            commands.append((vcmd(cfg, 'signal', onu=onu_addr), prompt))
-        if snmp_macs is None:
-            commands.append((vcmd(cfg, 'mac_table', onu=onu_addr), prompt))
-        outs = iter(olt_run(olt_name, commands, 30))
-        detail_raw = next(outs, '')
-        eth_raw    = next(outs, '')
-        signal_raw = ''
-        if signals is None:
-            signal_raw = next(outs, '')
-            signals    = parse_signals(signal_raw)
-        if snmp_macs is not None:
-            macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'snmp'} for m in snmp_macs]
-        else:
-            macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'telnet'}
-                    for m in parse_mac_table(next(outs, ''))]
+        with diag_cache.fetch(
+            'onu',
+            host,
+            ('onu_aggregate', *host_key(cfg, olt_name), onu_addr),
+            valid=lambda r: isinstance(r, dict) and not r.get('_not_found'),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                payload = slot.value
+            else:
+                # Telnet is needed only for detail-info (auth history) and ETH link status.
+                # Signals and MAC table: SNMP first, the Telnet command is added only as a fallback.
+                signals   = _sf.onu_signals(cfg, onu_addr)
+                snmp_macs = _sf.onu_macs(cfg, onu_addr)
+                commands  = [(vcmd(cfg, 'detail_info',    onu=onu_addr), prompt),
+                             (vcmd(cfg, 'eth_interfaces', onu=onu_addr), prompt)]
+                if signals is None:
+                    commands.append((vcmd(cfg, 'signal', onu=onu_addr), prompt))
+                if snmp_macs is None:
+                    commands.append((vcmd(cfg, 'mac_table', onu=onu_addr), prompt))
+                outs = iter(olt_run(olt_name, commands, 30))
+                detail_raw = next(outs, '')
+                eth_raw    = next(outs, '')
+                signal_raw = ''
+                if signals is None:
+                    signal_raw = next(outs, '')
+                    signals    = parse_signals(signal_raw)
+                if snmp_macs is not None:
+                    macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'snmp'} for m in snmp_macs]
+                else:
+                    macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'telnet'}
+                            for m in parse_mac_table(next(outs, ''))]
 
-        info, history = parse_onu_detail_info(detail_raw)
-        if info.get('_olt_error'):
-            return jsonify({'error': f'OLT: {info["_olt_error"]}'}), 404
-        eth_ifaces    = parse_eth_interfaces(eth_raw)
-        onu_status = onu_status_from_history(history, info)
-        offline_cause, port_summary = '', None
-        if onu_status['status'] not in ('working', 'unknown'):
-            offline_cause = onu_status['status']
-            try:
-                from incidents import port_offline_summary
-                port_summary = port_offline_summary(
-                    cfg, olt_port, timeout=4.0, olt_name=olt_name)
-            except Exception as _e:
-                log.debug(f'port_offline_summary: {_e}')
-        return jsonify({
-            'offline_cause': offline_cause,
-            'port_causes': port_summary,   # {total, causes, mass, ratio} | None
-            'mass_dying_gasp': bool(port_summary and port_summary.get('mass') == 'DyingGasp'),
-            'info': info, 'history': history, 'signals': signals,
-            'macs': macs, 'eth_ifaces': eth_ifaces,
-            'raw_detail': detail_raw, 'raw_signal': signal_raw,
-            'vendor': cfg['vendor'],
-            'onu_status': onu_status['status'],
-            'last_change': onu_status['last_change'],
-        })
+                info, history = parse_onu_detail_info(detail_raw)
+                if info.get('_olt_error'):
+                    payload = slot.set({'_not_found': True, 'error': f'OLT: {info["_olt_error"]}'})
+                else:
+                    eth_ifaces    = parse_eth_interfaces(eth_raw)
+                    onu_status = onu_status_from_history(history, info)
+                    offline_cause, port_summary = '', None
+                    if onu_status['status'] not in ('working', 'unknown'):
+                        offline_cause = onu_status['status']
+                        sum_key = ('port_offline_summary', *host_key(cfg, olt_name), olt_port)
+                        hit, cached_summary = diag_cache.get(
+                            'port', host, sum_key, available=lambda: is_host_available(host))
+                        if hit:
+                            port_summary = cached_summary
+                        else:
+                            try:
+                                from incidents import port_offline_summary
+                                port_summary = port_offline_summary(
+                                    cfg, olt_port, timeout=4.0, olt_name=olt_name)
+                                if port_summary and get_diag_cache_ttl('port') > 0:
+                                    diag_cache.put(host, sum_key, port_summary)
+                            except Exception as _e:
+                                log.debug(f'port_offline_summary: {_e}')
+                    payload = slot.set({
+                        'offline_cause': offline_cause,
+                        'port_causes': port_summary,   # {total, causes, mass, ratio} | None
+                        'mass_dying_gasp': bool(port_summary and port_summary.get('mass') == 'DyingGasp'),
+                        'info': info, 'history': history, 'signals': signals,
+                        'macs': macs, 'eth_ifaces': eth_ifaces,
+                        'raw_detail': detail_raw, 'raw_signal': signal_raw,
+                        'vendor': cfg['vendor'],
+                        'onu_status': onu_status['status'],
+                        'last_change': onu_status['last_change'],
+                    })
+        if payload.get('_not_found'):
+            return jsonify({'error': payload['error']}), 404
+        return jsonify(payload)
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 
@@ -242,13 +269,24 @@ def signal_poll():
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
-        sigs = _sf.onu_signals(cfg, onu_addr)            # SNMP first
-        if sigs is not None:
-            return jsonify({'signals': sigs, 'online': bool(sigs), 'raw': ''})
-        outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_addr), cfg['prompt'])], 15)
-        raw  = outs[0] if outs else ''
-        sigs = parse_signals(raw)
-        return jsonify({'signals': sigs, 'online': bool(sigs), 'raw': raw})
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'onu',
+            host,
+            ('signal_poll', *host_key(cfg, olt_name), onu_addr),
+            valid=lambda r: isinstance(r, dict) and bool(r.get('online') and r.get('signals')),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                return jsonify(slot.value)
+            sigs = _sf.onu_signals(cfg, onu_addr)            # SNMP first
+            if sigs is not None:
+                return jsonify(slot.set({'signals': sigs, 'online': bool(sigs), 'raw': ''}))
+            outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_addr), cfg['prompt'])], 15)
+            raw  = outs[0] if outs else ''
+            sigs = parse_signals(raw)
+            return jsonify(slot.set({'signals': sigs, 'online': bool(sigs), 'raw': raw}))
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 
@@ -353,37 +391,51 @@ def port_delete_onu():
 
 
 def _port_states_any(olt_name: str, cfg: dict, olt_port: str) -> list:
-    """ONU states of a PON port: SNMP first, Telnet ('sh gpon onu state' + SNs) as fallback."""
-    states = _sf.port_states(cfg, olt_port)
-    if states is not None:
-        return states
-    from olt_driver import cmd as _vcmd, olt_run as _olt_run
+    """ONU states of a PON port: OLT cache reuse, then SNMP first, Telnet as fallback."""
+    reused = reuse_port_states_from_olt(cfg, olt_port, olt_name)
+    if reused is not None:
+        return reused
+    host = host_key(cfg, olt_name)[0]
 
-    p = cfg['prompt']
-    outs = _olt_run(olt_name, [(_vcmd(cfg, 'onu_state', olt_port=olt_port), p)], 30)
-    raw = outs[0] if outs else ''
-    states = parse_onu_state(raw, '', strict=True)
-    if not states:
-        return []
-    community = _sf.community_of(cfg)
-    if community:
-        try:
-            from snmp import get_port_onus_snmp_sync
-            snmp_onus = get_port_onus_snmp_sync(cfg['host'], community, olt_port, timeout=5.0)
-            sn_map = {o['lead']: o['sn'] for o in snmp_onus}
-            if sn_map:
-                for s_ in states:
-                    try:
-                        lead = int(str(s_.get('idx', '')).rsplit(':', 1)[-1])
-                        if lead in sn_map:
-                            s_['sn'] = sn_map[lead]
-                    except Exception:
-                        pass
-                return states
-        except Exception as e:
-            log.debug(f'port_state SNMP SN: {e}')
-    outs2 = _olt_run(olt_name, [(_vcmd(cfg, 'baseinfo', olt_port=olt_port), p)], 30)
-    return parse_onu_state(raw, outs2[0] if outs2 else '')
+    with diag_cache.fetch(
+        'port',
+        host,
+        port_states_key(cfg, olt_port, olt_name),
+        valid=lambda r: isinstance(r, list),
+        available=lambda: is_host_available(host),
+    ) as slot:
+        if slot.hit:
+            return slot.value
+        states = _sf.port_states(cfg, olt_port)
+        if states is not None:
+            return slot.set(states)
+        from olt_driver import cmd as _vcmd, olt_run as _olt_run
+
+        p = cfg['prompt']
+        outs = _olt_run(olt_name, [(_vcmd(cfg, 'onu_state', olt_port=olt_port), p)], 30)
+        raw = outs[0] if outs else ''
+        states = parse_onu_state(raw, '', strict=True)
+        if not states:
+            return slot.set([])
+        community = _sf.community_of(cfg)
+        if community:
+            try:
+                from snmp import get_port_onus_snmp_sync
+                snmp_onus = get_port_onus_snmp_sync(cfg['host'], community, olt_port, timeout=5.0)
+                sn_map = {o['lead']: o['sn'] for o in snmp_onus}
+                if sn_map:
+                    for s_ in states:
+                        try:
+                            lead = int(str(s_.get('idx', '')).rsplit(':', 1)[-1])
+                            if lead in sn_map:
+                                s_['sn'] = sn_map[lead]
+                        except Exception:
+                            pass
+                    return slot.set(states)
+            except Exception as e:
+                log.debug(f'port_state SNMP SN: {e}')
+        outs2 = _olt_run(olt_name, [(_vcmd(cfg, 'baseinfo', olt_port=olt_port), p)], 30)
+        return slot.set(parse_onu_state(raw, outs2[0] if outs2 else ''))
 
 
 @diag_bp.post('/port_state')
@@ -441,32 +493,42 @@ def port_signals():
     try:
         cfg       = get_olt_config(olt_name)
         community = cfg.get('community', '')
+        host      = host_key(cfg, olt_name)[0]
 
-        # SNMP-first for ZTE
-        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
-            try:
-                from snmp import snmp_port_signals_sync, get_port_onus_snmp_sync
-                entries = snmp_port_signals_sync(cfg['host'], community, olt_port, timeout=20.0)
-                log.info(f'port_signals SNMP {olt_port}: {len(entries)} entries, first={entries[0] if entries else None}')
-                if entries:
-                    # Enrich with SN
-                    snmp_onus = get_port_onus_snmp_sync(cfg['host'], community, olt_port, timeout=5.0)
-                    sn_map = {o['lead']: o['sn'] for o in snmp_onus}
-                    for e in entries:
-                        try:
-                            lead = int(str(e.get('onu_iface', '')).rsplit(':', 1)[-1])
-                            if lead in sn_map:
-                                e['sn'] = sn_map[lead]
-                        except Exception:
-                            pass
-                    return jsonify({'entries': entries, 'source': 'snmp'})
-            except Exception as e:
-                log.warning(f'port_signals SNMP error: {e}, falling back to telnet')
+        with diag_cache.fetch(
+            'port',
+            host,
+            ('port_signals', *host_key(cfg, olt_name), olt_port),
+            valid=lambda r: isinstance(r, dict) and bool(r.get('entries')),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                return jsonify(slot.value)
+            # SNMP-first for ZTE
+            if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
+                try:
+                    from snmp import snmp_port_signals_sync, get_port_onus_snmp_sync
+                    entries = snmp_port_signals_sync(cfg['host'], community, olt_port, timeout=20.0)
+                    log.info(f'port_signals SNMP {olt_port}: {len(entries)} entries, first={entries[0] if entries else None}')
+                    if entries:
+                        # Enrich with SN
+                        snmp_onus = get_port_onus_snmp_sync(cfg['host'], community, olt_port, timeout=5.0)
+                        sn_map = {o['lead']: o['sn'] for o in snmp_onus}
+                        for e in entries:
+                            try:
+                                lead = int(str(e.get('onu_iface', '')).rsplit(':', 1)[-1])
+                                if lead in sn_map:
+                                    e['sn'] = sn_map[lead]
+                            except Exception:
+                                pass
+                        return jsonify(slot.set({'entries': entries, 'source': 'snmp'}))
+                except Exception as e:
+                    log.warning(f'port_signals SNMP error: {e}, falling back to telnet')
 
-        # Telnet fallback
-        outs = olt_run(olt_name, [(vcmd(cfg, 'port_signal_rx', olt_port=olt_port), cfg['prompt'])], 30)
-        entries = parse_port_signals(outs[0] if outs else '')
-        return jsonify({'entries': entries, 'source': 'telnet'})
+            # Telnet fallback
+            outs = olt_run(olt_name, [(vcmd(cfg, 'port_signal_rx', olt_port=olt_port), cfg['prompt'])], 30)
+            entries = parse_port_signals(outs[0] if outs else '')
+            return jsonify(slot.set({'entries': entries, 'source': 'telnet'}))
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 
@@ -719,8 +781,22 @@ def onu_interface():
             return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(f'sh interface {onu_addr}', cfg['prompt'])], 20)
-        return jsonify({'raw': outs[0] if outs else '', 'stats': _parse_interface_stats(outs[0] if outs else '')})
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'onu',
+            host,
+            ('interface', *host_key(cfg, olt_name), onu_addr),
+            valid=lambda r: bool(r.get('raw')) and not str(r.get('raw', '')).startswith('ERROR:'),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                res = slot.value
+            else:
+                outs = olt_run(olt_name, [(f'sh interface {onu_addr}', cfg['prompt'])], 20)
+                res = slot.set({'raw': outs[0] if outs else ''})
+        raw = res.get('raw', '')
+        return jsonify({'raw': raw, 'stats': _parse_interface_stats(raw)})
     except Exception as e: return jsonify({'error': safe_error(e)}), 500
 
 
@@ -753,8 +829,21 @@ def port_interface():
             return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(f'sh interface {olt_port}', cfg['prompt'])], 20)
-        raw  = outs[0] if outs else ''
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'port',
+            host,
+            ('interface', *host_key(cfg, olt_name), olt_port),
+            valid=lambda r: bool(r.get('raw')) and not str(r.get('raw', '')).startswith('ERROR:'),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                res = slot.value
+            else:
+                outs = olt_run(olt_name, [(f'sh interface {olt_port}', cfg['prompt'])], 20)
+                res = slot.set({'raw': outs[0] if outs else ''})
+        raw  = res.get('raw', '')
         return jsonify({'raw': raw,
                         'stats': _parse_interface_stats(raw, port=True),
                         'source': 'telnet'})
@@ -797,21 +886,32 @@ def onu_config():
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = _od.get_olt_config(olt_name)
-        if cfg['vendor'] == 'zte_c620':
-            vport = _od.onu_to_vport(onu_addr, vport_idx)
-            # interface gpon_onu + pon-onu-mng ('$'-terminated) and vport (service-port)
-            outs = _od.olt_run(
-                olt_name,
-                [
-                    (_od.cmd(cfg, 'run_onu', onu=onu_addr), cfg['prompt']),
-                    (_od.cmd(cfg, 'run_vport', onu=onu_addr, vport_idx=vport_idx), cfg['prompt']),
-                ],
-                20,
-            )
-            raw = '\n'.join(o for o in outs if o and o.strip())
-            return jsonify({'raw': raw, 'vport': vport, 'vport_idx': vport_idx, 'is_c620': True})
-        outs = _od.olt_run(olt_name, [(f'sh onu running config {onu_addr}', cfg['prompt'])], 15)
-        return jsonify({'raw': outs[0] if outs else '', 'is_c620': False})
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'onu',
+            host,
+            ('onu_config', *host_key(cfg, olt_name), onu_addr, vport_idx),
+            valid=lambda r: bool(r.get('raw')) and not str(r.get('raw', '')).startswith('ERROR:'),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                return jsonify(slot.value)
+            if cfg['vendor'] == 'zte_c620':
+                vport = _od.onu_to_vport(onu_addr, vport_idx)
+                # interface gpon_onu + pon-onu-mng ('$'-terminated) and vport (service-port)
+                outs = _od.olt_run(
+                    olt_name,
+                    [
+                        (_od.cmd(cfg, 'run_onu', onu=onu_addr), cfg['prompt']),
+                        (_od.cmd(cfg, 'run_vport', onu=onu_addr, vport_idx=vport_idx), cfg['prompt']),
+                    ],
+                    20,
+                )
+                raw = '\n'.join(o for o in outs if o and o.strip())
+                return jsonify(slot.set({'raw': raw, 'vport': vport, 'vport_idx': vport_idx, 'is_c620': True}))
+            outs = _od.olt_run(olt_name, [(f'sh onu running config {onu_addr}', cfg['prompt'])], 15)
+            return jsonify(slot.set({'raw': outs[0] if outs else '', 'is_c620': False}))
     except Exception as e: return jsonify({'error': safe_error(e)}), 500
 
 
@@ -834,11 +934,22 @@ def iface_config():
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg  = get_olt_config(olt_name)
-        if cfg['vendor'] == 'zte_c620':
-            outs = olt_run(olt_name, [(vcmd(cfg, 'run_onu', onu=onu_addr), cfg['prompt'])], 15)
-        else:
-            outs = olt_run(olt_name, [(f'sh running interface {onu_addr}', cfg['prompt'])], 15)
-        return jsonify({'raw': outs[0] if outs else ''})
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'onu',
+            host,
+            ('iface_config', *host_key(cfg, olt_name), onu_addr),
+            valid=lambda r: bool(r.get('raw')) and not str(r.get('raw', '')).startswith('ERROR:'),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                return jsonify(slot.value)
+            if cfg['vendor'] == 'zte_c620':
+                outs = olt_run(olt_name, [(vcmd(cfg, 'run_onu', onu=onu_addr), cfg['prompt'])], 15)
+            else:
+                outs = olt_run(olt_name, [(f'sh running interface {onu_addr}', cfg['prompt'])], 15)
+            return jsonify(slot.set({'raw': outs[0] if outs else ''}))
     except Exception as e: return jsonify({'error': safe_error(e)}), 500
 
 
@@ -976,7 +1087,8 @@ def olt_clock():
                                lt.tm_hour, lt.tm_min, lt.tm_sec)
             ts = now.strftime('%H:%M:%S %b ') + str(now.day) + now.strftime(' %Y')
             log.info(f'clock set requested for {olt_name}')
-            outs = olt_run(olt_name, [(f'clock set {ts}', p)], 10)
+            with diag_cache.barrier(host_key(cfg, olt_name)[0]):
+                outs = olt_run(olt_name, [(f'clock set {ts}', p)], 10)
         else:
             outs = olt_run(olt_name, [('show clock', p)], 10)
         return jsonify({'raw': outs[0] if outs else ''})
@@ -1029,22 +1141,33 @@ def olt_uptime():
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
-        community = cfg.get('community', '')
-        if community:
-            from snmp import snmp_uptime_sync
-            result = snmp_uptime_sync(cfg['host'], community, timeout=5.0)
-            if 'error' not in result:
-                return jsonify({'raw': result['uptime_str'],
-                                'uptime': result['uptime_str'],
-                                'source': 'snmp'})
-        # Telnet fallback
-        outs = olt_run(olt_name, [('sh system-group', cfg['prompt'])], 10)
-        raw  = outs[0] if outs else ''
-        import re as _re
-        m = _re.search(r'Started before:\s*(.+)', raw)
-        return jsonify({'raw': raw,
-                        'uptime': m.group(1).strip() if m else 'N/A',
-                        'source': 'telnet'})
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'olt',
+            host,
+            ('olt_uptime', *host_key(cfg, olt_name)),
+            valid=lambda r: isinstance(r, dict) and r.get('uptime') not in (None, '', 'N/A'),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                return jsonify(slot.value)
+            community = cfg.get('community', '')
+            if community:
+                from snmp import snmp_uptime_sync
+                result = snmp_uptime_sync(cfg['host'], community, timeout=5.0)
+                if 'error' not in result:
+                    return jsonify(slot.set({'raw': result['uptime_str'],
+                                             'uptime': result['uptime_str'],
+                                             'source': 'snmp'}))
+            # Telnet fallback
+            outs = olt_run(olt_name, [('sh system-group', cfg['prompt'])], 10)
+            raw  = outs[0] if outs else ''
+            import re as _re
+            m = _re.search(r'Started before:\s*(.+)', raw)
+            return jsonify(slot.set({'raw': raw,
+                                     'uptime': m.group(1).strip() if m else 'N/A',
+                                     'source': 'telnet'}))
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 
@@ -1067,37 +1190,48 @@ def olt_signals_all():
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg  = get_olt_config(olt_name); p = cfg['prompt']
-        community = _sf.community_of(cfg)
-        if community:                                    # SNMP first: one bulk walk, no Telnet
-            try:
-                from snmp import get_olt_tx_signals_snmp_sync
-                rows = get_olt_tx_signals_snmp_sync(cfg['host'], community, timeout=10.0)
-                if rows:
-                    return jsonify({'signals': rows})
-            except Exception as e:
-                log.debug(f'olt_signals SNMP: {e}')
-        outs = olt_run(olt_name, [('sh card', p)], 15)
-        card_raw = outs[0] if outs else ''
-        slots = []
-        for rack,shelf,slot,cfg_name,ports,_ in _RE_CARD.findall(card_raw):
-            # C300: GTGH/GTGO…; C620/C600: GFBH/GFCL… (add-card … GFBH in OLT config)
-            gpon_prefix = ('GT', 'GF') if cfg['vendor'] == 'zte_c620' else ('GT',)
-            if int(ports) > 0 and cfg_name.startswith(gpon_prefix):
-                slots.append((shelf, slot, int(ports)))
-        cmds = []
-        ifaces = []
-        for shelf, slot, port_count in slots:
-            for x in range(1, port_count + 1):
-                iface = f'gpon-olt_{shelf}/{slot}/{x}'
-                cmds.append((f'sh pon power olt-tx {iface}', p))
-                ifaces.append(iface)
-        results = []
-        if cmds:
-            outs2 = olt_run(olt_name, cmds, 30)
-            for iface, out in zip(ifaces, outs2):
-                m = _RE_POWER.search(out)
-                results.append({'iface': iface, 'power': m.group(1) if m else 'N/A'})
-        return jsonify({'signals': results})
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'olt',
+            host,
+            ('olt_signals', *host_key(cfg, olt_name)),
+            valid=lambda r: isinstance(r, dict) and bool(r.get('signals')),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                return jsonify(slot.value)
+            community = _sf.community_of(cfg)
+            if community:                                    # SNMP first: one bulk walk, no Telnet
+                try:
+                    from snmp import get_olt_tx_signals_snmp_sync
+                    rows = get_olt_tx_signals_snmp_sync(cfg['host'], community, timeout=10.0)
+                    if rows:
+                        return jsonify(slot.set({'signals': rows}))
+                except Exception as e:
+                    log.debug(f'olt_signals SNMP: {e}')
+            outs = olt_run(olt_name, [('sh card', p)], 15)
+            card_raw = outs[0] if outs else ''
+            slots = []
+            for rack,shelf,slot_n,cfg_name,ports,_ in _RE_CARD.findall(card_raw):
+                # C300: GTGH/GTGO…; C620/C600: GFBH/GFCL… (add-card … GFBH in OLT config)
+                gpon_prefix = ('GT', 'GF') if cfg['vendor'] == 'zte_c620' else ('GT',)
+                if int(ports) > 0 and cfg_name.startswith(gpon_prefix):
+                    slots.append((shelf, slot_n, int(ports)))
+            cmds = []
+            ifaces = []
+            for shelf, slot_n, port_count in slots:
+                for x in range(1, port_count + 1):
+                    iface = f'gpon-olt_{shelf}/{slot_n}/{x}'
+                    cmds.append((f'sh pon power olt-tx {iface}', p))
+                    ifaces.append(iface)
+            results = []
+            if cmds:
+                outs2 = olt_run(olt_name, cmds, 30)
+                for iface, out in zip(ifaces, outs2):
+                    m = _RE_POWER.search(out)
+                    results.append({'iface': iface, 'power': m.group(1) if m else 'N/A'})
+            return jsonify(slot.set({'signals': results}))
     except Exception as e: return jsonify({'error': safe_error(e)}), 500
 
 
@@ -1202,14 +1336,28 @@ def port_state_time():
             log.exception("port state-time RPC failed")
             return jsonify({'error': 'OLT service unavailable'}), 503
     try:
+        if not idx_list:
+            return jsonify({'times': {}})
         cfg = get_olt_config(olt_name)
         community = cfg.get('community', '')
+        host, vendor, _ = host_key(cfg, olt_name)
+
+        reused = reuse_port_offline_from_olt(cfg, community, idx_list, olt_name)
+        if reused is not None:
+            return jsonify(reused)
 
         # Try SNMP first — one walk for entire port
-        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
+        if community and vendor in ('zte', 'zte_c620'):
             from snmp import get_port_offline_info_snmp_sync
-            offline_map = get_port_offline_info_snmp_sync(
-                cfg['host'], community, olt_port, timeout=10.0)
+            offline_map = diag_cache.read(
+                'port',
+                host,
+                port_offline_key(cfg, olt_port, olt_name),
+                lambda: get_port_offline_info_snmp_sync(
+                    cfg['host'], community, olt_port, timeout=10.0),
+                valid=bool,
+                available=lambda: is_host_available(host),
+            )
             if offline_map is not None:
                 times = {}
                 for idx in idx_list:
@@ -1224,20 +1372,24 @@ def port_state_time():
                 return jsonify({'times': times, 'source': 'snmp'})
 
         # Fallback: telnet sh gpon onu detail-info per ONU
-        p = cfg['prompt']
-        cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in idx_list]
-        if not cmds:
-            return jsonify({'times': {}})
-        outs = olt_run(olt_name, cmds, 15)
-        times = {}
-        for idx, raw in zip(idx_list, outs):
-            _, history = parse_onu_detail_info(raw)
-            offline_times = [
-                h['OfflineTime'] for h in history
-                if h['OfflineTime'] != '0000-00-00 00:00:00'
-            ]
-            times[idx] = max(offline_times) if offline_times else 'N/A'
-        return jsonify({'times': times, 'source': 'telnet'})
+        times = reuse_telnet_offline_times(cfg, idx_list, olt_name, scopes=('olt', 'port'))
+        missing = [idx for idx in idx_list if idx not in times]
+        if missing:
+            p = cfg['prompt']
+            cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in missing]
+            outs = olt_run(olt_name, cmds, 15)
+            fetched = {}
+            for idx, raw in zip(missing, outs):
+                _, history = parse_onu_detail_info(raw)
+                offline_times = [
+                    h['OfflineTime'] for h in history
+                    if h['OfflineTime'] != '0000-00-00 00:00:00'
+                ]
+                fetched[idx] = max(offline_times) if offline_times else 'N/A'
+            store_telnet_offline_times(cfg, fetched, olt_name, scope='port')
+            times.update(fetched)
+        return jsonify({'times': {idx: times[idx] for idx in idx_list if idx in times},
+                        'source': 'telnet'})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
 
@@ -1248,43 +1400,56 @@ def _olt_states_any(olt_name: str, cfg: dict) -> list:
     as fallback. SN/type are completed from the Oxidized cache / SNMP SN table.
     """
     import re as _re
-    states = _sf.olt_states(cfg)
-    from_snmp = states is not None
-    if not from_snmp:
-        outs = olt_run(olt_name, [(vcmd(cfg, 'onu_state', olt_port='').strip(), cfg['prompt'])], 60)
-        states = parse_onu_state(outs[0] if outs else '', '')
+    host = host_key(cfg, olt_name)[0]
 
-    _re_idx = _re.compile(r'^\d+/(\d+)/(\d+):(\d+)$')
-    def _key(s_):
-        m = _re_idx.match(s_.get('idx', ''))
-        return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+    with diag_cache.fetch(
+        'olt',
+        host,
+        olt_states_key(cfg, olt_name),
+        valid=lambda r: isinstance(r, dict) and bool(r.get('states')),
+        available=lambda: is_host_available(host),
+    ) as slot:
+        if slot.hit:
+            res = slot.value
+        else:
+            states = _sf.olt_states(cfg)
+            from_snmp = states is not None
+            if not from_snmp:
+                outs = olt_run(olt_name, [(vcmd(cfg, 'onu_state', olt_port='').strip(), cfg['prompt'])], 60)
+                states = parse_onu_state(outs[0] if outs else '', '')
 
-    try:                                    # Oxidized cache: type (+ SN for the Telnet path)
-        from olt_profiles import get_cached_sn_map, get_cached_type_map
-        sn_cache   = {} if from_snmp else get_cached_sn_map(olt_name)
-        type_cache = get_cached_type_map(olt_name)
-        for s_ in states:
-            k = _key(s_)
-            if k and k in sn_cache:
-                s_['sn'] = sn_cache[k]
-            if k and k in type_cache:
-                s_['type'] = type_cache[k]
-    except Exception as e:
-        log.debug(f'olt_state_all oxidized cache: {e}')
+            _re_idx = _re.compile(r'^\d+/(\d+)/(\d+):(\d+)$')
+            def _key(s_):
+                m = _re_idx.match(s_.get('idx', ''))
+                return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
-    community = _sf.community_of(cfg)
-    if community and any(not s_.get('sn') for s_ in states):
-        try:
-            from snmp import get_all_onus_snmp_sync
-            sn_map = get_all_onus_snmp_sync(cfg['host'], community, timeout=10.0)
-            for s_ in states:
-                if not s_.get('sn'):
+            try:                                    # Oxidized cache: type (+ SN for the Telnet path)
+                from olt_profiles import get_cached_sn_map, get_cached_type_map
+                sn_cache   = {} if from_snmp else get_cached_sn_map(olt_name)
+                type_cache = get_cached_type_map(olt_name)
+                for s_ in states:
                     k = _key(s_)
-                    if k and k in sn_map:
-                        s_['sn'] = sn_map[k]
-        except Exception as e:
-            log.debug(f'olt_state_all SNMP SN enrichment: {e}')
-    return states
+                    if k and k in sn_cache:
+                        s_['sn'] = sn_cache[k]
+                    if k and k in type_cache:
+                        s_['type'] = type_cache[k]
+            except Exception as e:
+                log.debug(f'olt_state_all oxidized cache: {e}')
+
+            community = _sf.community_of(cfg)
+            if community and any(not s_.get('sn') for s_ in states):
+                try:
+                    from snmp import get_all_onus_snmp_sync
+                    sn_map = get_all_onus_snmp_sync(cfg['host'], community, timeout=10.0)
+                    for s_ in states:
+                        if not s_.get('sn'):
+                            k = _key(s_)
+                            if k and k in sn_map:
+                                s_['sn'] = sn_map[k]
+                except Exception as e:
+                    log.debug(f'olt_state_all SNMP SN enrichment: {e}')
+            res = slot.set({'states': states})
+    return res.get('states', []) if isinstance(res, dict) else res
 
 
 def _states_summary(states: list) -> dict:
@@ -1309,25 +1474,23 @@ def olt_state_all():
     if not isinstance(olt_name, str) or not olt_name.strip():
         return jsonify({'error': 'olt required'}), 400
     olt_name = olt_name.strip()
+    if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
+        try:
+            from olt_rpc.adapter import OltReadOnlyRpcAdapter
+            result = OltReadOnlyRpcAdapter(timeout=90.0).state_all(olt_name)
+            states = result.get('states', [])
+            return jsonify({'states': states, 'summary': _states_summary(states)})
+        except Exception as e:
+            return _diag_rpc_error(e)
     try:
         cfg = get_olt_config(olt_name)
     except ValueError as e:
         return jsonify({'error': str(e)}), 404
-    lock = _get_olt_state_lock(cfg['host'])
-    if not lock.acquire(blocking=False):
-        return jsonify({'error': 'Запрос уже выполняется для этого OLT'}), 429
     try:
-        if olt_rpc_route_enabled("OLT_RPC_STATE_DIAGNOSTICS"):
-            from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=90.0).state_all(olt_name)
-            states = result.get('states', [])
-        else:
-            states = _olt_states_any(olt_name, cfg)
+        states = _olt_states_any(olt_name, cfg)
         return jsonify({'states': states, 'summary': _states_summary(states)})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
-    finally:
-        lock.release()
 
 
 @diag_bp.post('/olt_state_time')
@@ -1371,15 +1534,22 @@ def olt_state_time():
                 log.debug(f'olt_state_time SNMP: {e}')
         rest = [i_ for i_ in idx_list if i_ not in times]
         if rest:
-            cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in rest]
-            outs = olt_run(olt_name, cmds, max(30, len(cmds) * 3))
-            for idx, raw in zip(rest, outs):
-                _, history = parse_onu_detail_info(raw)
-                offline_times = [
-                    h['OfflineTime'] for h in history
-                    if h.get('OfflineTime', '0000-00-00 00:00:00') != '0000-00-00 00:00:00'
-                ]
-                times[idx] = max(offline_times) if offline_times else 'N/A'
+            reused = reuse_telnet_offline_times(cfg, rest, olt_name, scopes=('olt',))
+            times.update(reused)
+            missing = [i_ for i_ in rest if i_ not in times]
+            if missing:
+                cmds = [(f'sh gpon onu detail-info gpon-onu_{idx}', p) for idx in missing]
+                outs = olt_run(olt_name, cmds, max(30, len(cmds) * 3))
+                fetched = {}
+                for idx, raw in zip(missing, outs):
+                    _, history = parse_onu_detail_info(raw)
+                    offline_times = [
+                        h['OfflineTime'] for h in history
+                        if h.get('OfflineTime', '0000-00-00 00:00:00') != '0000-00-00 00:00:00'
+                    ]
+                    fetched[idx] = max(offline_times) if offline_times else 'N/A'
+                store_telnet_offline_times(cfg, fetched, olt_name, scope='olt')
+                times.update(fetched)
         return jsonify({'times': times})
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
@@ -1478,12 +1648,23 @@ def card_signal():
             return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
-        sigs = _sf.onu_signals(cfg, onu_addr)            # SNMP first
-        if sigs is not None:
-            return jsonify({'signals': sigs, 'raw_signal': ''})
-        outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_addr), cfg['prompt'])], 15)
-        raw  = outs[0] if outs else ''
-        return jsonify({'signals': parse_signals(raw), 'raw_signal': raw})
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'onu',
+            host,
+            ('onu_optical', *host_key(cfg, olt_name), onu_addr),
+            valid=lambda r: isinstance(r, dict) and bool(r.get('signals')),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                return jsonify(slot.value)
+            sigs = _sf.onu_signals(cfg, onu_addr)            # SNMP first
+            if sigs is not None:
+                return jsonify(slot.set({'signals': sigs, 'raw_signal': ''}))
+            outs = olt_run(olt_name, [(vcmd(cfg, 'signal', onu=onu_addr), cfg['prompt'])], 15)
+            raw  = outs[0] if outs else ''
+            return jsonify(slot.set({'signals': parse_signals(raw), 'raw_signal': raw}))
     except Exception as e: return jsonify({'error': safe_error(e)}), 500
 
 
@@ -1509,32 +1690,41 @@ def card_mac():
     try:
         cfg       = get_olt_config(olt_name)
         community = cfg.get('community', '')
-        macs      = []
+        host      = host_key(cfg, olt_name)[0]
 
-        # SNMP: ZTE private MIB MAC table (fast, structured)
-        if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
-            try:
-                from snmp import snmp_onu_macs_sync
-                snmp_macs = snmp_onu_macs_sync(cfg['host'], community, onu_addr, timeout=10.0)
-                if snmp_macs:
-                    macs = [{
-                        'mac':    m['mac'],
-                        'vlan':   str(m['vlan']),
-                        'vendor': _mac_vendor(m.get('mac_std', m['mac'])),
-                        'source': 'snmp',
-                    } for m in snmp_macs]
-                    return jsonify({'macs': macs, 'source': 'snmp'})
-                # SNMP empty — fall through to telnet
-            except Exception as e:
-                import logging as _log
-                _log.getLogger(__name__).debug(f'card_mac SNMP failed, telnet fallback: {e}')
+        with diag_cache.fetch(
+            'onu',
+            host,
+            ('onu_mac', *host_key(cfg, olt_name), onu_addr),
+            valid=lambda r: isinstance(r, dict) and isinstance(r.get('macs'), list),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                return jsonify(slot.value)
+            # SNMP: ZTE private MIB MAC table (fast, structured)
+            if community and cfg.get('vendor', 'zte') in ('zte', 'zte_c620'):
+                try:
+                    from snmp import snmp_onu_macs_sync
+                    snmp_macs = snmp_onu_macs_sync(cfg['host'], community, onu_addr, timeout=10.0)
+                    if snmp_macs:
+                        macs = [{
+                            'mac':    m['mac'],
+                            'vlan':   str(m['vlan']),
+                            'vendor': _mac_vendor(m.get('mac_std', m['mac'])),
+                            'source': 'snmp',
+                        } for m in snmp_macs]
+                        return jsonify(slot.set({'macs': macs, 'source': 'snmp'}))
+                    # SNMP empty — fall through to telnet
+                except Exception as e:
+                    import logging as _log
+                    _log.getLogger(__name__).debug(f'card_mac SNMP failed, telnet fallback: {e}')
 
-        # Telnet fallback
-        outs = olt_run(olt_name, [(vcmd(cfg, 'mac_table', onu=onu_addr), cfg['prompt'])], 20)
-        raw  = outs[0] if outs else ''
-        macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'telnet'}
-                for m in parse_mac_table(raw)]
-        return jsonify({'macs': macs, 'source': 'telnet'})
+            # Telnet fallback
+            outs = olt_run(olt_name, [(vcmd(cfg, 'mac_table', onu=onu_addr), cfg['prompt'])], 20)
+            raw  = outs[0] if outs else ''
+            macs = [{**m, 'vendor': _mac_vendor(m['mac']), 'source': 'telnet'}
+                    for m in parse_mac_table(raw)]
+            return jsonify(slot.set({'macs': macs, 'source': 'telnet'}))
     except Exception as e: return jsonify({'error': safe_error(e)}), 500
 
 
@@ -1558,8 +1748,22 @@ def card_eth():
             return jsonify({'error': 'OLT service unavailable'}), 503
     try:
         cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(vcmd(cfg, 'eth_interfaces', onu=onu_addr), cfg['prompt'])], 15)
-        return jsonify({'eth_ifaces': parse_eth_interfaces(outs[0] if outs else '')})
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'onu',
+            host,
+            ('onu_eth', *host_key(cfg, olt_name), onu_addr),
+            valid=lambda r: bool(r.get('raw')) and not str(r.get('raw', '')).startswith('ERROR:'),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                res = slot.value
+            else:
+                outs = olt_run(olt_name, [(vcmd(cfg, 'eth_interfaces', onu=onu_addr), cfg['prompt'])], 15)
+                raw  = outs[0] if outs else ''
+                res = slot.set({'eth_ifaces': parse_eth_interfaces(raw), 'raw': raw})
+        return jsonify({'eth_ifaces': res.get('eth_ifaces', [])})
     except Exception as e: return jsonify({'error': safe_error(e)}), 500
 
 
@@ -1590,12 +1794,23 @@ def card_info():
             return _diag_rpc_error(exc, fallback_msg='OLT service unavailable')
     try:
         cfg  = get_olt_config(olt_name)
-        outs = olt_run(olt_name, [(vcmd(cfg, 'detail_info', onu=onu_addr), cfg['prompt'])], 15)
-        raw  = outs[0] if outs else ''
-        info, history = parse_onu_detail_info(raw)
-        onu_status = onu_status_from_history(history, info)
-        return jsonify({'info': info, 'history': history, 'raw_detail': raw,
-                        'onu_status': onu_status['status'], 'last_change': onu_status['last_change']})
+        host = host_key(cfg, olt_name)[0]
+
+        with diag_cache.fetch(
+            'onu',
+            host,
+            ('onu_card_info', *host_key(cfg, olt_name), onu_addr),
+            valid=lambda r: isinstance(r, dict) and not (r.get('info') or {}).get('_olt_error'),
+            available=lambda: is_host_available(host),
+        ) as slot:
+            if slot.hit:
+                return jsonify(slot.value)
+            outs = olt_run(olt_name, [(vcmd(cfg, 'detail_info', onu=onu_addr), cfg['prompt'])], 15)
+            raw  = outs[0] if outs else ''
+            info, history = parse_onu_detail_info(raw)
+            onu_status = onu_status_from_history(history, info)
+            return jsonify(slot.set({'info': info, 'history': history, 'raw_detail': raw,
+                                     'onu_status': onu_status['status'], 'last_change': onu_status['last_change']}))
     except Exception as e:
         log.exception("ONU card info legacy path failed")
         return jsonify({'error': safe_error(e)}), 500
@@ -1641,8 +1856,16 @@ def snmp_sysinfo():
             return jsonify({"error": safe_error(e)}), 503
     try:
         cfg = get_olt_config(olt_name)
+        host = host_key(cfg, olt_name)[0]
         from snmp import snmp_sys_info_sync
-        info = snmp_sys_info_sync(cfg['host'], cfg['community'])
+        info = diag_cache.read(
+            'olt',
+            host,
+            ('snmp_sysinfo', *host_key(cfg, olt_name)),
+            lambda: snmp_sys_info_sync(cfg['host'], cfg['community']),
+            valid=lambda r: isinstance(r, dict) and 'error' not in r,
+            available=lambda: is_host_available(host),
+        )
         return jsonify(info)
     except Exception as e:
         return jsonify({'error': safe_error(e)}), 500
