@@ -1031,8 +1031,20 @@
       <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('olt')">OLT<span class="sig-si" data-sig-psort="olt"></span></th>
       <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('port')">Порт<span class="sig-si" data-sig-psort="port"></span></th>
       <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('online')">Online / Всего<span class="sig-si" data-sig-psort="online"></span></th>
-      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('bad_onu')">Затухание ONU Rx<span class="sig-si" data-sig-psort="bad_onu"></span></th>
-      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('bad_olt')">Затухание OLT Rx<span class="sig-si" data-sig-psort="bad_olt"></span></th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts(_sigMonState.portSort.col==='bad_onu'?'bad_onu':'bad_onu_cnt')" title="Клик по «шт» — сортировка по количеству ONU, по «%» — по проценту Online ONU">Затухание ONU Rx
+        <span style="font-weight:500;font-size:10px;margin-left:4px;white-space:nowrap">
+          <span style="cursor:pointer;text-decoration:underline;text-underline-offset:2px" onclick="event.stopPropagation();sigSortPorts('bad_onu_cnt')" title="Сортировать по количеству ONU">шт<span class="sig-si" data-sig-psort="bad_onu_cnt"></span></span>
+          /
+          <span style="cursor:pointer;text-decoration:underline;text-underline-offset:2px" onclick="event.stopPropagation();sigSortPorts('bad_onu')" title="Сортировать по проценту Online ONU">%<span class="sig-si" data-sig-psort="bad_onu"></span></span>
+        </span>
+      </th>
+      <th style="cursor:pointer;user-select:none" onclick="sigSortPorts(_sigMonState.portSort.col==='bad_olt'?'bad_olt':'bad_olt_cnt')" title="Клик по «шт» — сортировка по количеству ONU, по «%» — по проценту Online ONU">Затухание OLT Rx
+        <span style="font-weight:500;font-size:10px;margin-left:4px;white-space:nowrap">
+          <span style="cursor:pointer;text-decoration:underline;text-underline-offset:2px" onclick="event.stopPropagation();sigSortPorts('bad_olt_cnt')" title="Сортировать по количеству ONU">шт<span class="sig-si" data-sig-psort="bad_olt_cnt"></span></span>
+          /
+          <span style="cursor:pointer;text-decoration:underline;text-underline-offset:2px" onclick="event.stopPropagation();sigSortPorts('bad_olt')" title="Сортировать по проценту Online ONU">%<span class="sig-si" data-sig-psort="bad_olt"></span></span>
+        </span>
+      </th>
       <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('status')" title="Какое направление превысило порог m% Online ONU: ONU Rx (OLT TX − ONU RX) и/или OLT Rx (ONU TX − OLT RX); OK — в норме">Статус порта<span class="sig-si" data-sig-psort="status"></span></th>
       <th style="cursor:pointer;user-select:none" onclick="sigSortPorts('since')">С какого времени<span class="sig-si" data-sig-psort="since"></span></th>
       <th>Действия</th>

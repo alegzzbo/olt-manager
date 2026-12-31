@@ -545,7 +545,14 @@ class SignalRoutesAndOxidizedVendorTests(unittest.TestCase):
             self.assertIn(f'id="{el_id}"', html)
         for removed_id in ("c-sig-n-onu-prob", "c-sig-n-onu-rec", "c-sig-n-olt-prob", "c-sig-n-olt-rec"):
             self.assertNotIn(f'id="{removed_id}"', html)
-        for hook in ("sigSortPorts('", "sigSortOnus('", "sigSortOlts('"):
+        for hook in (
+            "sigSortPorts('bad_onu_cnt')",
+            "sigSortPorts('bad_onu')",
+            "sigSortPorts('bad_olt_cnt')",
+            "sigSortPorts('bad_olt')",
+            "sigSortOnus('",
+            "sigSortOlts('",
+        ):
             self.assertIn(hook, html)
         self.assertNotIn('id="sig-f-dn-min" placeholder="28"', html)
         self.assertNotIn('id="sig-f-up-min" placeholder="28"', html)

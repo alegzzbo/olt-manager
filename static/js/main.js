@@ -8539,9 +8539,15 @@ function sigMonRenderPorts() {
           || String(a.olt || '').localeCompare(String(b.olt || ''), undefined, { numeric: true });
       } else if (st.col === 'online') {
         cmp = (Number(a.online_count) || 0) - (Number(b.online_count) || 0);
+      } else if (st.col === 'bad_onu_cnt') {
+        cmp = (Number(a.bad_onu_count) || 0) - (Number(b.bad_onu_count) || 0)
+          || (Number(a.bad_onu_pct) || 0) - (Number(b.bad_onu_pct) || 0);
       } else if (st.col === 'bad_onu') {
         cmp = (Number(a.bad_onu_pct) || 0) - (Number(b.bad_onu_pct) || 0)
           || (Number(a.bad_onu_count) || 0) - (Number(b.bad_onu_count) || 0);
+      } else if (st.col === 'bad_olt_cnt') {
+        cmp = (Number(a.bad_olt_count) || 0) - (Number(b.bad_olt_count) || 0)
+          || (Number(a.bad_olt_pct) || 0) - (Number(b.bad_olt_pct) || 0);
       } else if (st.col === 'bad_olt') {
         cmp = (Number(a.bad_olt_pct) || 0) - (Number(b.bad_olt_pct) || 0)
           || (Number(a.bad_olt_count) || 0) - (Number(b.bad_olt_count) || 0);

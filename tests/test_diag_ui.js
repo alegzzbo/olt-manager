@@ -684,3 +684,30 @@ test('renderPag shows first and last pages with ellipsis and handles anonymous c
   assert.match(html, /onclick="sigMonOnus\(2\)"/);
   assert.match(html, /onclick="sigMonOnus\(10\)"/);
 });
+
+test('signals problem ports support sorting by both count and percent', () => {
+  const {context: ui, element} = diagnostics();
+  ui.document.querySelectorAll = () => [];
+  vm.runInContext('_sigMonState.ports = ' + JSON.stringify([
+    {olt: 'OLT-1', port: 'gpon-olt_1/1/1', online_count: 50, total_count: 60, bad_onu_count: 15, bad_onu_pct: 30, bad_olt_count: 2, bad_olt_pct: 80, onu_problem: 1, olt_problem: 1},
+    {olt: 'OLT-2', port: 'gpon-olt_1/1/2', online_count: 10, total_count: 12, bad_onu_count: 5, bad_onu_pct: 80, bad_olt_count: 12, bad_olt_pct: 25, onu_problem: 1, olt_problem: 0},
+  ]), ui);
+  const order = () => Array.from(
+    element('sig-ports-tbody').innerHTML.matchAll(/<td>(OLT-\d)<\/td>/g),
+    m => m[1],
+  );
+
+  ui.sigSortPorts('bad_onu_cnt');
+  assert.deepEqual(order(), ['OLT-1', 'OLT-2']);
+  ui.sigSortPorts('bad_onu_cnt');
+  assert.deepEqual(order(), ['OLT-2', 'OLT-1']);
+
+  ui.sigSortPorts('bad_onu');
+  assert.deepEqual(order(), ['OLT-2', 'OLT-1']);
+
+  ui.sigSortPorts('bad_olt_cnt');
+  assert.deepEqual(order(), ['OLT-2', 'OLT-1']);
+
+  ui.sigSortPorts('bad_olt');
+  assert.deepEqual(order(), ['OLT-1', 'OLT-2']);
+});
