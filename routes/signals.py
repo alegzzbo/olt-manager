@@ -466,6 +466,8 @@ def signals_history():
     sn_changes = []
     prev_pt = None
     for r in pts_raw:
+        if r.get("dn_atten_x100") is None and r.get("up_atten_x100") is None:
+            continue
         pt = {
             "ts": int(r["ts"]),
             "sn": r.get("sn") or "",

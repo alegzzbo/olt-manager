@@ -6,6 +6,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
@@ -612,6 +613,135 @@ class SignalRoutesAndOxidizedVendorTests(unittest.TestCase):
             )
             self.assertEqual(r.status_code, 200)
             sig_rpc.assert_called_once_with()
+
+
+class SignalMissingPowerAndRaceTests(unittest.TestCase):
+    def setUp(self):
+        _temp_sqlite_db(self)
+
+    def test_collect_rechecks_phase_when_online_onu_loses_power(self):
+        from snmp import _ZTE_PROFILES
+        p_c300 = _ZTE_PROFILES["c300"]
+        pidx = p_c300["encode"](1, 1, 5)
+
+        class FakeSession:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def getbulk(self, base):
+                if base == p_c300["phase"]:
+                    yield f"{base}.{pidx}.1", 3  # went offline mid-poll
+                    yield f"{base}.{pidx}.2", 3  # stays online without DDM
+                elif base == p_c300["sn_port"]:
+                    yield f"{base}.{pidx}.1", b"ZTEG" + bytes.fromhex("00000001")
+                    yield f"{base}.{pidx}.2", b"ZTEG" + bytes.fromhex("00000002")
+                elif base == p_c300["olt_tx"]:
+                    yield f"{base}.{(1<<28)|(1<<16)|(1<<8)|5}", 6500
+                elif base == p_c300["olt_rx"]:
+                    yield f"{base}.{pidx}.1", -24950
+                    yield f"{base}.{pidx}.2", -21050
+
+            async def get_many(self, oids):
+                if any(oid.startswith(p_c300["phase"] + ".") for oid in oids):
+                    return {
+                        f"{p_c300['phase']}.{pidx}.1": 4,  # DyingGasp
+                        f"{p_c300['phase']}.{pidx}.2": 3,  # working
+                    }
+                return {oid: 65535 for oid in oids}
+
+        sess = FakeSession()
+        with patch("snmp._profile", new=AsyncMock(return_value=p_c300)), \
+             patch("snmp._session", side_effect=lambda *a, **k: sess):
+            snap = asyncio.run(sm.collect_olt_signals_async("192.0.2.20", "pub", "zte"))
+
+        self.assertEqual(snap["online_onus"], 1)
+        by_iface = {o["onu_iface"]: o for o in snap["onus"]}
+        self.assertFalse(by_iface["gpon-onu_1/1/5:1"]["is_online"])
+        self.assertTrue(by_iface["gpon-onu_1/1/5:2"]["is_online"])
+
+    def test_ingest_preserves_same_sn_and_clears_new_sn_without_empty_history(self):
+        cfg = sm.normalize_signal_monitor_settings({"enabled": True, "deadband_db": 0.5})
+        t0 = 1_767_100_000
+
+        def snap(sn, dn, up, onu_rx, olt_rx):
+            return {
+                "onus": [{
+                    "port": "gpon-olt_1/2/5",
+                    "onu_iface": "gpon-onu_1/2/5:29",
+                    "sn": sn,
+                    "is_online": True,
+                    "dn_atten": dn,
+                    "up_atten": up,
+                    "onu_rx": onu_rx,
+                    "olt_rx": olt_rx,
+                    "olt_tx": 6.53,
+                    "onu_tx": 1.92 if dn is not None else None,
+                }],
+                "total_onus": 1,
+                "online_onus": 1,
+                "duration_ms": 10,
+            }
+
+        r1 = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", snap("SN_OLD", 29.79, 26.79, -23.28, -24.87), cfg, now_ts=t0, notify=False)
+        self.assertEqual(r1["history_written"], 1)
+
+        # Same SN returns online with NULL attenuation (transient DDM miss): keep previous reading, no empty history.
+        r2 = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", snap("SN_OLD", None, None, None, -24.95), cfg, now_ts=t0 + 7200, notify=False)
+        self.assertEqual(r2["history_written"], 0)
+        with db_mod.db_conn() as conn:
+            cur = db_mod.fetchone(conn, "SELECT dn_atten_x100, up_atten_x100, onu_rx_x100, olt_rx_x100 FROM signal_onu_current WHERE onu_iface='gpon-onu_1/2/5:29'")
+        self.assertEqual((cur["dn_atten_x100"], cur["up_atten_x100"], cur["onu_rx_x100"], cur["olt_rx_x100"]), (2979, 2679, -2328, -2495))
+
+        # Different SN with NULL attenuation: do NOT carry over old modem values, no empty history.
+        r3 = sm.ingest_olt_snapshot("OLT-1", "192.0.2.1", snap("SN_NEW", None, None, None, -21.05), cfg, now_ts=t0 + 14400, notify=False)
+        self.assertEqual(r3["history_written"], 0)
+        with db_mod.db_conn() as conn:
+            cur2 = db_mod.fetchone(conn, "SELECT dn_atten_x100, up_atten_x100, onu_rx_x100, olt_rx_x100 FROM signal_onu_current WHERE onu_iface='gpon-onu_1/2/5:29'")
+            hist_cnt = db_mod.fetchone(conn, "SELECT COUNT(*) AS n FROM signal_history")["n"]
+        self.assertEqual((cur2["dn_atten_x100"], cur2["up_atten_x100"], cur2["onu_rx_x100"], cur2["olt_rx_x100"]), (None, None, None, -2105))
+        self.assertEqual(hist_cnt, 1)
+
+    def test_history_api_filters_empty_attenuation_points(self):
+        from routes.signals import signals_bp
+        app = Flask(__name__)
+        app.secret_key = "test"
+        app.register_blueprint(signals_bp)
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess["user"] = "admin"
+            sess["role"] = "admin"
+
+        now_ts = int(time.time())
+        with db_mod.db_conn() as conn:
+            sn_id = int(db_mod.execute(conn, "INSERT INTO signal_sn (sn) VALUES ('SN_TEST')"))
+            onu_id = int(db_mod.execute(
+                conn,
+                "INSERT INTO signal_onu_current (olt, port, onu_iface, sn_id, sn, is_online, updated_at) "
+                "VALUES ('OLT-1', 'gpon-olt_1/2/5', 'gpon-onu_1/2/5:29', ?, 'SN_TEST', 1, ?)",
+                (sn_id, now_ts),
+            ))
+            db_mod.execute(
+                conn,
+                "INSERT INTO signal_history (onu_id, ts, sn_id, dn_atten_x100, up_atten_x100, onu_rx_x100, olt_rx_x100) "
+                "VALUES (?, ?, ?, 2979, 2679, -2328, -2487)",
+                (onu_id, now_ts - 7200, sn_id),
+            )
+            db_mod.execute(
+                conn,
+                "INSERT INTO signal_history (onu_id, ts, sn_id, dn_atten_x100, up_atten_x100, onu_rx_x100, olt_rx_x100) "
+                "VALUES (?, ?, ?, NULL, NULL, NULL, -2495)",
+                (onu_id, now_ts - 1800, sn_id),
+            )
+
+        with patch("db.load_users", return_value={"admin": {"role": "admin"}}):
+            resp = client.get("/api/signals/history?olt=OLT-1&onu_iface=gpon-onu_1/2/5:29&days=7")
+        self.assertEqual(resp.status_code, 200)
+        pts = resp.get_json()["points"]
+        self.assertEqual(len(pts), 1)
+        self.assertEqual(pts[0]["dn_atten"], 29.79)
 
 
 if __name__ == "__main__":

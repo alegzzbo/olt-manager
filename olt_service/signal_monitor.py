@@ -626,7 +626,7 @@ async def collect_olt_signals_async(
     if not host or not community:
         raise ValueError("host and SNMP community are required")
 
-    from snmp import _profile, _zte_onu_rx_dbm, _zte_sn_decode, forget_platform
+    from snmp import _profile, _session, _zte_onu_rx_dbm, _zte_sn_decode, forget_platform
 
     t0 = time.monotonic()
     P = await _profile(host, community, timeout=min(timeout, 5.0))
@@ -715,6 +715,34 @@ async def collect_olt_signals_async(
             host, community, P, online_coords, timeout=max(15.0, min(timeout, 25.0))
         )
 
+    missing_power = [
+        c for c in online_coords
+        if onu_rx_map.get(c[0]) is None and onu_tx_map.get(c[0]) is None
+    ]
+    if 0 < len(missing_power) <= 32:
+        try:
+            enc = P["encode"]
+            phase_base = P["phase"]
+            oids: list[str] = []
+            oid_to_idx: dict[str, str] = {}
+            for idx, sh, sl, po, onu_id in missing_power:
+                oid = f"{phase_base}.{enc(sh, sl, po)}.{onu_id}"
+                oids.append(oid)
+                oid_to_idx[oid] = idx
+            async with _session(host, community, timeout=min(timeout, 10.0)) as sess:
+                recheck = await sess.get_many(oids)
+            for oid, raw in (recheck or {}).items():
+                idx = oid_to_idx.get(str(oid).lstrip("."))
+                if not idx or raw is None:
+                    continue
+                try:
+                    if int(raw) != working_val:
+                        online_set.discard(idx)
+                except (TypeError, ValueError):
+                    continue
+        except Exception as exc:
+            log.debug("signal_monitor phase recheck failed on %s: %r", host, exc)
+
     onus: list[dict[str, Any]] = []
     for idx in sorted(all_idx):
         port_short = idx.split(":")[0]
@@ -780,7 +808,7 @@ def _should_record_history(
 ) -> bool:
     if not is_online:
         return False
-    if dn_x100 is None and up_x100 is None and onu_rx_x100 is None and olt_rx_x100 is None:
+    if dn_x100 is None and up_x100 is None:
         return False
     if not prev_hist_ts:
         return True
@@ -1186,8 +1214,11 @@ def ingest_olt_snapshot(
                     new_onu_records.append((onu_id, sn, True, dn_x100, up_x100, onu_rx_x100, olt_rx_x100, ts_now))
             else:
                 onu_id = int(prev["id"])
+                prev_sn_id = int(prev.get("sn_id") or 0)
                 eff_sn = sn or str(prev.get("sn") or "")
-                eff_sn_id = sn_id if sn else int(prev.get("sn_id") or 0)
+                eff_sn_id = sn_id if sn else prev_sn_id
+                sn_changed = bool(eff_sn_id and prev_sn_id and eff_sn_id != prev_sn_id)
+                keep_prev = not sn_changed
                 write_hist = _should_record_history(
                     is_online=is_online,
                     dn_x100=dn_x100,
@@ -1206,7 +1237,7 @@ def ingest_olt_snapshot(
                 last_h_dn = dn_x100 if write_hist else prev.get("last_hist_dn_x100")
                 last_h_up = up_x100 if write_hist else prev.get("last_hist_up_x100")
                 last_h_sn = eff_sn_id if write_hist else int(prev.get("last_hist_sn_id") or 0)
-                # Keep last known optical reading on offline ONUs for operator reference.
+                # Keep last known optical reading for the same SN on offline or transient DDM miss.
                 execute(
                     conn,
                     "UPDATE signal_onu_current SET "
@@ -1217,12 +1248,12 @@ def ingest_olt_snapshot(
                     "WHERE id=?",
                     (
                         port, eff_sn_id, eff_sn, 1 if is_online else 0,
-                        dn_x100 if is_online else prev.get("dn_atten_x100"),
-                        up_x100 if is_online else prev.get("up_atten_x100"),
-                        onu_rx_x100 if is_online else prev.get("onu_rx_x100"),
-                        olt_rx_x100 if is_online else prev.get("olt_rx_x100"),
+                        dn_x100 if (is_online and dn_x100 is not None) else (prev.get("dn_atten_x100") if keep_prev else None),
+                        up_x100 if (is_online and up_x100 is not None) else (prev.get("up_atten_x100") if keep_prev else None),
+                        onu_rx_x100 if (is_online and onu_rx_x100 is not None) else (prev.get("onu_rx_x100") if keep_prev else None),
+                        olt_rx_x100 if (is_online and olt_rx_x100 is not None) else (prev.get("olt_rx_x100") if keep_prev else None),
                         olt_tx_x100 if olt_tx_x100 is not None else prev.get("olt_tx_x100"),
-                        onu_tx_x100 if is_online else prev.get("onu_tx_x100"),
+                        onu_tx_x100 if (is_online and onu_tx_x100 is not None) else (prev.get("onu_tx_x100") if keep_prev else None),
                         ts_now, last_h_ts, last_h_dn, last_h_up, last_h_sn, onu_id,
                     ),
                 )
