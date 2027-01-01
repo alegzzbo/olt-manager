@@ -1892,6 +1892,33 @@ def _subscriber_summaries(c, rows, login, subscriber):
         row['subscriber_summary'] = summaries.get(row['id'])
 
 
+def _login_hits(c, login, subscriber=''):
+    # Walk from matching sessions to their parents before pagination.
+    # A pending Stop takes priority when OLT and port alerts overlap.
+    predicate, values = _login_filter(c, login, subscriber)
+    prefix = f'''WITH RECURSIVE hits(iid, restored) AS (
+        SELECT incident_id, recovered FROM incident_sessions WHERE {predicate}
+        UNION
+        SELECT i.parent_id, h.restored FROM incidents i JOIN hits h ON i.id=h.iid
+        WHERE i.parent_id<>0
+    ) '''
+    join = ''' JOIN (SELECT iid, MIN(restored) AS login_recovered
+              FROM hits GROUP BY iid) AS login_hits ON login_hits.iid=incidents.id'''
+    return prefix, join, values
+
+
+def active_incidents_by_login(login: str) -> dict:
+    """Check all active roots without loading session details or paginating."""
+    with db_conn() as c:
+        prefix, join, values = _login_hits(c, login)
+        rows = fetchall(c, f'''{prefix}SELECT id, login_recovered FROM incidents{join}
+                            WHERE status IN (?,?) AND parent_id=0 ORDER BY id DESC''',
+                        (*values, *ACTIVE))
+    return {'login': login, 'in_incident': bool(rows),
+            'pending': any(not r['login_recovered'] for r in rows),
+            'incident_ids': [r['id'] for r in rows]}
+
+
 def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', date_to='',
                   sort='', order='desc', by_closure=False, search='', login='', subscriber='',
                   from_offset=None, to_offset=None) -> dict:
@@ -1927,17 +1954,8 @@ def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', 
         login, subscriber = login.strip(), subscriber.strip()
         prefix, source, columns = '', 'incidents', 'incidents.*'
         if login or subscriber:
-            predicate, values = _login_filter(c, login, subscriber)
-            # Walk from matching sessions to their parents before pagination.
-            # A pending Stop takes priority when OLT and port alerts overlap.
-            prefix = f'''WITH RECURSIVE hits(iid, restored) AS (
-                SELECT incident_id, recovered FROM incident_sessions WHERE {predicate}
-                UNION
-                SELECT i.parent_id, h.restored FROM incidents i JOIN hits h ON i.id=h.iid
-                WHERE i.parent_id<>0
-            ) '''
-            source += ''' JOIN (SELECT iid, MIN(restored) AS login_recovered
-                          FROM hits GROUP BY iid) AS login_hits ON login_hits.iid=incidents.id'''
+            prefix, join, values = _login_hits(c, login, subscriber)
+            source += join
             columns += ', login_hits.login_recovered'
             args = [*values, *args]
         total = fetchone(c, f'{prefix}SELECT COUNT(*) AS n FROM {source} WHERE {where}', tuple(args))['n']

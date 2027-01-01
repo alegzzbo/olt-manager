@@ -1453,6 +1453,49 @@ def v1_olt_state_all(olt_name):
         return _safe_err(e)
 
 
+@api_v1.get('/signals/history')
+@api_required
+def v1_signals_history():
+    """Saved optical measurements by serial number or OLT and ONU interface."""
+    from routes.signals import signal_history_data
+    from validators import safe_onu_iface
+
+    sn = request.args.get('sn', '').strip().upper()
+    olt = request.args.get('olt', '').strip()
+    iface = request.args.get('onu_iface', '').strip()
+    if (sn and (olt or iface)) or (not sn and not (olt and iface)):
+        return err('Provide sn or both olt and onu_iface')
+    if len(sn) > 64:
+        return err('sn must contain at most 64 characters')
+    days = request.args.get('days', '30').strip()
+    if not re.fullmatch(r'[0-9]{1,3}', days) or int(days) > 365:
+        return err('days must be an integer from 0 to 365')
+    if iface:
+        try:
+            iface = safe_onu_iface(iface)
+        except ValueError:
+            return err('Invalid onu_iface')
+    try:
+        return ok(signal_history_data(olt, iface, sn, int(days)))
+    except Exception as e:
+        return _safe_err(e)
+
+
+@api_v1.get('/incidents/by_login')
+@api_required
+def v1_incidents_by_login():
+    """Exact RADIUS login membership and outstanding Stops in active incidents."""
+    from incidents import active_incidents_by_login
+
+    login = request.args.get('login', '').strip()
+    if not login or len(login) > 128:
+        return err('login must contain 1 to 128 characters')
+    try:
+        return ok(active_incidents_by_login(login))
+    except Exception as e:
+        return _safe_err(e)
+
+
 @api_v1.get('/address/by_sn')
 @api_required
 def v1_address_by_sn():

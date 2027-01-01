@@ -440,16 +440,25 @@ def signals_onus():
 @signals_bp.get("/api/signals/history")
 @login_required
 def signals_history():
-    cfg = normalize_signal_monitor_settings(load_settings().get("signal_monitor"))
     olt = (request.args.get("olt") or "").strip()
     onu_iface = _norm_port_filter(request.args.get("onu_iface") or "")
     sn_query = (request.args.get("sn") or "").strip().upper()
     days = _parse_int(request.args.get("days"), 30, 0, 365)
-    cutoff_ts = (int(time.time()) - days * 86400) if days > 0 else 0
-
     if not ((olt and onu_iface) or sn_query):
         return jsonify({"error": "Укажите olt и onu_iface либо sn"}), 400
+    return jsonify(signal_history_data(olt, onu_iface, sn_query, days))
 
+
+def signal_history_data(olt: str, onu_iface: str, sn_query: str, days: int) -> dict:
+    """Read the same saved measurements for the session and v1 APIs."""
+    from parsers import resolve_olt_name
+
+    settings = load_settings()
+    cfg = normalize_signal_monitor_settings(settings.get("signal_monitor"))
+    if olt:
+        # Removed OLTs may still have history under their stored name.
+        olt = resolve_olt_name(olt, settings.get("olts", [])) or olt
+    cutoff_ts = (int(time.time()) - days * 86400) if days > 0 else 0
     duplicate_online = False
     with db_conn() as db:
         current = None
@@ -596,7 +605,7 @@ def signals_history():
         if pt["sn"]:
             prev_pt = pt
 
-    return jsonify({
+    return {
         "mode": mode,
         "current": current,
         "duplicate_online": duplicate_online,
@@ -608,7 +617,7 @@ def signals_history():
             "atten_olt": float(cfg["atten_olt_threshold"]),
         },
         "days": days,
-    })
+    }
 
 
 @signals_bp.post("/api/signals/poll")

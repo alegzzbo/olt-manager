@@ -233,7 +233,7 @@ curl -fsS http://127.0.0.1:5000/api/version
 
 ## 7. Подхватывать правки Python внутри работающего контейнера
 
-Для разработки на Linux-сервере есть готовое [дополнение к Quadlet](../podman/olt-man-podman.container.d/20-watch-python.conf). Оно монтирует каталог хоста `/srv/olt-man-src` в `/app` и включает встроенный наблюдатель Gunicorn. Когда меняется загруженный Python-модуль, Gunicorn запускает новый рабочий процесс. ID контейнера и образ остаются прежними. Во время замены процесса обрываются его фоновые задачи и пересоздаются Telnet-сессии, поэтому выполняйте правки между переносами и регистрациями ONU. [Настройки reload в Gunicorn](https://gunicorn.org/reference/settings/#reload)
+Для разработки на Linux-сервере есть готовое [дополнение к Quadlet](../deploy/olt-man-podman.container.d/20-watch-python.conf). Оно монтирует каталог хоста `/srv/olt-man-src` в `/app` и включает встроенный наблюдатель Gunicorn. Когда меняется загруженный Python-модуль, Gunicorn запускает новый рабочий процесс. ID контейнера и образ остаются прежними. Во время замены процесса обрываются его фоновые задачи и пересоздаются Telnet-сессии, поэтому выполняйте правки между переносами и регистрациями ONU. [Настройки reload в Gunicorn](https://gunicorn.org/reference/settings/#reload)
 
 **Включить один раз.** Команды рассчитаны на запущенный контейнер `olt-man` из раздела 5, системный Podman и исходный каталог, который ещё не создан. Выполняйте их из корня репозитория либо скопируйте на сервер один файл `20-watch-python.conf` и укажите его путь в команде `install`. Сначала убедитесь, что рабочие данные уже вынесены в MariaDB или в SQLite на отдельном томе `/data`. Каталог с кодом будет доступен контейнеру только для чтения.
 
@@ -247,7 +247,7 @@ sudo test -f /srv/olt-man-src/config.py && sudo test -f /srv/olt-man-src/routes/
 Копирование сохраняет фактический `config.py` из контейнера. Если каталог уже есть, сверьте его версию и конфигурацию перед подключением. Пользователю контейнера (UID 10001) нужны права чтения файлов и прохода по каталогам. Если вы уже задаёте `GUNICORN_CMD_ARGS`, объедините существующие параметры с двумя опциями из дополнения. Для этого режима требуется запуск без `--preload`, как в штатной конфигурации проекта.
 
 ```bash
-sudo install -D -m 644 podman/olt-man-podman.container.d/20-watch-python.conf \
+sudo install -D -m 644 deploy/olt-man-podman.container.d/20-watch-python.conf \
   /etc/containers/systemd/olt-man-podman.container.d/20-watch-python.conf
 sudo systemctl daemon-reload
 sudo systemctl restart olt-man-podman.service

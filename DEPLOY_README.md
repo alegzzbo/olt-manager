@@ -56,3 +56,25 @@ sudo journalctl -u olt-man -f
 Перед открытием доступа проверьте настройки сети, БД и пароли оборудования. На чистой установке задайте `OLT_INITIAL_ADMIN_PASSWORD` (12–1024 символа) в защищённом окружении сервиса. После первого запуска и входа удалите переменную и смените пароль. Существующие пользователи не изменяются.
 
 Дополнительные инструкции находятся в `docs/ADMIN_GUIDE.md`. `deploy.sh` намеренно не включён: в исходном проекте он копирует только часть файлов в жёстко заданный каталог.
+
+## Проверка ротации ключей перед запуском systemd
+
+Дополнение [10-key-rotation-guard.conf](deploy/10-key-rotation-guard.conf) для `olt-man.service` вызывает команду `guard` из [tools/rotate_olt_secrets.py](tools/rotate_olt_secrets.py). Путь в `ExecStartPre` указывает на установленную копию. Дополнение включается отдельно и не меняет запуск контейнера Podman.
+
+Выполните команды из корня проверенного дистрибутива, в который у пользователя приложения нет доступа на запись. Проверка запускается от root. При первой установке создайте каталог восстановления, если он ещё не существует.
+
+```bash
+sudo install -d -o root -g root -m 0700 /etc/olt-man/recovery
+sudo install -d -o root -g root -m 0755 /usr/local/libexec/olt-man
+sudo install -o root -g root -m 0755 tools/rotate_olt_secrets.py /usr/local/libexec/olt-man/rotate_olt_secrets.py
+sudo /usr/bin/python3 -I /usr/local/libexec/olt-man/rotate_olt_secrets.py guard --recovery-dir /etc/olt-man/recovery
+```
+
+После успешной проверки установите дополнение. Оно сработает при следующем запуске службы.
+
+```bash
+sudo install -D -o root -g root -m 0644 deploy/10-key-rotation-guard.conf /etc/systemd/system/olt-man.service.d/10-key-rotation-guard.conf
+sudo systemctl daemon-reload
+```
+
+Команда проверяет каталог восстановления (владелец root, режим `0700`) и файлы `rotation-*.json` (владелец root, режим `0600`). Пустой каталог допустим. Каждый журнал должен содержать статус `committed_verified` (ротация проверена) или `recovered` (восстановление завершено). При ошибке служба не запускается. Проверка не меняет ключи, БД или журналы. Перед повторным запуском выясните причину по `sudo journalctl -u olt-man.service` и при необходимости завершите восстановление.
