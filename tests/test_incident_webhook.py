@@ -165,9 +165,35 @@ class AlertmanagerWebhookTests(unittest.TestCase):
         detail = incidents.get_incident(root, login='User0')
         session, = detail['sessions']
         self.assertEqual((session['incident_id'], session['recovered']), (port, 0))
+        summary = row['subscriber_summary']
+        self.assertEqual((summary['count'], summary['pending']), (1, 1))
+        self.assertEqual(summary['session']['recovered'], 0)
+        self.assertEqual(summary['session']['stopped_at_utc'], session['stopped_at_utc'])
         self.assertFalse(incidents.list_incidents(login='user'))
         self.assertFalse(incidents.list_incidents(login='user0', search='other'))
         self.assertFalse(incidents.list_incidents(login='user0', date_from='2026-01-01'))
+
+    def test_archive_subscriber_timeline_uses_one_session_and_not_incident_closure(self):
+        iid = self._stale('OLT', 12, 2)
+        with db_conn() as c:
+            execute(c, "UPDATE incidents SET status='closed', started_at='2026-12-20 09:00:00', "
+                       "closed_at='2026-12-25 16:00:00' WHERE id=?", (iid,))
+            execute(c, "UPDATE incident_sessions SET stopped_at='2026-12-20 09:01:00', "
+                       "started_at='2026-12-20 09:07:18' WHERE incident_id=? AND login='user1'", (iid,))
+        row, = incidents.list_incidents(archive=True, subscriber='USER1')
+        self.assertEqual(row['closed_at'], '2026-12-25 16:00:00')
+        self.assertEqual(row['login_recovered'], 0)  # user10 and user11 still pending
+        summary = row['subscriber_summary']
+        self.assertEqual((summary['count'], summary['pending']), (3, 2))
+        session = summary['session']
+        self.assertEqual((session['login'], session['recovered']), ('user1', 1))
+        self.assertEqual(session['started_at'], '2026-12-20 09:07:18')
+        detail, = incidents.get_incident(iid, login='user1')['sessions']
+        for field in ('stopped_at', 'started_at', 'stopped_at_utc', 'started_at_utc'):
+            self.assertEqual(session[field], detail[field])
+        broad, = incidents.list_incidents(archive=True, subscriber='user')
+        self.assertEqual(broad['subscriber_summary'], {'count': 12, 'pending': 10})
+        self.assertNotIn('subscriber_summary', incidents.list_incidents(archive=True)[0])
 
     def test_subscriber_search_precedes_list_and_card_limits(self):
         first = self._stale('first', 1002, 1002)
@@ -176,6 +202,7 @@ class AlertmanagerWebhookTests(unittest.TestCase):
         result = incidents.incident_page(login='user1001', per_page=1, page=2)
         self.assertEqual((result['total'], result['incidents'][0]['id']), (2, first))
         self.assertEqual(result['incidents'][0]['login_recovered'], 1)
+        self.assertEqual(result['incidents'][0]['subscriber_summary']['session']['login'], 'user1001')
         session, = incidents.get_incident(second, login='user1001')['sessions']
         self.assertEqual(session['login'], 'user1001')
         self.assertNotIn('login_recovered', incidents.list_incidents()[0])

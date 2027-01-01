@@ -72,6 +72,30 @@ test('incident timestamps use browser time, preserve UTC and measure elapsed tim
     stopped_at_utc:'2026-10-25T00:56:30Z', started_at_utc:'2026-10-25T01:05:00Z'}), '00:08:30');
 });
 
+test('collapsed incidents show the subscriber outage before the overall archive dates', () => {
+  const {context: ui, element} = diagnostics();
+  const out = element('inc-out');
+  const wrapper = {scrollLeft:0};
+  out.querySelector = () => wrapper;
+  const session = {login:'user<1>', recovered:1, stopped_at:'2026-12-20 10:00:00',
+    started_at:'2026-12-20 10:06:18'};
+  ui.row = {id:25, title:'Test OLT', status:'closed', started_at:'2026-12-20 09:58:00',
+    closed_at:'2026-12-25 16:00:00', login_recovered:0,
+    subscriber_summary:{count:3, pending:2, session}};
+  vm.runInContext('_incArchive = 1; _incList = [row]; incRender()', ui);
+  assert.match(out.innerHTML, /Абонент · RADIUS.*Объект.*Начало аварии.*Закрытие аварии/s);
+  assert.match(out.innerHTML, /user&lt;1&gt;.*Перерыв 00:06:18.*Stop.*2026-12-20 10:00:00.*Start.*2026-12-20 10:06:18.*Ещё совпадений 2.*2026-12-25 16:00:00/s);
+  Object.assign(session, {recovered:0, onu_up:1, onu_up_at:'2026-12-20 10:03:00'});
+  const pending = ui._incSubscriberHtml(ui.row);
+  assert.match(pending, /Нет подтверждения.*Подъём ONU.*10:03:00/s);
+  assert.doesNotMatch(pending, /Перерыв|10:06:18/);
+  delete ui.row.subscriber_summary.session;
+  assert.match(ui._incSubscriberHtml(ui.row), /Совпадений 3.*Со Start 1 · Без Start 2/s);
+  delete ui.row.login_recovered;
+  ui.incRender();
+  assert.doesNotMatch(out.innerHTML, /Абонент · RADIUS|Совпадений/);
+});
+
 test('incident recovery shows separate ratios and filters for ONU and RADIUS', async () => {
   const {context: ui, element} = diagnostics('<div id="inc-sess-tables"></div><input id="inc-sess-filter"><select id="inc-sess-port"></select>');
   ui.incident = {

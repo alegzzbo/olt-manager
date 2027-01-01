@@ -7538,16 +7538,22 @@ function incSortBy(key){
   sort.key = key;
   return incLoad(1);
 }
-function _incHeaders(){
+function _incHeaders(subscriber = false){
   const sort = _incSort[_incArchive];
   return _incColumns.map(([key, label]) => {
     if(!_incArchive && (key === 'closed_at' || key === 'close_reason')) return '';
+    if(subscriber){
+      if(key === 'started_at') label = 'Начало аварии';
+      if(key === 'closed_at') label = 'Закрытие аварии';
+      if(key === 'status') label = 'Статус аварии';
+    }
     const active = sort.key === key;
     const asc = sort.order === 'asc';
     const aria = active ? ` aria-sort="${asc ? 'ascending' : 'descending'}"` : '';
     const arrow = active ? (asc ? '↑' : '↓') : '↕';
+    const extra = subscriber && key === 'id' ? '<th scope="col">Абонент · RADIUS</th>' : '';
     return `<th scope="col"${aria}><button type="button" class="inc-sort" data-sort="${key}"
-      onclick="incSortBy('${key}')" title="Сортировать по полю «${label}»">${label} <span aria-hidden="true">${arrow}</span></button></th>`;
+      onclick="incSortBy('${key}')" title="Сортировать по полю «${label}»">${label} <span aria-hidden="true">${arrow}</span></button></th>${extra}`;
   }).join('');
 }
 function _incBadges(i){
@@ -7636,6 +7642,26 @@ function _incSearchFocus(){
   if(el?.id !== 'inc-sess-filter') return;
   return {value:el.value, start:el.selectionStart, end:el.selectionEnd};
 }
+function _incSubscriberHtml(i){
+  const summary = i.subscriber_summary;
+  if(!summary) return i.login_recovered ? '<span class="badge bok2">Есть Start</span>'
+                                      : '<span class="badge bwarn2">Нет подтверждения Start</span>';
+  const {count, pending, session: s} = summary;
+  if(!s) return `<b>Совпадений ${count}</b>
+    <div class="inc-match-count">Со Start ${count - pending} · Без Start ${pending}</div>`;
+  const duration = s.recovered && _incOutageDuration(s);
+  const name = s.login || s.mac || s.onu || s.port || '—';
+  const start = s.recovered ? (_incTime(s, 'started_at') ? _incTimeHtml(s, 'started_at') : 'Время неизвестно')
+                            : 'Нет подтверждения';
+  return `<div class="inc-match">
+    <div class="inc-match-head"><strong>${E(name)}</strong>
+      ${duration ? `<span class="badge bok2">Перерыв ${duration}</span>` : ''}</div>
+    <div><span>Stop</span> ${_incTimeHtml(s, 'stopped_at')}</div>
+    <div class="${s.recovered ? 'inc-match-up' : 'inc-match-wait'}"><span>Start</span> ${start}</div>
+    ${!s.recovered && s.onu_up ? `<div>Подъём ONU · ${_incTimeHtml(s, 'onu_up_at')}</div>` : ''}
+    ${count > 1 ? `<div class="inc-match-count">Ещё совпадений ${count - 1}</div>` : ''}
+  </div>`;
+}
 function incRender(){
   const el = document.getElementById('inc-out');
   if(!el) return;
@@ -7656,12 +7682,11 @@ function incRender(){
     return (reason ? E(reason) : '—') + (by ? ` <span style="font-size:10px;color:var(--txt3)">(${E(by)})</span>` : '');
   };
   const subscriber = _incList[0].login_recovered != null;
-  el.innerHTML = `<div class="tw"><table><thead><tr>${_incHeaders()}${subscriber ? '<th>Абонент · RADIUS</th>' : ''}<th></th></tr></thead><tbody>` +
+  el.innerHTML = `<div class="tw"><table><thead><tr>${_incHeaders(subscriber)}<th></th></tr></thead><tbody>` +
     _incList.map(i => `<tr data-inc-id="${i.id}" class="${_incCurr && _incCurr.id === i.id ? 'sel' : ''}" style="cursor:pointer" onclick="incOpen(${i.id})">
-      <td>${i.id}</td><td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
+      <td>${i.id}</td>${subscriber ? `<td>${_incSubscriberHtml(i)}</td>` : ''}<td>${E(i.title)}${i.scope==='rca'?' <span class="badge">RCA</span>':((i.affected_ports||[]).length>1?' <span class="badge">+'+((i.affected_ports||[]).length-1)+'</span>':'')}</td>
       <td>${_incTimeHtml(i,'started_at')}</td>${_incArchive ? `<td>${_incTimeHtml(i,'closed_at')}</td>` : ''}<td>${i.peak_stops}</td>
       <td>${_incRecovery(i)}</td><td>${_incPending(i)}</td><td>${_incBadges(i)}</td>${_incArchive ? `<td>${closeCell(i)}</td>` : ''}<td>${_incStatus(i)}</td>
-      ${subscriber ? `<td>${i.login_recovered ? '<span class="badge bok2">Есть Start</span>' : '<span class="badge bwarn2">Нет подтверждения Start</span>'}</td>` : ''}
       <td><button class="btn bg bsm bic" title="Открыть диагностику" onclick="event.stopPropagation();incDiag(${i.id})">🔍</button></td></tr>`).join('') + '</tbody></table></div>';
   el.querySelector('.tw').scrollLeft = scrollLeft;
   if(focusedSort) el.querySelector(`.inc-sort[data-sort="${focusedSort}"]`)?.focus({preventScroll:true});

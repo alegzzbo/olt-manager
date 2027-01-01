@@ -1846,6 +1846,52 @@ def _date_bound(day: str, clock: str, offset: int | None) -> str:
     return datetime.datetime.fromisoformat(value).replace(tzinfo=zone).astimezone().strftime('%Y-%m-%d %H:%M:%S')
 
 
+# A subscriber can occur at several levels of a merged incident. The list and
+# the expanded card must take all timestamps from the same representative row.
+_SESSION_PICK = ("COALESCE(MIN(CASE WHEN recovered=0 AND onu_up=0 THEN id END), "
+                 "MIN(CASE WHEN recovered=0 THEN id END), MIN(CASE WHEN onu_up=0 THEN id END), MIN(id))")
+
+
+def _subscriber_summaries(c, rows, login, subscriber):
+    """Fetch one summary per visible incident, including its merged children."""
+    ids = [row['id'] for row in rows]
+    ph = ','.join('?' for _ in ids)
+    predicate, values = _login_filter(c, login, subscriber)
+    exact, exact_values = _login_filter(c, login or subscriber)
+    sql = f"""
+        WITH RECURSIVE tree(root_id, iid) AS (
+            SELECT id, id FROM incidents WHERE id IN ({ph})
+            UNION
+            SELECT t.root_id, i.id FROM tree t JOIN incidents i ON i.parent_id=t.iid
+        ), picked AS (
+            SELECT root_id, {_SESSION_PICK} AS sid
+            FROM tree JOIN incident_sessions ON incident_id=iid
+            WHERE {predicate} GROUP BY root_id, skey
+        ), candidates AS (
+            SELECT root_id, sid, recovered, CASE WHEN {exact} THEN sid END AS exact_id
+            FROM picked JOIN incident_sessions ON id=sid
+        ), summary AS (
+            SELECT root_id, COUNT(*) AS n, COUNT(CASE WHEN recovered=0 THEN 1 END) AS pending,
+                   CASE WHEN COUNT(*)=1 THEN MIN(sid)
+                        WHEN COUNT(exact_id)=1 THEN MIN(exact_id) END AS match_id
+            FROM candidates GROUP BY root_id
+        )
+        SELECT root_id, n, pending, match_id, login, mac, onu, port,
+               stopped_at, started_at, recovered, onu_up, onu_up_at
+        FROM summary LEFT JOIN incident_sessions ON id=match_id
+    """
+    summaries = {}
+    for item in fetchall(c, sql, (*ids, *values, *exact_values)):
+        iid = item.pop('root_id')
+        summary = {'count': item.pop('n'), 'pending': item.pop('pending')}
+        if item.pop('match_id') is not None:
+            _add_utc(item, 'stopped_at', 'started_at', 'onu_up_at')
+            summary['session'] = item
+        summaries[iid] = summary
+    for row in rows:
+        row['subscriber_summary'] = summaries.get(row['id'])
+
+
 def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', date_to='',
                   sort='', order='desc', by_closure=False, search='', login='', subscriber='',
                   from_offset=None, to_offset=None) -> dict:
@@ -1899,6 +1945,8 @@ def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', 
         rows = fetchall(c, f'{prefix}SELECT {columns} FROM {source} WHERE {where} '
                         f'ORDER BY {ordering} LIMIT ? OFFSET ?',
                         (*args, per_page, (page - 1) * per_page))
+        if rows and (login or subscriber):
+            _subscriber_summaries(c, rows, login, subscriber)
     return {'incidents': [_row(r) for r in rows], 'total': total, 'page': page, 'per_page': per_page}
 
 
@@ -1956,8 +2004,7 @@ def get_incident(inc_id: int, *, pending_page: int = 0, login: str = '',
         if len(ids) > 1:
             # As in _save_totals, each Stop must have confirmation. Different
             # Stops may have different signals with neither common to all.
-            grouped = ('SELECT COALESCE(MIN(CASE WHEN recovered=0 AND onu_up=0 THEN id END), '
-                       'MIN(CASE WHEN recovered=0 THEN id END), MIN(CASE WHEN onu_up=0 THEN id END), MIN(id)) AS sid '
+            grouped = (f'SELECT {_SESSION_PICK} AS sid '
                        ', CASE WHEN MIN(recovered)=0 AND MIN(onu_up)=0 AND MIN(recovered+onu_up)>0 '
                        f'THEN 1 ELSE 0 END AS mixed FROM {matching} GROUP BY skey')
             source = f'incident_sessions JOIN ({grouped}) AS selected ON id=sid'
