@@ -882,8 +882,9 @@ test('signal chart reduces dense samples and loads the original table in pages',
   assert.match(table, /data-copy-point="8759"/);
   const copyPoint = key => copy({target:{closest: () => ({dataset:{copyPoint:key}})}});
   copyPoint('all');
-  assert.equal(copied.match(/· затухание /g).length, points.length);
-  assert.match(copied, /37\.00 \/ 23\.00/);
+  assert.equal(copied.match(/^ONU Rx /gm).length, points.length);
+  assert.equal(copied.match(/^OLT Rx /gm).length, points.length);
+  assert.match(copied, /ONU Rx — \/ затухание 37\.00 дБ\nOLT Rx — \/ затухание 23\.00 дБ/);
   assert.ok(copied.indexOf('SN B') < copied.indexOf('SN A'));
   click();
   assert.equal(table.match(/<tr/g).length, 200);
@@ -893,22 +894,21 @@ test('signal chart reduces dense samples and loads the original table in pages',
   assert.equal(points.length, 8760);
 });
 
-test('copied measurements identify the original interface and explain the optical directions', () => {
+test('copied measurements pair each receiver with its attenuation and keep the original interface', () => {
   const {context: ui} = diagnostics();
   const current = {olt:'NEW',onu_iface:'gpon-onu_1/1/1:10'};
   const p = {ts:1700000000, sn:'ZTEG1', dn_atten:31.2, up_atten:0, onu_rx:-26.2, olt_rx:null};
   const text = ui._sigMeasurementsText([p], current);
   assert.match(text, /OLT NEW · gpon-onu_1\/1\/1:10 · SN ZTEG1/);
-  assert.match(text, /Затухание OLT → ONU · 31\.20 дБ/);
-  assert.match(text, /Затухание ONU → OLT · 0\.00 дБ/);
-  assert.match(text, /Приём на ONU · -26\.20 дБм/);
-  assert.match(text, /Приём на OLT · —/);
+  assert.match(text, /ONU Rx -26\.20 дБм \/ затухание 31\.20 дБ\nOLT Rx — \/ затухание 0\.00 дБ$/);
   const prev = {...p,olt:'OLD',onu_iface:'gpon-onu_1/1/2:5'};
   assert.doesNotMatch(ui._sigMeasurementsText([prev], current), /NEW/);
-  const all = ui._sigMeasurementsText([prev,{...p,...current,ts:1700000300}], current);
-  assert.ok(all.indexOf('OLT NEW') < all.indexOf('OLT OLD'));
-  assert.match(all, /Приём, дБм · на ONU \/ на OLT/);
-  assert.match(all, /приём -26\.20 \/ —/);
+  const latest = {...p,...current,ts:1700000300, onu_rx:-21.74, dn_atten:28.27, olt_rx:-26.34, up_atten:28.34};
+  const all = ui._sigMeasurementsText([prev,p,latest], current);
+  assert.equal(all, ['Замеры GPON · 3', '', ui._sigMeasurementsText([latest], current), '',
+    ...text.split('\n').slice(1), '', ui._sigMeasurementsText([prev], current)].join('\n'));
+  assert.match(all, /ONU Rx -21\.74 дБм \/ затухание 28\.27 дБ\nOLT Rx -26\.34 дБм \/ затухание 28\.34 дБ/);
+  assert.doesNotMatch(all, /нет замера/);
 });
 
 test('signal updates coalesce and OLT progress stops when hidden', async () => {

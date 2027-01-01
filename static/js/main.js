@@ -9265,33 +9265,22 @@ function _sigChartPoints(points, thrOnu, thrOlt) {
 }
 
 function _sigMeasurementsText(points, current) {
-  const number = value => value == null || !Number.isFinite(Number(value)) ? '—' : Number(value).toFixed(2);
   const lines = [];
-  if (points.length > 1) {
-    lines.push(`Замеры GPON · ${points.length}`,
-      'Затухание, дБ · OLT → ONU / ONU → OLT',
-      'Приём, дБм · на ONU / на OLT', '— нет замера');
-  }
+  if (points.length > 1) lines.push(`Замеры GPON · ${points.length}`);
   let previous = '';
   for (let i = points.length - 1; i >= 0; i--) {
     const p = points[i];
     // In SN mode an ONU may have moved. Each point carries its original location.
     const location = `OLT ${p.olt || current?.olt || '—'} · ${p.onu_iface || current?.onu_iface || '—'} · SN ${p.sn || '—'}`;
+    if (lines.length) lines.push('');
     if (location !== previous) {
-      if (lines.length) lines.push('');
       lines.push(location);
       previous = location;
     }
     const timestamp = _sigFmtTs(p.ts) + ':' + String(new Date(p.ts * 1000).getSeconds()).padStart(2, '0');
-    if (points.length === 1) {
-      lines.push(timestamp,
-        `Затухание OLT → ONU · ${_sigFmtDb(p.dn_atten, 'дБ')}`,
-        `Затухание ONU → OLT · ${_sigFmtDb(p.up_atten, 'дБ')}`,
-        `Приём на ONU · ${_sigFmtDb(p.onu_rx, 'дБм')}`,
-        `Приём на OLT · ${_sigFmtDb(p.olt_rx, 'дБм')}`);
-    } else {
-      lines.push(`${timestamp} · затухание ${number(p.dn_atten)} / ${number(p.up_atten)} · приём ${number(p.onu_rx)} / ${number(p.olt_rx)}`);
-    }
+    lines.push(timestamp,
+      `ONU Rx ${_sigFmtDb(p.onu_rx, 'дБм')} / затухание ${_sigFmtDb(p.dn_atten, 'дБ')}`,
+      `OLT Rx ${_sigFmtDb(p.olt_rx, 'дБм')} / затухание ${_sigFmtDb(p.up_atten, 'дБ')}`);
   }
   return lines.join('\n');
 }
