@@ -765,6 +765,50 @@ test('signals problem ports support sorting by both count and percent', () => {
   assert.deepEqual(order(), ['OLT-1', 'OLT-2']);
 });
 
+test('BRAS Hardware and selected session each run one ONU check for their own target', async () => {
+  const {context: ui, element} = diagnostics();
+  ui.state.settings = {olts:[{name:'OLT-1', aliases:['north_1']}, {name:'OLT-2'}]};
+  ui.renderBrasSessions([
+    {parsed_olt:'OLT-2', parsed_onu:'gpon-onu_1/1/1:2', hardware:'OLT-2'},
+    {parsed_olt:'NORTH-1', parsed_onu:'gpon-onu_1/2/3:17', hardware:'north_1'},
+  ]);
+  ui.brasSelect(0);
+  const posts = [];
+  ui.termPrint = ui.renderDiag = ui.diagLoadSignalHistory = ui._portSync = () => {};
+  ui.toast = msg => assert.fail(msg);
+  ui.api = async (method, path, body) => {
+    posts.push([method, path, body.olt, body.onu_addr, body.no_cache]);
+    return {};
+  };
+  assert.match(element('bras-tbody').innerHTML, /brasOpenDiagFromHw\(1\)/);
+  await ui.brasOpenDiagFromHw(1);
+  assert.equal(element('d-olt-search').value, 'OLT-1');
+  assert.equal(ui.state.diagOnu, 'gpon-onu_1/2/3:17');
+  element('d-onu-nocache').checked = true;
+  await ui.openDiagFromBras();
+  assert.deepEqual(posts, [
+    ['POST', '/diag/onu', 'OLT-1', 'gpon-onu_1/2/3:17', undefined],
+    ['POST', '/diag/onu', 'OLT-2', 'gpon-onu_1/1/1:2', true],
+  ]);
+});
+
+test('BRAS ignores stale rows and rejects unknown OLT or incomplete ONU before navigation', () => {
+  const {context: ui} = diagnostics();
+  ui.state.settings = {olts:[{name:'OLT-1'}]};
+  ui.state.selSess = {parsed_olt:'OLT-1', parsed_onu:'gpon-onu_1/1/1:2'};
+  ui.window._sessions = [
+    {parsed_olt:'unknown', parsed_onu:'gpon-onu_1/1/1:2'},
+    {parsed_olt:'OLT-1', parsed_onu:'gpon-onu_1/1/1'},
+  ];
+  ui.nav = ui.diagRun = () => assert.fail('Unexpected diagnostics');
+  const messages = [];
+  ui.toast = msg => messages.push(msg);
+  for (const i of [0, 1, 2]) ui.brasOpenDiagFromHw(i);
+  assert.equal(messages.length, 2);
+  assert.match(messages[0], /не в настройках/);
+  assert.match(messages[1], /Circuit ID/);
+});
+
 test('port signals open the displayed ONU and preserve the port table and filters', async () => {
   const {context: ui, element} = diagnostics();
   element('d-port-sigs-thr').dataset = {};

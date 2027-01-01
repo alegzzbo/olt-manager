@@ -1011,18 +1011,8 @@ function brasSelect(i) {
 
 // Click on Hardware column → open diag
 function brasOpenDiagFromHw(i) {
-  const s = window._sessions[i];
-  if (!s) return;
-  const olt = s.parsed_olt, onu = s.parsed_onu;
-  if (!olt || !onu) { toast('Circuit ID не содержит данных для диагностики', 'warn'); return; }
-  const known = _findKnownOlt(olt);
-  if (!known) { toast(`OLT "${olt}" не в настройках — добавьте алиас`, 'err'); return; }
-  nav('diag', document.querySelector('.ni[onclick*="diag"]'));
-  document.getElementById('d-olt').value = known.name;   // canonical name from settings
-  gv2('d-olt-search', known.name);
-  gv2('d-onu', onu);
-  S.diagOlt = known.name; S.diagOnu = onu;
-  toast(`Диагностика: ${known.name} / ${onu}`, 'ok');
+  const session = window._sessions?.[i];
+  if (session) return openDiagFromBras(session);
 }
 
 async function brasTraffic() {
@@ -1173,10 +1163,13 @@ function _diagLink(olt, onuOrPort) {
   return `${location.origin}${location.pathname}?${p.toString()}`;
 }
 
-function openDiagFromBras() {
-  if(!S.selSess) return;
-  const olt = S.selSess.parsed_olt, onu = S.selSess.parsed_onu;
-  if(!olt||!onu){ toast(`Не разобрать Circuit ID: ${S.selSess.circuit_id||'пусто'}`,'err'); return; }
+function openDiagFromBras(session = S.selSess) {
+  if (!session) return;
+  const olt = session.parsed_olt, onu = _normOnu(session.parsed_onu);
+  if (!olt || !/^gpon-onu_\d+\/\d+\/\d+:\d+$/.test(onu)) {
+    toast(`Не разобрать Circuit ID: ${session.circuit_id || 'пусто'}`, 'err');
+    return;
+  }
   const known = _findKnownOlt(olt);
   if(!known){ toast(`OLT "${olt}" не в настройках — добавьте алиас`,'err'); return; }
   nav('diag', document.querySelector('.ni[onclick*="diag"]'));
@@ -1184,8 +1177,7 @@ function openDiagFromBras() {
   document.getElementById('d-olt').value = known.name;   // canonical name from settings
   gv2('d-olt-search', known.name);
   gv2('d-onu', onu);
-  S.diagOlt = known.name; S.diagOnu = onu;
-  toast(`Диагностика: ${known.name} / ${onu}`, 'ok');
+  return diagRun();
 }
 
 // ════════════════════════════════════
