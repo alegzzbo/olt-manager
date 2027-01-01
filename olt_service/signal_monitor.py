@@ -459,10 +459,85 @@ def _mariadb_prunable_partitions(rows: list, cutoff_ts: int) -> list[str]:
     return sorted(drop)
 
 
+def history_day_sql(backend: str) -> str:
+    """UTC day of a non-negative Unix timestamp, independent of server time zone."""
+    return "ts DIV 86400" if backend == "mariadb" else "ts / 86400"
+
+
+def _trim_signal_days(conn, backend: str, days: int, *,
+                      new_days: dict[str, set[int]] | None = None) -> int:
+    """Keep complete measurement days per modem, falling back to interface for unknown SN.
+
+    During ingestion only check devices entering a new day, in the snapshot transaction.
+    Maintenance also covers existing data, reduced limits and concurrent moves.
+    """
+    from db import fetchall
+
+    day = history_day_sql(backend)
+    deleted = 0
+    for key, condition in (("sn_id", "sn_id > 0"), ("onu_id", "sn_id = 0")):
+        if new_days is None:
+            ids = [row[key] for row in fetchall(conn,
+                   f"SELECT DISTINCT {key} FROM signal_history WHERE {condition} ORDER BY {key}")]
+        else:
+            ids = sorted(new_days[key])
+        # Rank distinct days, not individual samples. Legacy rows with no attenuation
+        # must not evict a day containing real measurements.
+        for start in range(0, len(ids), 250):
+            batch = ids[start:start + 250]
+            ph = ",".join("?" for _ in batch)
+            rows = fetchall(conn, f"""
+                SELECT device, day_no FROM (
+                    SELECT {key} AS device, {day} AS day_no,
+                           ROW_NUMBER() OVER (PARTITION BY {key} ORDER BY {day} DESC) AS position_no
+                    FROM signal_history
+                    WHERE {condition} AND {key} IN ({ph})
+                      AND (dn_atten_x100 IS NOT NULL OR up_atten_x100 IS NOT NULL)
+                    GROUP BY {key}, {day}
+                ) ranked WHERE position_no = ?
+            """, (*batch, days + 1))
+
+            # Most devices share a cutoff. Use indexed range deletes in bounded batches.
+            expired: dict[int, list[int]] = {}
+            for row in rows:
+                end = (int(row["day_no"]) + 1) * 86400
+                expired.setdefault(end, []).append(int(row["device"]))
+            for end, devices in expired.items():
+                ph = ",".join("?" for _ in devices)
+                sql = f"DELETE FROM signal_history WHERE {condition} AND {key} IN ({ph}) AND ts < ?"
+                if backend == "mariadb":
+                    with conn.cursor() as cur:
+                        cur.execute(sql.replace("?", "%s"), (*devices, end))
+                        deleted += cur.rowcount
+                else:
+                    deleted += conn.execute(sql, (*devices, end)).rowcount
+            if new_days is None:
+                conn.commit()
+    return deleted
+
+
+def _drop_empty_partitions(conn, cutoff_ts: int) -> list[str]:
+    """Old partitions may still contain the last measurements of offline ONUs."""
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT PARTITION_NAME, PARTITION_DESCRIPTION FROM INFORMATION_SCHEMA.PARTITIONS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'signal_history'"
+        )
+        candidates = _mariadb_prunable_partitions(list(cur.fetchall()), cutoff_ts)
+        empty = []
+        for name in candidates:
+            cur.execute(f"SELECT 1 FROM signal_history PARTITION ({name}) LIMIT 1")
+            if cur.fetchone() is None:
+                empty.append(name)
+        if empty:
+            cur.execute(f"ALTER TABLE signal_history DROP PARTITION {', '.join(empty)}")
+        return empty
+
+
 def prune_signal_history(retention_days: int | None = None,
                          now_ts: int | None = None) -> dict[str, Any]:
-    """Drop old signal_history partitions (MariaDB) or delete in day-slices (SQLite)."""
-    from db import db_conn, db_type, execute, fetchone, load_settings
+    """Apply the per-device measurement-day limit and maintain MariaDB partitions."""
+    from db import db_conn, db_type, load_settings
 
     if retention_days is None:
         cfg = normalize_signal_monitor_settings(load_settings().get("signal_monitor"))
@@ -470,81 +545,23 @@ def prune_signal_history(retention_days: int | None = None,
     else:
         retention_days = max(1, min(365, int(retention_days)))
     ts_now = int(time.time() if now_ts is None else now_ts)
+    # This calendar cutoff only limits the search for empty partitions.
     cutoff_ts = ts_now - retention_days * 86400
     backend = db_type()
-
-    if backend == "mariadb":
-        with db_conn() as conn, _partition_lock(conn):
-            ensure_mariadb_partitions(conn, now_ts=ts_now)
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT PARTITION_NAME, PARTITION_DESCRIPTION "
-                    "FROM INFORMATION_SCHEMA.PARTITIONS "
-                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'signal_history'"
-                )
-                rows = list(cur.fetchall())
-            to_drop = _mariadb_prunable_partitions(rows, cutoff_ts)
-            if to_drop:
-                sql = f"ALTER TABLE signal_history DROP PARTITION {', '.join(to_drop)}"
-                with conn.cursor() as cur:
-                    cur.execute(sql)
-                return {
-                    "backend": "mariadb",
-                    "retention_days": retention_days,
-                    "cutoff_ts": cutoff_ts,
-                    "dropped_partitions": to_drop,
-                    "deleted_rows": 0,
-                }
-            # Fallback if table is not partitioned
-            has_partitions = any(
-                (r.get("PARTITION_NAME") if isinstance(r, dict) else r[0]) for r in rows
-            )
-            if has_partitions:
-                return {
-                    "backend": "mariadb",
-                    "retention_days": retention_days,
-                    "cutoff_ts": cutoff_ts,
-                    "dropped_partitions": [],
-                    "deleted_rows": 0,
-                }
-            deleted = 0
-            while True:
-                with conn.cursor() as cur:
-                    cur.execute("DELETE FROM signal_history WHERE ts < %s LIMIT 5000", (cutoff_ts,))
-                    n = cur.rowcount
-                conn.commit()
-                deleted += max(0, int(n or 0))
-                if not n or n < 5000:
-                    break
-            return {
-                "backend": "mariadb",
-                "retention_days": retention_days,
-                "cutoff_ts": cutoff_ts,
-                "dropped_partitions": [],
-                "deleted_rows": deleted,
-            }
-
-    # SQLite WITHOUT ROWID: no rowid column, delete in 1-day ts slices.
-    deleted = 0
-    while True:
-        with db_conn() as conn:
-            row = fetchone(conn, "SELECT MIN(ts) AS min_ts FROM signal_history WHERE ts < ?", (cutoff_ts,))
-            if not row or row.get("min_ts") is None:
-                break
-            min_ts = int(row["min_ts"])
-            slice_end = min(cutoff_ts, min_ts + 86400)
-            if slice_end <= min_ts:
-                slice_end = cutoff_ts
-            cur = conn.execute("DELETE FROM signal_history WHERE ts < ?", (slice_end,))
-            n = int(cur.rowcount or 0)
-            deleted += n
-            if n == 0:
-                break
+    dropped = []
+    with db_conn() as conn:
+        if backend == "mariadb":
+            with _partition_lock(conn):
+                ensure_mariadb_partitions(conn, now_ts=ts_now)
+                deleted = _trim_signal_days(conn, backend, retention_days)
+                dropped = _drop_empty_partitions(conn, cutoff_ts)
+        else:
+            deleted = _trim_signal_days(conn, backend, retention_days)
     return {
-        "backend": "sqlite",
+        "backend": backend,
         "retention_days": retention_days,
         "cutoff_ts": cutoff_ts,
-        "dropped_partitions": [],
+        "dropped_partitions": dropped,
         "deleted_rows": deleted,
     }
 
@@ -1235,6 +1252,18 @@ def ingest_olt_snapshot(
         if hist_batch:
             executemany(conn, hist_sql, hist_batch)
             hist_written = len(hist_batch)
+            new_days: dict[str, set[int]] = {"sn_id": set(), "onu_id": set()}
+            for iface, (ts, sn_id, *_) in history.items():
+                prev = existing.get(iface, {})
+                previous_ts = int(prev.get("last_hist_ts") or 0)
+                if (previous_ts and _utc_day_start(previous_ts) == _utc_day_start(ts)
+                        and sn_id == prev.get("last_hist_sn_id")):
+                    continue
+                if sn_id:
+                    new_days["sn_id"].add(sn_id)
+                else:
+                    new_days["onu_id"].add(ids[iface])
+            _trim_signal_days(conn, backend, cfg["retention_days"], new_days=new_days)
 
         # Update SN history table (tracks modem replacements cleanly).
         if new_onu_records:

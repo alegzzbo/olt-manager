@@ -31,7 +31,8 @@ class MonitoringApiTests(unittest.TestCase):
         for path, invalid in (
             ('/api/v1/signals/history', ['', 'olt=OLT1', 'onu_iface=gpon-onu_1/1/1:1',
                                          'olt=OLT1&onu_iface=bad', 'sn=ABCD&olt=OLT1',
-                                         'sn=ABCD&days=-1', 'sn=ABCD&days=366', 'sn=ABCD&days=x']),
+                                         'sn=ABCD&days=-1', 'sn=ABCD&days=366', 'sn=ABCD&days=x',
+                                         'sn=ABCD&period=invalid']),
             ('/api/v1/incidents/by_login', ['', 'login=%20', 'login=' + 'a' * 129]),
         ):
             self.assertEqual(self.client.get(path).status_code, 401)
@@ -68,6 +69,23 @@ class MonitoringApiTests(unittest.TestCase):
             session['user'] = 'admin'
         ui = self.client.get('/api/signals/history?olt=OLT-1&onu_iface=gpon-onu_1/1/1:5&days=0')
         self.assertEqual(history, ui.json)
+
+    def test_measured_days_ignore_gaps_and_empty_readings_in_both_apis(self):
+        with self.client.session_transaction() as session:
+            session['user'] = 'admin'
+        with db_conn() as c:
+            execute(c, "INSERT INTO signal_sn (id,sn) VALUES (1,'SN1')")
+            execute(c, "INSERT INTO signal_onu_current (id,olt,port,onu_iface,updated_at) "
+                    "VALUES (1,'OLT1','gpon-olt_1/1/1','gpon-onu_1/1/1:1',1)")
+            executemany(c, "INSERT INTO signal_history (onu_id,ts,sn_id,up_atten_x100) VALUES (1,?,1,?)",
+                        [(1, 2100), (86400, 2200), (86401, 2300), (172800, None), (4000000, 2400)])
+        for query in ('sn=sn1', 'olt=OLT1&onu_iface=gpon-onu_1/1/1:1'):
+            path = '/signals/history?' + query + '&period=measured&days=2'
+            api = self.client.get('/api/v1' + path, headers=self.headers).json['data']
+            self.assertEqual(self.client.get('/api' + path).json, api)
+            self.assertEqual([p['ts'] for p in api['points']], [86400, 86401, 4000000])
+        self.assertEqual(self.client.get('/api/signals/history?sn=SN1&period=invalid').status_code, 400)
+        self.assertEqual(sm.prune_signal_history(2)['deleted_rows'], 1)
 
     def test_exact_login_across_merged_incidents_and_recovery(self):
         def check(login):

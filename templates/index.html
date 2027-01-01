@@ -1599,7 +1599,8 @@
         Считает <b>затухание ONU Rx (OLT TX − ONU RX)</b> и <b>затухание OLT Rx (ONU TX − OLT RX)</b>.
         Для C300/C320 используется комбинированный <code>get_many</code> только по Online ONU.
         Время последней проверки сохраняется по каждому OLT — перезапуск не вызывает повторный опрос.
-        На MariaDB история хранится в дневных партициях (<code>DROP PARTITION</code> мгновенно возвращает место на диск).
+        Для каждой ONU учитываются только дни с сохранёнными замерами (UTC).
+        Когда лимит исчерпан, первый замер за новый день вытесняет самый старый день целиком.
       </div>
       <div style="margin-bottom:10px">
         <label class="chk-row"><input type="checkbox" id="c-sig-enabled"> Включить периодический опрос сигналов</label>
@@ -1610,7 +1611,7 @@
           <input class="fc" type="number" id="c-sig-interval" min="60" max="1440" step="10" value="120">
         </div>
         <div class="fg" style="max-width:190px">
-          <label class="fl">Хранить историю, дней</label>
+          <label class="fl">Хранить дней с замерами</label>
           <input class="fc" type="number" id="c-sig-retention" min="1" max="365" value="30">
         </div>
         <div class="fg" style="max-width:190px">

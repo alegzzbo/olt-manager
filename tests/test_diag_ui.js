@@ -979,7 +979,7 @@ test('port signal history uses the saved OLT even for n/a, independently of moni
   assert.equal(element('d-port-hist-title').textContent, 'OLT A / gpon-onu_1/2/3:9');
   assert.equal(calls[0].method, 'GET');
   assert.equal(calls[0].url.pathname, '/signals/history');
-  assert.deepEqual(Object.fromEntries(calls[0].url.searchParams), {olt:'OLT A',onu_iface:'gpon-onu_1/2/3:9',days:'30'});
+  assert.deepEqual(Object.fromEntries(calls[0].url.searchParams), {olt:'OLT A',onu_iface:'gpon-onu_1/2/3:9',days:'30',period:'measured'});
   const recent = ui.sigMonSetHistDays(7, 'd-port-hist');
   const monitoring = ui.sigMonOpenHistory('OLT B', 'gpon-onu_1/1/1:1');
   assert.equal(calls[1].url.searchParams.get('days'), '7');
@@ -1017,6 +1017,17 @@ test('late ONU pages and history responses cannot replace a newer selection', as
   calls[2].reject(new Error('late error'));
   await old;
   assert.equal(element('sig-mon-hist-body').innerHTML, 'B');
+});
+
+test('signal chart leaves a gap for days without measurements', () => {
+  const {context:ui, element} = diagnostics();
+  const el = element('sig-mon-hist-body');
+  el.querySelector = () => ({querySelector() {}, addEventListener() {}});
+  const points = [1, 2, 43, 44].map(day => ({ts:day * 86400, dn_atten:21, up_atten:22}));
+  ui.renderSignalHistoryChart('sig-mon-hist-body', {days:30, points});
+  const paths = Array.from(el.innerHTML.matchAll(/<path d="([^"]+)"/g), m => m[1].replace(/[^ML]/g, ''));
+  assert.deepEqual(paths, ['MLML', 'MLML']);
+  assert.match(el.innerHTML, /30 дней с замерами/);
 });
 
 test('signal chart reduces dense samples and loads the original table in pages', () => {

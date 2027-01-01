@@ -9384,7 +9384,7 @@ async function sigMonLoadHistory(prefix) {
   const body = document.getElementById(bodyId);
   body.innerHTML = '<div style="font-size:11px;color:var(--txt3)">Загрузка истории…</div>';
   try {
-    const params = new URLSearchParams({ ...view.target, days: String(view.days) });
+    const params = new URLSearchParams({ ...view.target, days: String(view.days), period:'measured' });
     const d = await GET('/signals/history?' + params);
     if (requestId === view.request) renderSignalHistoryChart(bodyId, d);
   } catch (e) {
@@ -9422,7 +9422,7 @@ async function diagLoadSignalHistory() {
   }
   if (mode === 'onu' && (!olt || !onu)) return;
   body.innerHTML = '<div style="font-size:11px;color:var(--txt3)">Загрузка истории…</div>';
-  const params = new URLSearchParams({ days: String(_sigMonState.diagHistDays) });
+  const params = new URLSearchParams({ days: String(_sigMonState.diagHistDays), period:'measured' });
   if (mode === 'sn') params.set('sn', sn);
   else { params.set('olt', olt); params.set('onu_iface', onu); }
   try {
@@ -9441,7 +9441,7 @@ async function diagLoadSignalHistory() {
   }
 }
 
-function _sigChartPoints(points, thrOnu, thrOlt) {
+function _sigChartPoints(points, thrOnu, thrOlt, breaks = new Set()) {
   if (points.length <= 800) return points;
   const keep = new Set([0, points.length - 1]);
   const step = Math.ceil(points.length / 160);
@@ -9451,7 +9451,7 @@ function _sigChartPoints(points, thrOnu, thrOlt) {
       let lo = -1, hi = -1;
       for (let i = start; i < Math.min(points.length, start + step); i++) {
         const p = points[i];
-        if (i && p.sn !== points[i - 1].sn) { keep.add(i - 1); keep.add(i); }
+        if (i && (p.sn !== points[i - 1].sn || breaks.has(p))) { keep.add(i - 1); keep.add(i); }
         if (p[field] == null) continue;
         if (lo < 0 || p[field] < points[lo][field]) lo = i;
         if (hi < 0 || p[field] > points[hi][field]) hi = i;
@@ -9504,7 +9504,15 @@ function renderSignalHistoryChart(containerId, data) {
   const thrOnu = Number(data?.thresholds?.atten_onu ?? 28);
   const thrOlt = Number(data?.thresholds?.atten_olt ?? 28);
 
-  const pts = _sigChartPoints(allPoints, thrOnu, thrOlt);
+  // Detect days without measurements before reducing dense series for display.
+  const breaks = new Set();
+  let previousDay = null;
+  for (const point of allPoints) {
+    const day = Math.floor(point.ts / 86400);
+    if (previousDay !== null && day > previousDay + 1) breaks.add(point);
+    previousDay = day;
+  }
+  const pts = _sigChartPoints(allPoints, thrOnu, thrOlt, breaks);
   const last = data?.current;
   const previous = last && ['dn_atten','up_atten','onu_rx','olt_rx'].some(k => last[k] != null)
     && (!last.is_online || ['dn_at','up_at','onu_rx_at','olt_rx_at'].some(k => last[k] !== last.updated_at));
@@ -9576,9 +9584,12 @@ function renderSignalHistoryChart(containerId, data) {
   // Two polylines: ONU Rx attenuation & OLT Rx attenuation
   const buildPath = field => {
     const segs = [];
+    let move = true;
     for (const p of pts) {
+      if (breaks.has(p)) move = true;
       if (p[field] === null || p[field] === undefined) continue;
-      segs.push(`${segs.length ? 'L' : 'M'}${xOf(p.ts).toFixed(1)},${yOf(p[field]).toFixed(1)}`);
+      segs.push(`${move ? 'M' : 'L'}${xOf(p.ts).toFixed(1)},${yOf(p[field]).toFixed(1)}`);
+      move = false;
     }
     return segs.join(' ');
   };
@@ -9598,6 +9609,7 @@ function renderSignalHistoryChart(containerId, data) {
   }
 
   const legend = `<div style="display:flex;gap:14px;flex-wrap:wrap;font-size:10.5px;color:var(--txt2);margin-bottom:6px;align-items:center">
+    ${data.days ? `<span>Последние ${E(data.days)} дней с замерами (UTC)</span>` : ''}
     <span><span style="display:inline-block;width:14px;height:2px;background:var(--acc);vertical-align:middle;margin-right:4px"></span>Затухание ONU Rx (порог ${E(thrOnu)} dB)</span>
     <span><span style="display:inline-block;width:14px;height:2px;background:var(--warn);vertical-align:middle;margin-right:4px"></span>Затухание OLT Rx (порог ${E(thrOlt)} dB)</span>
     ${changes.length ? `<span style="color:var(--err)">┆ Смена SN: ${changes.length}</span>` : ''}

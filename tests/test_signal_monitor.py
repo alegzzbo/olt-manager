@@ -9,7 +9,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 from flask import Flask
 
@@ -228,7 +228,6 @@ class SignalMonitorStorageAndIngestionTests(unittest.TestCase):
             self.assertIn("восстановлен", sent[1])
 
     def test_sqlite_prune_and_mariadb_partition_helpers(self):
-        cfg = sm.normalize_signal_monitor_settings({"retention_days": 30})
         now_ts = 1_767_139_200
         old_ts = now_ts - 35 * 86400
         new_ts = now_ts - 5 * 86400
@@ -238,6 +237,8 @@ class SignalMonitorStorageAndIngestionTests(unittest.TestCase):
             db_mod.execute(conn, "INSERT INTO signal_history (onu_id, ts, sn_id, dn_atten_x100) VALUES (1, ?, 1, 2700)", (new_ts,))
         pruned = sm.prune_signal_history(30, now_ts=now_ts)
         self.assertEqual(pruned["backend"], "sqlite")
+        self.assertEqual(pruned["deleted_rows"], 0)
+        pruned = sm.prune_signal_history(1, now_ts=now_ts)
         self.assertEqual(pruned["deleted_rows"], 2)
         with db_mod.db_conn() as conn:
             remaining = db_mod.fetchall(conn, "SELECT ts FROM signal_history")
@@ -275,6 +276,15 @@ class SignalMonitorStorageAndIngestionTests(unittest.TestCase):
         executed_sql = fake_cur.execute.call_args_list[-1].args[0]
         self.assertIn("REORGANIZE PARTITION p_future INTO", executed_sql)
         self.assertIn("p_future VALUES LESS THAN MAXVALUE", executed_sql)
+
+    def test_partition_cleanup_skips_nonempty_days(self):
+        conn = MagicMock()
+        cur = conn.cursor.return_value.__enter__.return_value
+        cur.fetchall.return_value = [("p20260101", "100"), ("p20260102", "200"),
+                                     ("p20260103", "300"), ("p_future", "MAXVALUE")]
+        cur.fetchone.side_effect = [{"1": 1}, None]
+        self.assertEqual(sm._drop_empty_partitions(conn, 200), ["p20260102"])
+        self.assertEqual(cur.execute.call_args.args[0], "ALTER TABLE signal_history DROP PARTITION p20260102")
 
     def test_worker_skips_recently_polled_olts_after_restart(self):
         t0 = 1_767_139_200
@@ -782,6 +792,52 @@ class SignalReviewTests(unittest.TestCase):
     def ingest(self, ts, *rows, olt="A"):
         return sm.ingest_olt_snapshot(olt, self.target["host"], {"onus": list(rows)}, self.cfg,
                                       now_ts=ts, notify=False, emitter=Mock())
+
+    def test_thirty_measurement_days_survive_forty_days_offline_then_roll_forward(self):
+        start = 1_767_139_200
+        day = 86400
+        for i in range(30):
+            self.ingest(start + i * day, self.onu(dn=22))
+            self.ingest(start + i * day + 3600, self.onu(dn=23))
+        for i in range(30, 70):
+            self.ingest(start + i * day, self.onu(online=False))
+        self.assertEqual(sm.prune_signal_history(30, now_ts=start + 70 * day)["deleted_rows"], 0)
+        path = "signals/history?sn=SN1&period=measured&days=30"
+        before = self.get(path)
+        self.assertEqual(len(before["points"]), 60)
+        self.assertEqual(before["current"]["is_online"], 0)
+        self.assertEqual(before["current"]["dn_at"], start + 29 * day + 3600)
+        for i in range(1, 31):
+            self.ingest(start + (69 + i) * day, self.onu(dn=23))
+            if i in (1, 10, 30):
+                points = self.get("signals/history?sn=SN1&days=0")["points"]
+                self.assertEqual(points, self.get(path)["points"])
+                self.assertEqual(points[:2 * (30-i)], before["points"][2*i:])
+                self.assertEqual([p["ts"] for p in points[-i:]],
+                                 [start + n * day for n in range(70, 70+i)])
+                self.assertEqual(len(points), 60 - i)
+
+    def test_measurement_days_follow_sn_on_move_and_do_not_mix_unknown_devices(self):
+        self.cfg.update(retention_days=2, deadband_db=0)
+        day = 86400
+        self.ingest(day-1, self.onu(), self.onu(2, ""), self.onu(3, ""))
+        self.ingest(day, self.onu(), self.onu(2, ""))
+        self.ingest(day+1, self.onu(), self.onu(2, ""))
+        self.ingest(day*50, self.onu(sn="NEW"), self.onu(2, ""), self.onu(3, "", dn=None))
+        self.ingest(day*51, self.onu(), olt="B")
+        def times(query):
+            return [p["ts"] for p in self.get("signals/history?days=0&" + query)["points"]]
+        self.assertEqual(times("sn=SN1"), [day, day+1, day*51])
+        self.assertEqual(times("sn=NEW"), [day*50])
+        self.assertEqual(times("olt=A&onu_iface=gpon-onu_1/1/2:1"), [day, day+1, day*50])
+        self.assertEqual(times("olt=A&onu_iface=gpon-onu_1/1/3:1"), [day-1])
+        response = self.client.post("/api/signals/prune", json={"retention_days": 1},
+                                    headers={"X-Requested-With": "XMLHttpRequest"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["deleted_rows"], 4)
+        self.assertEqual(times("sn=SN1"), [day*51])
+        self.assertEqual(times("sn=NEW"), [day*50])
+        self.assertEqual(times("olt=A&onu_iface=gpon-onu_1/1/3:1"), [day-1])
 
     def test_bad_phase_preserves_problem_and_schedules_retry(self):
         import snmp

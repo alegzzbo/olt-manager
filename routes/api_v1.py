@@ -1470,13 +1470,16 @@ def v1_signals_history():
     days = request.args.get('days', '30').strip()
     if not re.fullmatch(r'[0-9]{1,3}', days) or int(days) > 365:
         return err('days must be an integer from 0 to 365')
+    period = request.args.get('period', 'calendar')
+    if period not in ('calendar', 'measured'):
+        return err('period must be calendar or measured')
     if iface:
         try:
             iface = safe_onu_iface(iface)
         except ValueError:
             return err('Invalid onu_iface')
     try:
-        return ok(signal_history_data(olt, iface, sn, int(days)))
+        return ok(signal_history_data(olt, iface, sn, int(days), period))
     except Exception as e:
         return _safe_err(e)
 

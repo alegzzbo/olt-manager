@@ -11,6 +11,7 @@ from db import db_type, db_conn, fetchall, fetchall_in, fetchone, load_settings
 from olt_service.ownership import olt_rpc_route_enabled
 from olt_service.signal_monitor import (
     from_x100,
+    history_day_sql,
     next_poll_at,
     _eligible_olts,
     normalize_signal_monitor_settings,
@@ -444,12 +445,31 @@ def signals_history():
     onu_iface = _norm_port_filter(request.args.get("onu_iface") or "")
     sn_query = (request.args.get("sn") or "").strip().upper()
     days = _parse_int(request.args.get("days"), 30, 0, 365)
+    period = request.args.get("period", "calendar")
+    if period not in ("calendar", "measured"):
+        return jsonify({"error": "period должен быть calendar или measured"}), 400
     if not ((olt and onu_iface) or sn_query):
         return jsonify({"error": "Укажите olt и onu_iface либо sn"}), 400
-    return jsonify(signal_history_data(olt, onu_iface, sn_query, days))
+    return jsonify(signal_history_data(olt, onu_iface, sn_query, days, period))
 
 
-def signal_history_data(olt: str, onu_iface: str, sn_query: str, days: int) -> dict:
+def _history_start(db, mode: str, target_id: int, days: int, period: str) -> int:
+    if not days:
+        return 0
+    if period == "calendar":
+        return int(time.time()) - days * 86400
+    key = "onu_id" if mode == "onu" else "sn_id"
+    row = fetchone(db, f"""
+        SELECT DISTINCT {history_day_sql(db_type())} AS day_no
+        FROM signal_history WHERE {key}=?
+          AND (dn_atten_x100 IS NOT NULL OR up_atten_x100 IS NOT NULL)
+        ORDER BY day_no DESC LIMIT 1 OFFSET ?
+    """, (target_id, days - 1))
+    return int(row["day_no"]) * 86400 if row else 0
+
+
+def signal_history_data(olt: str, onu_iface: str, sn_query: str, days: int,
+                        period: str = "calendar") -> dict:
     """Read the same saved measurements for the session and v1 APIs."""
     from parsers import resolve_olt_name
 
@@ -458,7 +478,6 @@ def signal_history_data(olt: str, onu_iface: str, sn_query: str, days: int) -> d
     if olt:
         # Removed OLTs may still have history under their stored name.
         olt = resolve_olt_name(olt, settings.get("olts", [])) or olt
-    cutoff_ts = (int(time.time()) - days * 86400) if days > 0 else 0
     duplicate_online = False
     with db_conn() as db:
         current = None
@@ -496,26 +515,15 @@ def signal_history_data(olt: str, onu_iface: str, sn_query: str, days: int) -> d
                     "WHERE onu_id=? ORDER BY first_seen_at ASC, id ASC",
                     (onu_id,),
                 )
-                if cutoff_ts:
-                    pts_raw = fetchall(
-                        db,
-                        "SELECT h.ts, COALESCE(s.sn, '') AS sn, h.dn_atten_x100, h.up_atten_x100, "
-                        "h.onu_rx_x100, h.olt_rx_x100 "
-                        "FROM signal_history h "
-                        "LEFT JOIN signal_sn s ON s.id = h.sn_id "
-                        "WHERE h.onu_id=? AND h.ts >= ? ORDER BY h.ts ASC",
-                        (onu_id, cutoff_ts),
-                    )
-                else:
-                    pts_raw = fetchall(
-                        db,
-                        "SELECT h.ts, COALESCE(s.sn, '') AS sn, h.dn_atten_x100, h.up_atten_x100, "
-                        "h.onu_rx_x100, h.olt_rx_x100 "
-                        "FROM signal_history h "
-                        "LEFT JOIN signal_sn s ON s.id = h.sn_id "
-                        "WHERE h.onu_id=? ORDER BY h.ts ASC",
-                        (onu_id,),
-                    )
+                cutoff_ts = _history_start(db, mode, onu_id, days, period)
+                pts_raw = fetchall(
+                    db,
+                    "SELECT h.ts, COALESCE(s.sn, '') AS sn, h.dn_atten_x100, h.up_atten_x100, "
+                    "h.onu_rx_x100, h.olt_rx_x100 FROM signal_history h "
+                    "LEFT JOIN signal_sn s ON s.id = h.sn_id "
+                    "WHERE h.onu_id=? AND h.ts >= ? ORDER BY h.ts ASC",
+                    (onu_id, cutoff_ts),
+                )
         else:
             sn_row = fetchone(db, "SELECT id, sn FROM signal_sn WHERE sn=?", (sn_query,))
             candidates = fetchall(
@@ -553,26 +561,15 @@ def signal_history_data(olt: str, onu_iface: str, sn_query: str, days: int) -> d
             )
             if sn_row:
                 sn_id = int(sn_row["id"])
-                if cutoff_ts:
-                    pts_raw = fetchall(
-                        db,
-                        "SELECT h.ts, ? AS sn, h.dn_atten_x100, h.up_atten_x100, "
-                        "h.onu_rx_x100, h.olt_rx_x100, c.olt, c.onu_iface "
-                        "FROM signal_history h "
-                        "LEFT JOIN signal_onu_current c ON c.id = h.onu_id "
-                        "WHERE h.sn_id=? AND h.ts >= ? ORDER BY h.ts ASC",
-                        (sn_query, sn_id, cutoff_ts),
-                    )
-                else:
-                    pts_raw = fetchall(
-                        db,
-                        "SELECT h.ts, ? AS sn, h.dn_atten_x100, h.up_atten_x100, "
-                        "h.onu_rx_x100, h.olt_rx_x100, c.olt, c.onu_iface "
-                        "FROM signal_history h "
-                        "LEFT JOIN signal_onu_current c ON c.id = h.onu_id "
-                        "WHERE h.sn_id=? ORDER BY h.ts ASC",
-                        (sn_query, sn_id),
-                    )
+                cutoff_ts = _history_start(db, mode, sn_id, days, period)
+                pts_raw = fetchall(
+                    db,
+                    "SELECT h.ts, ? AS sn, h.dn_atten_x100, h.up_atten_x100, "
+                    "h.onu_rx_x100, h.olt_rx_x100, c.olt, c.onu_iface FROM signal_history h "
+                    "LEFT JOIN signal_onu_current c ON c.id = h.onu_id "
+                    "WHERE h.sn_id=? AND h.ts >= ? ORDER BY h.ts ASC",
+                    (sn_query, sn_id, cutoff_ts),
+                )
 
     points = []
     sn_changes = []
