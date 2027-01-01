@@ -939,6 +939,34 @@ test('signal chart reduces dense samples and loads the original table in pages',
   assert.equal(points.length, 8760);
 });
 
+test('signal history offers more rows only while measurements remain', () => {
+  const {context: ui, element} = diagnostics();
+  const el = element('sig-mon-hist-body');
+  for (const count of [2, 100, 101, 200, 201]) {
+    let toggle, click, removed = false, rows = 0;
+    const more = {addEventListener(_, cb) { click = cb; }, remove() { removed = true; }};
+    const body = {insertAdjacentHTML(_, html) { rows += html.match(/<tr/g).length; }};
+    el.querySelector = () => ({
+      open:true,
+      addEventListener(type, cb) { if (type === 'toggle') toggle = cb; },
+      querySelector(tag) { return tag === '[data-more]' ? (el.innerHTML.includes('data-more') ? more : null) : body; },
+    });
+    const points = Array.from({length:count}, (_, i) => ({ts:1700000000 + i, dn_atten:20}));
+    ui.renderSignalHistoryChart('sig-mon-hist-body', {points});
+    assert.equal(el.innerHTML.includes('data-more'), count > 100);
+    toggle();
+    assert.equal(rows, Math.min(100, count));
+    for (let shown = 100; shown < count; shown += 100) {
+      assert.equal(removed, false);
+      click();
+      assert.equal(rows, Math.min(shown + 100, count));
+    }
+    assert.equal(removed, count > 100);
+    toggle();
+    assert.equal(rows, count);
+  }
+});
+
 test('copied measurements pair each receiver with its attenuation and keep the original interface', () => {
   const {context: ui} = diagnostics();
   const current = {olt:'NEW',onu_iface:'gpon-onu_1/1/1:10'};

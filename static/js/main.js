@@ -9433,6 +9433,7 @@ function renderSignalHistoryChart(containerId, data) {
     </tr>`;
   };
 
+  const pageSize = 100;
   const tableHtml = `<details style="margin-top:8px">
     <summary style="cursor:pointer;font-size:11px;color:var(--txt2)">Таблица замеров (${allPoints.length})</summary>
     <div class="fr" style="margin-top:6px;align-items:center">
@@ -9443,7 +9444,7 @@ function renderSignalHistoryChart(containerId, data) {
       <thead><tr><th>Дата</th><th>SN</th><th>Затухание ONU</th><th>Затухание OLT</th><th>Rx ONU / Rx OLT</th><th>Копия</th></tr></thead>
       <tbody></tbody>
     </table></div>
-    <button class="btn bg bsm" type="button" data-more>Показать ещё</button>
+    ${allPoints.length > pageSize ? '<button class="btn bg bsm" type="button" data-more>Показать ещё</button>' : ''}
   </details>`;
 
   el.innerHTML = warning + saved + legend + svg + changesHtml + tableHtml;
@@ -9463,14 +9464,14 @@ function renderSignalHistoryChart(containerId, data) {
   });
   let end = allPoints.length;
   const appendRows = () => {
-    const start = Math.max(0, end - 100);
+    const start = Math.max(0, end - pageSize);
     const html = allPoints.slice(start, end).reverse().map((p, i) => renderRow(p, end - 1 - i)).join('');
     details.querySelector('tbody').insertAdjacentHTML('beforeend', html);
     end = start;
-    more.hidden = end === 0;
+    if (end === 0) more?.remove();
   };
   details.addEventListener('toggle', () => {
     if (details.open && end === allPoints.length) appendRows();
   });
-  more.addEventListener('click', appendRows);
+  more?.addEventListener('click', appendRows);
 }
