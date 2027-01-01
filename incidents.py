@@ -1892,31 +1892,51 @@ def _subscriber_summaries(c, rows, login, subscriber):
         row['subscriber_summary'] = summaries.get(row['id'])
 
 
-def _login_hits(c, login, subscriber=''):
-    # Walk from matching sessions to their parents before pagination.
-    # A pending Stop takes priority when OLT and port alerts overlap.
+def _login_hits(c, login, subscriber='', *, by_session=False):
+    # Keep each source session for the API. The list only needs distinct
+    # recovery flags per incident, even for broad subscriber searches.
     predicate, values = _login_filter(c, login, subscriber)
-    prefix = f'''WITH RECURSIVE hits(iid, restored) AS (
-        SELECT incident_id, recovered FROM incident_sessions WHERE {predicate}
+    field = 'id' if by_session else 'recovered'
+    prefix = f'''WITH RECURSIVE hits(iid, hit_value) AS (
+        SELECT incident_id, {field} FROM incident_sessions WHERE {predicate}
         UNION
-        SELECT i.parent_id, h.restored FROM incidents i JOIN hits h ON i.id=h.iid
+        SELECT i.parent_id, h.hit_value FROM incidents i JOIN hits h ON i.id=h.iid
         WHERE i.parent_id<>0
     ) '''
-    join = ''' JOIN (SELECT iid, MIN(restored) AS login_recovered
-              FROM hits GROUP BY iid) AS login_hits ON login_hits.iid=incidents.id'''
-    return prefix, join, values
+    return prefix, values
 
 
 def active_incidents_by_login(login: str) -> dict:
-    """Check all active roots without loading session details or paginating."""
+    """Keep RADIUS and ONU evidence tied to the same Stop and source OLT."""
+    from validators import canon_iface
+
     with db_conn() as c:
-        prefix, join, values = _login_hits(c, login)
-        rows = fetchall(c, f'''{prefix}SELECT id, login_recovered FROM incidents{join}
-                            WHERE status IN (?,?) AND parent_id=0 ORDER BY id DESC''',
+        prefix, values = _login_hits(c, login, by_session=True)
+        rows = fetchall(c, f'''{prefix}
+            SELECT root.id AS incident_id, src.id AS source_incident_id, src.olt,
+                   COALESCE(NULLIF(s.port, ''), src.port) AS port, s.onu, s.sn,
+                   s.stopped_at, s.recovered, s.started_at, s.onu_down, s.onu_up, s.onu_up_at
+            FROM hits h JOIN incidents root ON root.id=h.iid
+            JOIN incident_sessions s ON s.id=h.hit_value
+            JOIN incidents src ON src.id=s.incident_id
+            WHERE root.status IN (?,?) AND root.parent_id=0
+            ORDER BY root.id DESC, s.stopped_at DESC, s.id DESC''',
                         (*values, *ACTIVE))
+    for row in rows:
+        row['port'] = canon_iface(row['port'])
+        row['onu'] = canon_iface(row['onu'])
+        row['radius_started'] = bool(row.pop('recovered'))
+        row['onu_up'] = bool(row['onu_up'])
+        down = row.pop('onu_down')
+        row['onu_state'] = 'up' if row['onu_up'] else 'down' if down else 'unknown'
+        row['stopped_at'] = row['stopped_at'] or None
+        row['started_at'] = (row['started_at'] or None) if row['radius_started'] else None
+        row['onu_up_at'] = (row['onu_up_at'] or None) if row['onu_up'] else None
+        _add_utc(row, 'stopped_at', 'started_at', 'onu_up_at')
     return {'login': login, 'in_incident': bool(rows),
-            'pending': any(not r['login_recovered'] for r in rows),
-            'incident_ids': [r['id'] for r in rows]}
+            'pending': any(not r['radius_started'] for r in rows),
+            'incident_ids': list(dict.fromkeys(r['incident_id'] for r in rows)),
+            'sessions': rows}
 
 
 def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', date_to='',
@@ -1954,8 +1974,9 @@ def incident_page(archive: bool = False, *, page=1, per_page=200, date_from='', 
         login, subscriber = login.strip(), subscriber.strip()
         prefix, source, columns = '', 'incidents', 'incidents.*'
         if login or subscriber:
-            prefix, join, values = _login_hits(c, login, subscriber)
-            source += join
+            prefix, values = _login_hits(c, login, subscriber)
+            source += ''' JOIN (SELECT iid, MIN(hit_value) AS login_recovered
+                          FROM hits GROUP BY iid) AS login_hits ON login_hits.iid=incidents.id'''
             columns += ', login_hits.login_recovered'
             args = [*values, *args]
         total = fetchone(c, f'{prefix}SELECT COUNT(*) AS n FROM {source} WHERE {where}', tuple(args))['n']

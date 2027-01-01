@@ -5,6 +5,7 @@ from unittest.mock import patch
 from flask import Flask
 
 import incidents
+from incident_vlogs import to_utc_iso
 from db import db_conn, execute, executemany
 from olt_service import signal_monitor as sm
 from routes.api_v1 import api_v1
@@ -83,8 +84,11 @@ class MonitoringApiTests(unittest.TestCase):
             executemany(c, """INSERT INTO incident_sessions (incident_id,skey,login,recovered)
                               VALUES (?, 'key', 'Аб_%+1', ?)""", [(1, 1), (2, 0), (3, 0), (4, 1)])
         login = 'АБ_%+1'
-        self.assertEqual(check(login), {'login': login, 'in_incident': True, 'pending': True,
-                                       'incident_ids': [4, 1]})
+        result = check(login)
+        sessions = result.pop('sessions')
+        self.assertEqual(result, {'login': login, 'in_incident': True, 'pending': True,
+                                  'incident_ids': [4, 1]})
+        self.assertEqual([s['incident_id'] for s in sessions], [4, 1, 1])
         self.assertFalse(check('Аб_%')['in_incident'])
         with db_conn() as c:
             execute(c, 'UPDATE incident_sessions SET recovered=1 WHERE incident_id=2')
@@ -94,4 +98,50 @@ class MonitoringApiTests(unittest.TestCase):
         with db_conn() as c:
             execute(c, "UPDATE incidents SET status='closed' WHERE parent_id=0")
         self.assertEqual(check(login), {'login': login, 'in_incident': False, 'pending': False,
-                                       'incident_ids': []})
+                                       'incident_ids': [], 'sessions': []})
+
+    def test_onu_evidence_and_coordinates_belong_to_source_incident(self):
+        stop = '2026-03-01 10:01:00'
+        up = '2026-03-01 10:03:00'
+        start = '2026-03-01 10:05:00'
+        with db_conn() as c:
+            executemany(c, """INSERT INTO incidents
+                (id,dedup_key,olt,port,status,parent_id,started_at,last_signal_at)
+                VALUES (?, 'test', ?, ?, ?, ?, '2026-03-01 10:00:00', '2026-03-01 10:01:00')""",
+                        [(1, 'SW', '', 'active', 0), (2, 'OLT2', 'gpon_olt-1/2/3', 'merged', 1),
+                         (3, 'OLT3', '', 'merged', 1), (4, 'OLT4', '', 'partial', 0)])
+            executemany(c, """INSERT INTO incident_sessions
+                (incident_id,skey,login,port,onu,stopped_at,recovered,started_at,onu_down,onu_up,onu_up_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)""", [
+                (2, 'user', 'user', '', 'gpon_onu-1/2/3:5', stop, 0, '', 1, 1, up),
+                (3, 'user', 'user', 'gpon-olt_1/1/1', 'gpon-onu_1/1/1:8', stop, 1, start, 0, 0, ''),
+                (4, 'user', 'user', '', '', stop, 0, '', 1, 0, ''),
+                (4, 'other', 'other', '', '', stop, 1, start, 1, 1, up),
+            ])
+
+        def lookup():
+            return self.client.get('/api/v1/incidents/by_login?login=user', headers=self.headers).json['data']
+
+        result = lookup()
+        self.assertTrue(result['pending'])
+        self.assertEqual(result['incident_ids'], [4, 1])
+        self.assertEqual(len(result['sessions']), 3)
+        rows = {s['source_incident_id']: s for s in result['sessions']}
+        raised = rows[2]
+        self.assertEqual((raised['incident_id'], raised['olt'], raised['port'], raised['onu']),
+                         (1, 'OLT2', 'gpon-olt_1/2/3', 'gpon-onu_1/2/3:5'))
+        self.assertTrue(raised['onu_up'])
+        self.assertEqual((raised['onu_state'], raised['onu_up_at'], raised['onu_up_at_utc']),
+                         ('up', up, to_utc_iso(up)))
+        self.assertFalse(raised['radius_started'])
+        self.assertIsNone(raised['started_at'])
+        self.assertEqual((rows[3]['onu_state'], rows[3]['started_at']), ('unknown', start))
+        self.assertTrue(rows[3]['radius_started'])
+        self.assertEqual(rows[4]['onu_state'], 'down')
+        for i in (3, 4):
+            self.assertFalse(rows[i]['onu_up'])
+            self.assertIsNone(rows[i]['onu_up_at'])
+        with db_conn() as c:
+            execute(c, 'UPDATE incident_sessions SET recovered=1, started_at=? WHERE incident_id=2', (start,))
+        both = next(s for s in lookup()['sessions'] if s['source_incident_id'] == 2)
+        self.assertEqual((both['stopped_at'], both['onu_up_at'], both['started_at']), (stop, up, start))
