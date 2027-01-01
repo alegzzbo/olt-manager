@@ -9264,6 +9264,13 @@ function _sigChartPoints(points, thrOnu, thrOlt) {
   return points.filter((_, i) => keep.has(i));
 }
 
+function _sigHistoryDirection(receiver, transmitter, arrow, rx, attenuation) {
+  // History stores only rounded Rx and attenuation from the same poll.
+  const tx = Number.isFinite(rx) && Number.isFinite(attenuation)
+    ? '≈' + _sigFmtDb(rx + attenuation, 'dBm') : '—';
+  return `${receiver} Rx: ${_sigFmtDb(rx, 'dBm')}  ${transmitter} Tx: ${tx}  ${arrow} Затухание: ${_sigFmtDb(attenuation)}`;
+}
+
 function _sigMeasurementsText(points, current) {
   const lines = [];
   const multiple = points.length > 1;
@@ -9280,8 +9287,8 @@ function _sigMeasurementsText(points, current) {
     }
     const timestamp = _sigFmtTs(p.ts) + ':' + String(new Date(p.ts * 1000).getSeconds()).padStart(2, '0');
     lines.push(multiple ? timestamp : `${location} · ${timestamp}`,
-      `ONU Rx ${_sigFmtDb(p.onu_rx, 'дБм')} / затухание ${_sigFmtDb(p.dn_atten, 'дБ')}`,
-      `OLT Rx ${_sigFmtDb(p.olt_rx, 'дБм')} / затухание ${_sigFmtDb(p.up_atten, 'дБ')}`);
+      _sigHistoryDirection('OLT', 'ONU', '↑', p.olt_rx, p.up_atten),
+      _sigHistoryDirection('ONU', 'OLT', '↓', p.onu_rx, p.dn_atten));
   }
   return lines.join('\n');
 }

@@ -882,9 +882,9 @@ test('signal chart reduces dense samples and loads the original table in pages',
   assert.match(table, /data-copy-point="8759"/);
   const copyPoint = key => copy({target:{closest: () => ({dataset:{copyPoint:key}})}});
   copyPoint('all');
-  assert.equal(copied.match(/^ONU Rx /gm).length, points.length);
-  assert.equal(copied.match(/^OLT Rx /gm).length, points.length);
-  assert.match(copied, /ONU Rx — \/ затухание 37\.00 дБ\nOLT Rx — \/ затухание 23\.00 дБ/);
+  assert.equal(copied.match(/^OLT Rx: /gm).length, points.length);
+  assert.equal(copied.match(/^ONU Rx: /gm).length, points.length);
+  assert.match(copied, /OLT Rx: —  ONU Tx: —  ↑ Затухание: 23\.00 dB\nONU Rx: —  OLT Tx: —  ↓ Затухание: 37\.00 dB/);
   assert.ok(copied.indexOf('SN B') < copied.indexOf('SN A'));
   click();
   assert.equal(table.match(/<tr/g).length, 200);
@@ -901,22 +901,32 @@ test('copied measurements pair each receiver with its attenuation and keep the o
   const p = {ts:1700000000, sn:'ZTEG1', dn_atten:31.2, up_atten:0, onu_rx:-26.2, olt_rx:null};
   const text = ui._sigMeasurementsText([p], current);
   assert.match(text, /OLT NEW · gpon-onu_1\/1\/1:10 · SN ZTEG1/);
-  assert.match(text, /ONU Rx -26\.20 дБм \/ затухание 31\.20 дБ\nOLT Rx — \/ затухание 0\.00 дБ$/);
+  assert.match(text, /OLT Rx: —  ONU Tx: —  ↑ Затухание: 0\.00 dB\nONU Rx: -26\.20 dBm  OLT Tx: ≈5\.00 dBm  ↓ Затухание: 31\.20 dB$/);
   const prev = {...p,olt:'OLD',onu_iface:'gpon-onu_1/1/2:5'};
   assert.doesNotMatch(ui._sigMeasurementsText([prev], current), /NEW/);
   const latest = {...p,...current,ts:new Date(2027,0,1,2,0,5).getTime()/1000,
     onu_rx:-21.74, dn_atten:28.27, olt_rx:-26.34, up_atten:28.34};
   assert.equal(ui._sigMeasurementsText([latest], current), [
     'OLT NEW · gpon-onu_1/1/1:10 · SN ZTEG1 · 2027-01-01 02:00:05',
-    'ONU Rx -21.74 дБм / затухание 28.27 дБ',
-    'OLT Rx -26.34 дБм / затухание 28.34 дБ',
+    'OLT Rx: -26.34 dBm  ONU Tx: ≈2.00 dBm  ↑ Затухание: 28.34 dB',
+    'ONU Rx: -21.74 dBm  OLT Tx: ≈6.53 dBm  ↓ Затухание: 28.27 dB',
   ].join('\n'));
   const all = ui._sigMeasurementsText([prev,p,latest], current);
   assert.ok(all.startsWith('Замеры GPON · 3\n\nOLT NEW · gpon-onu_1/1/1:10 · SN ZTEG1\n2027-01-01 02:00:05\n'));
   assert.equal(all.match(/^OLT NEW/gm).length, 1);
   assert.match(all, /\n\nOLT OLD · gpon-onu_1\/1\/2:5 · SN ZTEG1\n/);
-  assert.match(all, /ONU Rx -21\.74 дБм \/ затухание 28\.27 дБ\nOLT Rx -26\.34 дБм \/ затухание 28\.34 дБ/);
+  assert.match(all, /OLT Rx: -26\.34 dBm  ONU Tx: ≈2\.00 dBm  ↑ Затухание: 28\.34 dB\nONU Rx: -21\.74 dBm  OLT Tx: ≈6\.53 dBm  ↓ Затухание: 28\.27 dB/);
   assert.doesNotMatch(all, /нет замера/);
+});
+
+test('historical Tx uses only the selected measurement, never current power', () => {
+  const {context: ui} = diagnostics();
+  const current = {onu_tx:1.882, olt_tx:6.529, dn_atten:28.27};
+  const point = {ts:1700000000, olt_rx:-26.34, up_atten:28.22, onu_rx:-21.74, dn_atten:null};
+  const text = ui._sigMeasurementsText([point], current);
+  assert.match(text, /OLT Rx: -26\.34 dBm  ONU Tx: ≈1\.88 dBm  ↑ Затухание: 28\.22 dB/);
+  assert.match(text, /ONU Rx: -21\.74 dBm  OLT Tx: —  ↓ Затухание: —/);
+  assert.doesNotMatch(text, /1\.882|6\.529|NaN/);
 });
 
 test('signal updates coalesce and OLT progress stops when hidden', async () => {
