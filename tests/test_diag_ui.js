@@ -890,6 +890,7 @@ test('signal chart reduces dense samples and loads the original table in pages',
   assert.equal(table.match(/<tr/g).length, 200);
   assert.match(table, /data-copy-point="8659"/);
   copyPoint('8659');
+  assert.equal(copied.split('\n').length, 3);
   assert.ok(copied.includes(ui._sigFmtTs(points[8659].ts)));
   assert.equal(points.length, 8760);
 });
@@ -903,10 +904,17 @@ test('copied measurements pair each receiver with its attenuation and keep the o
   assert.match(text, /ONU Rx -26\.20 дБм \/ затухание 31\.20 дБ\nOLT Rx — \/ затухание 0\.00 дБ$/);
   const prev = {...p,olt:'OLD',onu_iface:'gpon-onu_1/1/2:5'};
   assert.doesNotMatch(ui._sigMeasurementsText([prev], current), /NEW/);
-  const latest = {...p,...current,ts:1700000300, onu_rx:-21.74, dn_atten:28.27, olt_rx:-26.34, up_atten:28.34};
+  const latest = {...p,...current,ts:new Date(2027,0,1,2,0,5).getTime()/1000,
+    onu_rx:-21.74, dn_atten:28.27, olt_rx:-26.34, up_atten:28.34};
+  assert.equal(ui._sigMeasurementsText([latest], current), [
+    'OLT NEW · gpon-onu_1/1/1:10 · SN ZTEG1 · 2027-01-01 02:00:05',
+    'ONU Rx -21.74 дБм / затухание 28.27 дБ',
+    'OLT Rx -26.34 дБм / затухание 28.34 дБ',
+  ].join('\n'));
   const all = ui._sigMeasurementsText([prev,p,latest], current);
-  assert.equal(all, ['Замеры GPON · 3', '', ui._sigMeasurementsText([latest], current), '',
-    ...text.split('\n').slice(1), '', ui._sigMeasurementsText([prev], current)].join('\n'));
+  assert.ok(all.startsWith('Замеры GPON · 3\n\nOLT NEW · gpon-onu_1/1/1:10 · SN ZTEG1\n2027-01-01 02:00:05\n'));
+  assert.equal(all.match(/^OLT NEW/gm).length, 1);
+  assert.match(all, /\n\nOLT OLD · gpon-onu_1\/1\/2:5 · SN ZTEG1\n/);
   assert.match(all, /ONU Rx -21\.74 дБм \/ затухание 28\.27 дБ\nOLT Rx -26\.34 дБм \/ затухание 28\.34 дБ/);
   assert.doesNotMatch(all, /нет замера/);
 });

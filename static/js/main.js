@@ -9266,19 +9266,20 @@ function _sigChartPoints(points, thrOnu, thrOlt) {
 
 function _sigMeasurementsText(points, current) {
   const lines = [];
-  if (points.length > 1) lines.push(`Замеры GPON · ${points.length}`);
+  const multiple = points.length > 1;
+  if (multiple) lines.push(`Замеры GPON · ${points.length}`);
   let previous = '';
   for (let i = points.length - 1; i >= 0; i--) {
     const p = points[i];
     // In SN mode an ONU may have moved. Each point carries its original location.
     const location = `OLT ${p.olt || current?.olt || '—'} · ${p.onu_iface || current?.onu_iface || '—'} · SN ${p.sn || '—'}`;
     if (lines.length) lines.push('');
-    if (location !== previous) {
+    if (multiple && location !== previous) {
       lines.push(location);
       previous = location;
     }
     const timestamp = _sigFmtTs(p.ts) + ':' + String(new Date(p.ts * 1000).getSeconds()).padStart(2, '0');
-    lines.push(timestamp,
+    lines.push(multiple ? timestamp : `${location} · ${timestamp}`,
       `ONU Rx ${_sigFmtDb(p.onu_rx, 'дБм')} / затухание ${_sigFmtDb(p.dn_atten, 'дБ')}`,
       `OLT Rx ${_sigFmtDb(p.olt_rx, 'дБм')} / затухание ${_sigFmtDb(p.up_atten, 'дБ')}`);
   }
