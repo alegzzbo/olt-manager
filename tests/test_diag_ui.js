@@ -724,3 +724,72 @@ test('signals problem ports support sorting by both count and percent', () => {
   ui.sigSortPorts('bad_olt');
   assert.deepEqual(order(), ['OLT-1', 'OLT-2']);
 });
+
+test('late ONU pages and history responses cannot replace a newer selection', async () => {
+  const {context: ui, element} = diagnostics();
+  ui.URLSearchParams = URLSearchParams;
+  element('sig-f-bad').querySelector = () => null;
+  const calls = [];
+  ui.api = () => new Promise((resolve, reject) => calls.push({resolve, reject}));
+  const first = ui.sigMonOnus(1);
+  const next = ui.sigMonOnus(2);
+  calls[1].resolve({page: 2, total: 100, items: [{olt: 'second', is_online: 0,
+    dn_atten: 32, dn_at: 1700000000, updated_at: 1700000100}]});
+  await next;
+  calls[0].resolve({page: 1, total: 100, items: []});
+  await first;
+  const html = element('sig-onus-tbody').innerHTML;
+  assert.match(html, /second/);
+  assert.match(html, /Последний замер: .*32\.00 dB 🕘/);
+  assert.match(element('sig-onus-pag').innerHTML, /class="pb act" onclick="sigMonOnus\(2\)"/);
+  ui.renderSignalHistoryChart = (id, d) => { element(id).innerHTML = d.sn; };
+  const old = ui.sigMonOpenHistory('A', 'gpon-onu_1/1/1:1');
+  const current = ui.sigMonOpenHistory('B', 'gpon-onu_1/1/1:2');
+  calls[3].resolve({sn: 'B'});
+  await current;
+  calls[2].reject(new Error('late error'));
+  await old;
+  assert.equal(element('sig-mon-hist-body').innerHTML, 'B');
+});
+
+test('signal chart reduces dense samples and loads the original table in pages', () => {
+  const {context: ui, element} = diagnostics();
+  const points = Array.from({length:8760}, (_, i) => ({
+    ts:1700000000 + i * 3600, dn_atten:20, up_atten:23, sn:i < 413 ? 'A' : 'B',
+  }));
+  points[140].dn_atten = 37;
+  points[144].up_atten = 2;
+  const small = ui._sigChartPoints(points, 28, 28);
+  assert.ok(small.length < 800);
+  for (const i of [0,139,140,141,144,412,413,8759]) assert.ok(small.includes(points[i]));
+  const el = element('sig-mon-hist-body');
+  let toggle, click, table = '';
+  const more = {addEventListener(_, cb) { click = cb; }};
+  const body = {insertAdjacentHTML(_, html) { table += html; }};
+  el.querySelector = () => ({open:true, addEventListener(_, cb) { toggle = cb; },
+    querySelector(tag) { return tag === 'button' ? more : body; }});
+  ui.renderSignalHistoryChart('sig-mon-hist-body', {points});
+  assert.equal(table, '');
+  toggle();
+  assert.equal(table.match(/<tr/g).length, 100);
+  click();
+  assert.equal(table.match(/<tr/g).length, 200);
+  assert.equal(points.length, 8760);
+});
+
+test('signal updates coalesce and OLT tab only reloads summary', async () => {
+  const {context: ui, element} = diagnostics();
+  element('p-signals').classList.contains = () => true;
+  element('sig-f-bad').querySelector = () => null;
+  vm.runInContext("_sigMonState.tab = 'olts'", ui);
+  const timers = new Map(), paths = [];
+  ui.setTimeout = cb => { timers.set(cb, cb); return cb; };
+  ui.clearTimeout = cb => timers.delete(cb);
+  ui.api = async (_, path) => { paths.push(path); return {olts:[], counts:{}}; };
+  for (let i=0; i<50; i++) ui._sigScheduleLoad();
+  ui._sigScheduleLoad(true);
+  assert.equal(timers.size, 1);
+  [...timers.values()][0]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(paths, ['/signals/summary']);
+});

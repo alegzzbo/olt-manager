@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from flask import Blueprint, jsonify, request
 
 from auth import admin_required, csrf_protected, login_required
-from db import db_conn, fetchall, fetchall_in, fetchone, load_settings
+from db import db_type, db_conn, fetchall, fetchall_in, fetchone, load_settings
 from olt_service.ownership import olt_rpc_route_enabled
 from olt_service.signal_monitor import (
     from_x100,
+    next_poll_at,
+    _eligible_olts,
     normalize_signal_monitor_settings,
     prune_signal_history,
     signal_monitor,
@@ -88,9 +91,8 @@ def _norm_port_filter(raw: str) -> str:
 @login_required
 def signals_summary():
     """Return DB-only monitoring summary, counts, per-OLT status and normalized settings."""
-    cfg = normalize_signal_monitor_settings(load_settings().get("signal_monitor"))
-    onu_thr_x100 = int(round(float(cfg["atten_onu_threshold"]) * 100))
-    olt_thr_x100 = int(round(float(cfg["atten_olt_threshold"]) * 100))
+    settings = load_settings()
+    cfg = normalize_signal_monitor_settings(settings.get("signal_monitor"))
     now_ts = int(time.time())
 
     with db_conn() as db:
@@ -98,20 +100,12 @@ def signals_summary():
             db,
             "SELECT "
             "COUNT(*) AS total_ports, "
+            "SUM(total_count) AS total_onus, SUM(online_count) AS online_onus, "
+            "SUM(bad_onu_count) AS bad_onu_onus, SUM(bad_olt_count) AS bad_olt_onus, "
             "COALESCE(SUM(CASE WHEN onu_problem=1 OR olt_problem=1 THEN 1 ELSE 0 END), 0) AS problem_ports, "
             "COALESCE(SUM(CASE WHEN onu_problem=1 THEN 1 ELSE 0 END), 0) AS onu_problem_ports, "
             "COALESCE(SUM(CASE WHEN olt_problem=1 THEN 1 ELSE 0 END), 0) AS olt_problem_ports "
             "FROM signal_port_state",
-        ) or {}
-        o_row = fetchone(
-            db,
-            "SELECT "
-            "COUNT(*) AS total_onus, "
-            "COALESCE(SUM(CASE WHEN is_online=1 THEN 1 ELSE 0 END), 0) AS online_onus, "
-            "COALESCE(SUM(CASE WHEN is_online=1 AND dn_atten_x100 > ? THEN 1 ELSE 0 END), 0) AS bad_onu_onus, "
-            "COALESCE(SUM(CASE WHEN is_online=1 AND up_atten_x100 > ? THEN 1 ELSE 0 END), 0) AS bad_olt_onus "
-            "FROM signal_onu_current",
-            (onu_thr_x100, olt_thr_x100),
         ) or {}
         olt_rows = fetchall(
             db,
@@ -120,11 +114,14 @@ def signals_summary():
             "FROM signal_olt_state ORDER BY olt ASC",
         )
 
-    last_poll_at = max((int(r.get("last_ok_at") or 0) for r in olt_rows), default=0)
+    last_poll_at = max((int(r["last_poll_at"]) for r in olt_rows), default=0)
     interval_sec = int(cfg["interval_min"]) * 60
-    next_poll_at = (last_poll_at + interval_sec) if (cfg["enabled"] and last_poll_at) else 0
-    if next_poll_at and next_poll_at < now_ts:
-        next_poll_at = now_ts
+    targets = {t["name"] for t in _eligible_olts(settings)} if cfg["enabled"] else set()
+    due = dict.fromkeys(targets, now_ts)
+    for row in olt_rows:
+        row["next_poll_at"] = 0
+        if row["olt"] in targets:
+            due[row["olt"]] = row["next_poll_at"] = max(now_ts, next_poll_at(row, interval_sec))
 
     return jsonify({
         "config": cfg,
@@ -133,13 +130,13 @@ def signals_summary():
             "problem_ports": int(p_row.get("problem_ports") or 0),
             "onu_problem_ports": int(p_row.get("onu_problem_ports") or 0),
             "olt_problem_ports": int(p_row.get("olt_problem_ports") or 0),
-            "total_onus": int(o_row.get("total_onus") or 0),
-            "online_onus": int(o_row.get("online_onus") or 0),
-            "bad_onu_onus": int(o_row.get("bad_onu_onus") or 0),
-            "bad_olt_onus": int(o_row.get("bad_olt_onus") or 0),
+            "total_onus": int(p_row.get("total_onus") or 0),
+            "online_onus": int(p_row.get("online_onus") or 0),
+            "bad_onu_onus": int(p_row.get("bad_onu_onus") or 0),
+            "bad_olt_onus": int(p_row.get("bad_olt_onus") or 0),
         },
         "last_poll_at": last_poll_at,
-        "next_poll_at": next_poll_at,
+        "next_poll_at": min(due.values(), default=0),
         "olts": olt_rows,
     })
 
@@ -188,6 +185,10 @@ def signals_ports():
     return jsonify({"ports": rows, "total": len(rows)})
 
 
+def _measurement_times(row):
+    return {k: int(row.get(k) or 0) for k in ("dn_at", "up_at", "onu_rx_at", "olt_rx_at")}
+
+
 @signals_bp.get("/api/signals/onus")
 @login_required
 def signals_onus():
@@ -216,8 +217,12 @@ def signals_onus():
         where.append("c.olt = ?")
         params.append(olt)
     if port:
-        where.append("c.port LIKE ?")
-        params.append(f"%{port}%")
+        if re.fullmatch(r"(?:gpon-olt_)?\d+/\d+/\d+", port):
+            where.append("c.port = ?")
+            params.append("gpon-olt_" + port.removeprefix("gpon-olt_"))
+        else:
+            where.append("c.port LIKE ?")
+            params.append(f"%{port}%")
     if online_only:
         where.append("c.is_online = 1")
     if problem_ports_only:
@@ -251,18 +256,17 @@ def signals_onus():
     with db_conn() as db:
         if q:
             like = f"%{q}%"
-            ab_rows = fetchall(
-                db,
-                "SELECT sn FROM address_book WHERE login LIKE ? OR address LIKE ? LIMIT 500",
-                (like, like),
+            # Compare serials explicitly across databases with different default collations.
+            if db_type() == "mariadb":
+                serial = "CONVERT(c.sn USING utf8mb4) COLLATE utf8mb4_general_ci"
+                book_sn = "CONVERT(sn USING utf8mb4) COLLATE utf8mb4_general_ci"
+            else:
+                serial, book_sn = "UPPER(c.sn)", "UPPER(sn)"
+            where.append(
+                f"(c.onu_iface LIKE ? OR c.sn LIKE ? OR {serial} IN "
+                f"(SELECT {book_sn} FROM address_book WHERE sn <> '' AND (login LIKE ? OR address LIKE ?)))"
             )
-            matched_sns = sorted({str(r["sn"]).strip().upper() for r in ab_rows if r.get("sn")})
-            clauses = ["c.onu_iface LIKE ?", "c.sn LIKE ?"]
-            params.extend([like, like])
-            if matched_sns:
-                clauses.append(f"c.sn IN ({','.join('?' * len(matched_sns))})")
-                params.extend(matched_sns)
-            where.append("(" + " OR ".join(clauses) + ")")
+            params.extend([like] * 4)
 
         ws = ("WHERE " + " AND ".join(where)) if where else ""
         total_row = fetchone(db, f"SELECT COUNT(*) AS n {joins} {ws}", params)
@@ -271,7 +275,7 @@ def signals_onus():
             db,
             f"SELECT c.id, c.olt, c.port, c.onu_iface, c.sn, c.is_online, "
             f"c.dn_atten_x100, c.up_atten_x100, c.onu_rx_x100, c.olt_rx_x100, "
-            f"c.olt_tx_x100, c.onu_tx_x100, c.updated_at, "
+            f"c.olt_tx_x100, c.onu_tx_x100, c.updated_at, c.dn_at, c.up_at, c.onu_rx_at, c.olt_rx_at, "
             f"p.onu_problem, p.olt_problem "
             f"{joins} {ws} ORDER BY {order_sql} LIMIT ? OFFSET ?",
             params + [per_page, (page - 1) * per_page],
@@ -325,6 +329,7 @@ def signals_onus():
             "olt_problem": int(r.get("olt_problem") or 0),
             "login": ab.get("login") or "",
             "address": ab.get("address") or "",
+            **_measurement_times(r),
             "sn_changes_count": sn_counts.get(int(r["id"]), 0),
         })
 
@@ -353,6 +358,7 @@ def signals_history():
     if not ((olt and onu_iface) or sn_query):
         return jsonify({"error": "Укажите olt и onu_iface либо sn"}), 400
 
+    duplicate_online = False
     with db_conn() as db:
         current = None
         sn_timeline: list[dict] = []
@@ -363,7 +369,7 @@ def signals_history():
             cur_row = fetchone(
                 db,
                 "SELECT id, olt, port, onu_iface, sn, is_online, "
-                "dn_atten_x100, up_atten_x100, onu_rx_x100, olt_rx_x100, updated_at "
+                "dn_atten_x100, up_atten_x100, onu_rx_x100, olt_rx_x100, updated_at, dn_at, up_at, onu_rx_at, olt_rx_at "
                 "FROM signal_onu_current WHERE olt=? AND onu_iface=?",
                 (olt, onu_iface),
             )
@@ -381,6 +387,7 @@ def signals_history():
                     "onu_rx": from_x100(cur_row.get("onu_rx_x100")),
                     "olt_rx": from_x100(cur_row.get("olt_rx_x100")),
                     "updated_at": int(cur_row.get("updated_at") or 0),
+                    **_measurement_times(cur_row),
                 }
                 sn_timeline = fetchall(
                     db,
@@ -410,13 +417,16 @@ def signals_history():
                     )
         else:
             sn_row = fetchone(db, "SELECT id, sn FROM signal_sn WHERE sn=?", (sn_query,))
-            cur_row = fetchone(
+            candidates = fetchall(
                 db,
-                "SELECT id, olt, port, onu_iface, sn, is_online, "
-                "dn_atten_x100, up_atten_x100, onu_rx_x100, olt_rx_x100, updated_at "
-                "FROM signal_onu_current WHERE sn=? ORDER BY updated_at DESC LIMIT 1",
+                "SELECT c.* FROM signal_onu_current c WHERE c.sn=? "
+                "ORDER BY c.is_online DESC, "
+                "(SELECT MAX(h.last_seen_at) FROM signal_sn_history h WHERE h.onu_id=c.id AND h.sn=c.sn) DESC, "
+                "c.updated_at DESC, c.id DESC LIMIT 2",
                 (sn_query,),
             )
+            duplicate_online = len(candidates) > 1 and bool(candidates[1]["is_online"])
+            cur_row = candidates[0] if candidates else None
             if cur_row:
                 current = {
                     "id": int(cur_row["id"]),
@@ -430,6 +440,7 @@ def signals_history():
                     "onu_rx": from_x100(cur_row.get("onu_rx_x100")),
                     "olt_rx": from_x100(cur_row.get("olt_rx_x100")),
                     "updated_at": int(cur_row.get("updated_at") or 0),
+                    **_measurement_times(cur_row),
                 }
             sn_timeline = fetchall(
                 db,
@@ -496,6 +507,7 @@ def signals_history():
     return jsonify({
         "mode": mode,
         "current": current,
+        "duplicate_online": duplicate_online,
         "points": points,
         "sn_changes": sn_changes,
         "sn_timeline": sn_timeline,

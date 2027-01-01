@@ -892,6 +892,14 @@ if state_data['states']:
 - `POST /api/signals/poll` (`admin`, CSRF) — запуск внеочередного фонового опроса всех ZTE OLT либо одного OLT (`{"olt": "..."}`). В режиме `OLT_CONNECTION_OWNER=service` вызывается RPC `signals.poll_now`.
 - `POST /api/signals/prune` (`admin`, CSRF) — ручной запуск очистки старой истории (опционально `{"retention_days": 30}`).
 
+В `summary` поле `last_poll_at` содержит время последней попытки, включая неудачную. Для каждой OLT доступны `last_ok_at` и `next_poll_at`. Общий `next_poll_at` показывает ближайший срок, при отключённом автоопросе равен нулю. После цикла Socket.IO отправляет `signal_monitor_update` с `cycle_done: true`, без обязательных счётчиков.
+
+В `onus` полный номер порта выбирается точно. В элементах `items` и объекте `history.current` поля `dn_at`, `up_at`, `onu_rx_at`, `olt_rx_at` содержат Unix-время соответствующего измерения в секундах. Ноль означает неизвестное время. При поиске по SN в `current` приоритет имеет Online ONU. Флаг `duplicate_online` сообщает о нескольких активных интерфейсах с одним SN.
+
+## История расположения ONU
+
+Сессионные маршруты `GET /api/migrations/locate?sn=...` и `GET /api/migrations/reverse?olt=...&port=...` учитывают успешные удаления и замены с известным SN из аудита. В истории и `last_event` обратного поиска возможны `registration`, `migration`, `deleted` и `replaced`.
+
 ---
 
 ## Коды ошибок HTTP

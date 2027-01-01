@@ -201,7 +201,7 @@ def _port_state_time_sync(olt_name: str, olt_port: str, indices: list[str]) -> d
             "source": "telnet"}
 
 
-def cached_olt_offline_info(cfg: dict, community: str) -> dict | None:
+def cached_olt_offline_info(cfg: dict, community: str, indices: list[str] | None = None) -> dict | None:
     """Non-blocking lookup in the OLT-wide offline cache ({idx: {time, cause}})."""
     if is_cache_bypassed():
         return None
@@ -221,7 +221,9 @@ def cached_olt_offline_info(cfg: dict, community: str) -> dict | None:
         if now - stored_at >= ttl:
             del _offline_cache[key]
             return None
-        return copy.deepcopy(info_map)
+    if indices is not None:
+        info_map = {idx: info_map[idx] for idx in indices if idx in info_map}
+    return copy.deepcopy(info_map)
 
 
 def olt_offline_by_idx(cfg: dict, community: str) -> dict:

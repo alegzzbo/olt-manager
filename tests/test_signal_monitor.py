@@ -751,5 +751,116 @@ class SignalMissingPowerAndRaceTests(unittest.TestCase):
         self.assertEqual(pts[0]["dn_atten"], 29.79)
 
 
+class SignalReviewTests(unittest.TestCase):
+    def setUp(self):
+        _temp_sqlite_db(self)
+        from routes.signals import signals_bp
+        from routes.migrations import mig_bp
+        app = Flask(__name__)
+        app.secret_key = "test"
+        app.register_blueprint(signals_bp)
+        app.register_blueprint(mig_bp)
+        self.client = app.test_client()
+        with self.client.session_transaction() as sess:
+            sess.update(user="admin", role="admin")
+        self.cfg = sm.normalize_signal_monitor_settings({"enabled": True, "port_min_online": 1})
+        self.target = {"name": "A", "host": "192.0.2.1", "community": "test", "vendor": "zte"}
+
+    def get(self, path):
+        response = self.client.get("/api/" + path)
+        self.assertEqual(response.status_code, 200)
+        return response.get_json()
+
+    @staticmethod
+    def onu(port=1, sn="SN1", online=True, dn=33.0):
+        return {"port": f"gpon-olt_1/1/{port}", "onu_iface": f"gpon-onu_1/1/{port}:1",
+                "sn": sn, "is_online": online, "dn_atten": dn, "olt_rx": -23.5}
+
+    def ingest(self, ts, *rows, olt="A"):
+        return sm.ingest_olt_snapshot(olt, self.target["host"], {"onus": list(rows)}, self.cfg,
+                                      now_ts=ts, notify=False, emitter=Mock())
+
+    def test_bad_phase_preserves_problem_and_schedules_retry(self):
+        import snmp
+        self.ingest(10000, self.onu())
+        worker = sm.SignalMonitorWorker()
+        worker._last_prune_ts = 10000
+        settings = {"olts": [self.target], "signal_monitor": self.cfg}
+        with (patch("db.load_settings", return_value=settings),
+              patch("routes.signals.load_settings", return_value=settings),
+              patch("routes.signals.time", Mock(time=Mock(return_value=18000))),
+              patch("connection_manager.host_is_down", return_value=False),
+              patch("snmp._profile", AsyncMock(return_value=snmp._ZTE_PROFILES["c300"])),
+              patch.object(sm, "_snmp_walk", AsyncMock(return_value={})) as walk):
+            self.assertEqual(worker.run_once(now_ts=18000)["errors"], 1)
+            self.assertEqual(walk.await_count, 2)
+            summary = self.get("signals/summary")
+            self.assertEqual(summary["counts"]["problem_ports"], 1)
+            self.assertEqual(summary["counts"]["online_onus"], 1)
+            self.assertEqual(summary["olts"][0]["last_ok_at"], 10000)
+            self.assertEqual(summary["last_poll_at"], 18000)
+            self.assertEqual(summary["next_poll_at"], 18900)
+            self.assertEqual(worker.run_once(now_ts=18899)["skipped"], 1)
+
+    def test_timeout_budget(self):
+        import snmp
+        session = AsyncMock()
+        session.__aenter__.return_value = session
+        session.get_many.side_effect = TimeoutError
+        with patch("snmp._session", return_value=session), self.assertRaises(RuntimeError):
+            asyncio.run(sm._c300_get_many_onu_power(
+                "192.0.2.1", "test", snmp._ZTE_PROFILES["c300"],
+                [(str(i), 1, 1, 1, i) for i in range(1, 65)]))
+        self.assertEqual(session.get_many.await_count, 3)
+        async def stall(*args, **kwargs):
+            await asyncio.Event().wait()
+        with (patch.object(sm, "_OLT_POLL_TIMEOUT", 0.01),
+              patch.object(sm, "collect_olt_signals_async", stall), self.assertRaises(TimeoutError)):
+            sm.SignalMonitorWorker()._run_collector(self.target)
+
+    def test_port_and_large_address_search(self):
+        self.ingest(100, self.onu(), self.onu(10, "SN2"), self.onu(16, "SN3"))
+        with db_mod.db_conn() as conn:
+            db_mod.executemany(conn, "INSERT INTO address_book (sn,address,updated_at) VALUES (?,?,?)",
+                               [(f"X{i}", "Main", "2026-01-01") for i in range(501)]
+                               + [("SN1", "Main", "2026-01-01")])
+        for port in ("1/1/1", "gpon-olt_1/1/1", "gpon_olt-1/1/1"):
+            self.assertEqual(self.get("signals/onus?port=" + port)["total"], 1)
+        self.assertEqual(self.get("signals/onus?port=1/1/")["total"], 3)
+        self.assertEqual(self.get("signals/onus?q=Main")["total"], 1)
+
+    def test_last_measurement_offline_move_and_replacement(self):
+        self.ingest(100, self.onu())
+        self.ingest(200, self.onu(dn=None))
+        data = self.get("signals/onus")["items"][0]
+        self.assertEqual((data["dn_at"], data["dn_atten"], data["olt_rx_at"]), (100, 33, 200))
+        counts = self.get("signals/summary")["counts"]
+        self.assertEqual((counts["problem_ports"], counts["bad_onu_onus"]), (1, 0))
+        self.ingest(300, self.onu(), olt="B")
+        self.assertTrue(self.get("signals/history?sn=SN1")["duplicate_online"])
+        self.ingest(400, self.onu(online=False))
+        moved = self.get("signals/history?sn=SN1")
+        self.assertEqual(moved["current"]["olt"], "B")
+        self.assertFalse(moved["duplicate_online"])
+        old = self.get("signals/onus?olt=A&online_only=0")["items"][0]
+        self.assertEqual((old["dn_atten"], old["dn_at"]), (33, 100))
+        self.ingest(500, self.onu(sn="SN2", dn=None))
+        new = self.get("signals/onus?olt=A")["items"][0]
+        self.assertEqual((new["id"], new["dn_at"], new["dn_atten"]), (old["id"], 0, None))
+
+    def test_reverse_includes_replacements_and_multi_delete(self):
+        with db_mod.db_conn() as conn:
+            db_mod.executemany(conn, "INSERT INTO registrations(timestamp,sn,olt,onu_iface) VALUES (?,?,?,?)",
+                               [("2026-01-01", f"SN{i}", "A", f"gpon-onu_1/1/1:{i}") for i in (1, 2, 3)])
+            db_mod.executemany(conn, "INSERT INTO audit_log(timestamp,username,action,olt,detail) VALUES (?,?,?,?,?)", [
+                ("2026-01-02", "op", "reg_onu", "A", "port=gpon-onu_1/1/1:1 replaced=SN1"),
+                ("2026-01-02", "op", "delete_onu", "A", "port=gpon-olt_1/1/1 sns=2:SN2,3:SN3")])
+        results = self.get("migrations/reverse?olt=A&port=gpon-olt_1/1/1")["results"]
+        self.assertEqual({r["sn"]: r["last_event"] for r in results},
+                         {"SN1": "replaced", "SN2": "deleted", "SN3": "deleted"})
+        for r in results:
+            self.assertEqual(self.get("migrations/locate?sn=" + r["sn"])["event_type"], r["last_event"])
+
+
 if __name__ == "__main__":
     unittest.main()

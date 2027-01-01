@@ -232,7 +232,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     sock.on('incident_closed', () => _incScheduleLoad());
     sock.on('signal_monitor_update', d => {
       if (d && d.problem_ports !== undefined) _sigUpdateBadge(d.problem_ports);
-      if (document.getElementById('p-signals')?.classList.contains('act')) sigMonLoad();
+      _sigScheduleLoad(d?.cycle_done);
     });
     sock.on('signal_port_event', d => _sigNotifyEvent(d));
 
@@ -1335,6 +1335,8 @@ async function diagRun() {
   }
   gv2('d-onu', onu);
   S.diagOlt=olt; S.diagOnu=onu; S.diagMacs=[]; S.diagInfoData={}; S.diagSigData={};
+  ++_diagHistoryRequest;
+  hide('d-sig-hist-card');
   hide('d-smart-card');
   // Same port as the one already loaded in the PORT tab (ONU opened from the port list):
   // keep its cards and filters, otherwise they would be empty when switching back
@@ -5816,16 +5818,20 @@ async function auditReverse() {
     }
 
     const rows = d.results.map(r => {
-      const lastIcon  = r.last_event === 'registration' ? '📝' : '🚚';
-      const lastLabel = r.last_event === 'registration' ? 'зарег.' : 'перенесена';
+      const events = {registration: ['📝','зарег.'], migration: ['🚚','перенесена'],
+        deleted: ['🗑','удалена'], replaced: ['♻️','заменена']};
+      const [lastIcon, lastLabel] = events[r.last_event] || ['','—'];
       const ts = (r.last_ts||'').slice(0, 16);
-      const isCurrent = r.last_olt === olt &&
-        (r.last_port === port || port.startsWith('gpon-olt_'));
+      const gone = ['deleted','replaced'].includes(r.last_event);
+      const samePort = port.startsWith('gpon-olt_')
+        ? r.last_port?.startsWith(port.replace('gpon-olt_', 'gpon-onu_') + ':')
+        : r.last_port === port;
+      const isCurrent = !gone && (!olt || r.last_olt === olt) && (!port || samePort);
       const rowStyle = isCurrent ? '' : 'color:var(--acc)';
 
       // Build compact history tooltip
       const histSummary = (r.history||[]).slice(0, 5).map(h => {
-        const icon = h.event_type === 'registration' ? '📝' : '🚚';
+        const icon = events[h.event_type]?.[0] || '';
         return `${icon} ${(h.timestamp||'').slice(0,10)} → ${h.olt} ${h.port||''}`;
       }).join('\n');
 
@@ -5838,8 +5844,8 @@ async function auditReverse() {
         <td style="font-size:10px;color:var(--txt3)">${lastIcon} ${lastLabel}</td>
         <td style="font-size:10px;color:var(--txt3)">${E(ts)}</td>
         <td style="display:flex;gap:3px">
-          <button class="btn bg bic bsm" title="Диагностика текущего места"
-            onclick="regHistOpenDiag('${EA(r.last_olt)}','${EA(r.last_port)}')">🔍</button>
+          ${gone ? '' : `<button class="btn bg bic bsm" title="Диагностика текущего места"
+            onclick="regHistOpenDiag('${EA(r.last_olt)}','${EA(r.last_port)}')">🔍</button>`}
           <button class="btn bg bic bsm" title="Найти по SN\n${E(histSummary)}"
             onclick="gv2('audit-sn-search','${EA(r.sn)}');auditLocate()">📋</button>
         </td>
@@ -5849,7 +5855,7 @@ async function auditReverse() {
     res.innerHTML = `
       <div style="margin-bottom:8px;font-size:11px;color:var(--txt2)">
         Найдено <b>${d.found}</b> ONU связанных с <b>${E(olt||'')}</b> ${E(port||'')}
-        ${d.found > 1 ? '— синим выделены те, что уже переехали' : ''}
+        ${d.found > 1 ? '— цветом выделены перемещённые, удалённые и заменённые ONU' : ''}
       </div>
       <div class="tw" style="max-height:280px;overflow-y:auto">
         <table>
@@ -8309,6 +8315,15 @@ function _sigFmtDb(v, unit = 'dB') {
   return `${Number(v).toFixed(2)} ${unit}`;
 }
 
+function _sigReading(row, field, stamp, unit = 'dB') {
+  const value = _sigFmtDb(row[field], unit);
+  if (value === '—') return value;
+  const at = Number(row[stamp]);
+  if (row.is_online && at && at === Number(row.updated_at)) return value;
+  const date = at ? _sigFmtTs(at) : 'время неизвестно';
+  return `<span title="Последний замер: ${date}" style="border-bottom:1px dotted currentColor">${value} 🕘</span>`;
+}
+
 function _sigUpdateBadge(count) {
   const b = document.getElementById('sig-badge');
   if (!b) return;
@@ -8441,7 +8456,26 @@ function sigSubTab(id, el) {
   else if (id === 'olts') sigMonRenderOlts();
 }
 
+let _sigTimer = null, _sigLoading = false, _sigDirty = false;
+let _sigOnusRequest = 0, _sigPortsRequest = 0, _sigHistoryRequest = 0, _diagHistoryRequest = 0;
+
+function _sigScheduleLoad(final = false) {
+  if (!document.getElementById('p-signals')?.classList.contains('act')) return;
+  if (_sigLoading) { _sigDirty = true; return; }
+  if (_sigTimer !== null) {
+    if (!final) return;
+    clearTimeout(_sigTimer);
+  }
+  _sigTimer = setTimeout(() => {
+    _sigTimer = null;
+    if (document.getElementById('p-signals')?.classList.contains('act')) sigMonLoad();
+  }, final ? 250 : 5000);
+}
+
 async function sigMonLoad() {
+  if (_sigLoading) { _sigDirty = true; return; }
+  if (_sigTimer !== null) { clearTimeout(_sigTimer); _sigTimer = null; }
+  _sigLoading = true;
   const pollBtn = document.getElementById('btn-sig-poll');
   if (pollBtn) pollBtn.classList.toggle('h', S.role !== 'admin');
   try {
@@ -8477,13 +8511,17 @@ async function sigMonLoad() {
     }
     sigMonRenderOlts();
     if (_sigMonState.tab === 'onus') await sigMonOnus(_sigMonState.page);
-    else await sigMonPorts();
+    else if (_sigMonState.tab === 'ports') await sigMonPorts();
   } catch (e) {
     toast('Ошибка загрузки сигналов: ' + e.message, 'err');
+  } finally {
+    _sigLoading = false;
+    if (_sigDirty) { _sigDirty = false; _sigScheduleLoad(); }
   }
 }
 
 async function sigMonPorts() {
+  const requestId = ++_sigPortsRequest;
   const tbody = document.getElementById('sig-ports-tbody');
   if (!tbody) return;
   const params = new URLSearchParams({
@@ -8494,11 +8532,13 @@ async function sigMonPorts() {
   });
   try {
     const d = await GET('/signals/ports?' + params);
+    if (requestId !== _sigPortsRequest) return;
     _sigMonState.ports = d.ports || [];
     const totalEl = document.getElementById('sig-p-total');
     if (totalEl) totalEl.textContent = `Портов: ${d.total || 0}`;
     sigMonRenderPorts();
   } catch (e) {
+    if (requestId !== _sigPortsRequest) return;
     tbody.innerHTML = `<tr><td colspan="8" style="color:var(--err)">Ошибка: ${E(e.message)}</td></tr>`;
   }
 }
@@ -8645,6 +8685,7 @@ function sigMonResetFilters() {
 }
 
 async function sigMonOnus(page = 1) {
+  const requestId = ++_sigOnusRequest;
   const tbody = document.getElementById('sig-onus-tbody');
   if (!tbody) return;
   _sigMonState.page = page;
@@ -8668,6 +8709,7 @@ async function sigMonOnus(page = 1) {
   });
   try {
     const d = await GET('/signals/onus?' + params);
+    if (requestId !== _sigOnusRequest) return;
     const items = d.items || [];
     const thrOnu = Number(d.thresholds?.atten_onu ?? 28);
     const thrOlt = Number(d.thresholds?.atten_olt ?? 28);
@@ -8681,8 +8723,8 @@ async function sigMonOnus(page = 1) {
       return;
     }
     tbody.innerHTML = items.map(r => {
-      const dnBad = r.is_online && r.dn_atten !== null && Number(r.dn_atten) > thrOnu;
-      const upBad = r.is_online && r.up_atten !== null && Number(r.up_atten) > thrOlt;
+      const dnBad = r.dn_atten !== null && Number(r.dn_atten) > thrOnu;
+      const upBad = r.up_atten !== null && Number(r.up_atten) > thrOlt;
       const snBadge = r.sn_changes_count > 0
         ? ` <span class="badge binfo2" title="Замен модема зафиксировано: ${E(r.sn_changes_count)}">🔄 ${E(r.sn_changes_count)}</span>`
         : '';
@@ -8695,9 +8737,9 @@ async function sigMonOnus(page = 1) {
         <td class="mono">${dot} ${E(r.onu_iface)}</td>
         <td class="mono" style="font-size:10.5px">${E(r.sn || '—')}${snBadge}</td>
         <td style="font-size:10.5px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${E(sub)}">${E(sub || '—')}</td>
-        <td class="mono" style="${dnBad ? 'color:var(--err);font-weight:600' : ''}">${_sigFmtDb(r.dn_atten)}</td>
-        <td class="mono" style="${upBad ? 'color:var(--err);font-weight:600' : ''}">${_sigFmtDb(r.up_atten)}</td>
-        <td class="mono" style="font-size:10.5px">${_sigFmtDb(r.onu_rx, 'dBm')} / ${_sigFmtDb(r.olt_rx, 'dBm')}</td>
+        <td class="mono" style="${dnBad ? 'color:var(--err);font-weight:600' : ''}">${_sigReading(r, 'dn_atten', 'dn_at')}</td>
+        <td class="mono" style="${upBad ? 'color:var(--err);font-weight:600' : ''}">${_sigReading(r, 'up_atten', 'up_at')}</td>
+        <td class="mono" style="font-size:10.5px">${_sigReading(r, 'onu_rx', 'onu_rx_at', 'dBm')} / ${_sigReading(r, 'olt_rx', 'olt_rx_at', 'dBm')}</td>
         <td class="mono" style="font-size:10px">${_sigFmtTs(r.updated_at)}</td>
         <td style="white-space:nowrap">
           <button class="btn bg bsm bic" onclick="sigMonOpenHistory('${EA(r.olt)}','${EA(r.onu_iface)}')" title="График истории">📈</button>
@@ -8706,6 +8748,7 @@ async function sigMonOnus(page = 1) {
       </tr>`;
     }).join('');
   } catch (e) {
+    if (requestId !== _sigOnusRequest) return;
     tbody.innerHTML = `<tr><td colspan="9" style="color:var(--err)">Ошибка: ${E(e.message)}</td></tr>`;
   }
 }
@@ -8728,7 +8771,7 @@ function sigMonRenderOlts() {
   _sigUpdateSortIndicators('data-sig-lsort', st.col, st.dir);
   const rows = (_sigMonState.summary?.olts || []).slice();
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="8" style="color:var(--txt3);text-align:center;padding:12px">Опросы ещё не выполнялись</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" style="color:var(--txt3);text-align:center;padding:12px">Опросы ещё не выполнялись</td></tr>`;
     return;
   }
   const dir = st.dir;
@@ -8753,6 +8796,7 @@ function sigMonRenderOlts() {
     <td class="mono">${E(r.host)}</td>
     <td class="mono" style="font-size:10.5px">${_sigFmtTs(r.last_poll_at)}</td>
     <td class="mono" style="font-size:10.5px">${_sigFmtTs(r.last_ok_at)}</td>
+    <td class="mono" style="font-size:10.5px">${_sigFmtTs(r.next_poll_at)}</td>
     <td>${r.last_duration_ms ? (Number(r.last_duration_ms) / 1000).toFixed(1) + ' с' : '—'}</td>
     <td>${E(r.online_onus)} / ${E(r.total_onus)}</td>
     <td style="color:var(--err);font-size:10.5px;max-width:260px">${E(r.last_error || '')}</td>
@@ -8820,6 +8864,7 @@ function sigMonSetHistDays(days) {
 }
 
 async function sigMonLoadHistory() {
+  const requestId = ++_sigHistoryRequest;
   if (!_sigMonState.histTarget) return;
   const body = document.getElementById('sig-mon-hist-body');
   if (!body) return;
@@ -8831,8 +8876,10 @@ async function sigMonLoadHistory() {
       days: String(_sigMonState.histDays),
     });
     const d = await GET('/signals/history?' + params);
+    if (requestId !== _sigHistoryRequest) return;
     renderSignalHistoryChart('sig-mon-hist-body', d);
   } catch (e) {
+    if (requestId !== _sigHistoryRequest) return;
     body.innerHTML = `<div style="color:var(--err);font-size:11px">Ошибка: ${E(e.message)}</div>`;
   }
 }
@@ -8847,6 +8894,7 @@ function diagSetSigHistDays(days) {
 }
 
 async function diagLoadSignalHistory() {
+  const requestId = ++_diagHistoryRequest;
   const olt = S.diagOlt || gv('d-olt');
   const onu = S.diagOnu || '';
   const mode = gv('d-sig-hist-mode') || 'onu';
@@ -8860,30 +8908,71 @@ async function diagLoadSignalHistory() {
     return;
   }
   if (mode === 'onu' && (!olt || !onu)) return;
+  body.innerHTML = '<div style="font-size:11px;color:var(--txt3)">Загрузка истории…</div>';
   const params = new URLSearchParams({ days: String(_sigMonState.diagHistDays) });
   if (mode === 'sn') params.set('sn', sn);
   else { params.set('olt', olt); params.set('onu_iface', onu); }
   try {
     const d = await GET('/signals/history?' + params);
-    if ((mode === 'onu') && (olt !== (S.diagOlt || gv('d-olt')) || onu !== (S.diagOnu || ''))) return;
+    if (requestId !== _diagHistoryRequest) return;
+    if (olt !== (S.diagOlt || gv('d-olt')) || onu !== (S.diagOnu || '')) return;
+    if (mode === 'sn' && sn !== (S.diagInfoData?.['Serial number'] || '').trim()) return;
     renderSignalHistoryChart('d-sig-hist-body', d);
     show('d-sig-hist-card');
   } catch (e) {
+    if (requestId !== _diagHistoryRequest) return;
+    if (olt !== (S.diagOlt || gv('d-olt')) || onu !== (S.diagOnu || '')) return;
+    if (mode === 'sn' && sn !== (S.diagInfoData?.['Serial number'] || '').trim()) return;
     body.innerHTML = `<div style="font-size:11px;color:var(--txt3)">История недоступна: ${E(e.message)}</div>`;
     show('d-sig-hist-card');
   }
 }
 
+function _sigChartPoints(points, thrOnu, thrOlt) {
+  if (points.length <= 800) return points;
+  const keep = new Set([0, points.length - 1]);
+  const step = Math.ceil(points.length / 160);
+  for (const [field, threshold] of [['dn_atten', thrOnu], ['up_atten', thrOlt]]) {
+    let prev = -1;
+    for (let start = 0; start < points.length; start += step) {
+      let lo = -1, hi = -1;
+      for (let i = start; i < Math.min(points.length, start + step); i++) {
+        const p = points[i];
+        if (i && p.sn !== points[i - 1].sn) { keep.add(i - 1); keep.add(i); }
+        if (p[field] == null) continue;
+        if (lo < 0 || p[field] < points[lo][field]) lo = i;
+        if (hi < 0 || p[field] > points[hi][field]) hi = i;
+        if (prev >= 0 && (p[field] > threshold) !== (points[prev][field] > threshold)) {
+          keep.add(prev);
+          keep.add(i);
+        }
+        prev = i;
+      }
+      if (lo >= 0) { keep.add(lo); keep.add(hi); }
+    }
+  }
+  return points.filter((_, i) => keep.has(i));
+}
+
 function renderSignalHistoryChart(containerId, data) {
   const el = document.getElementById(containerId);
   if (!el) return;
-  const pts = Array.isArray(data?.points) ? data.points : [];
+  const allPoints = Array.isArray(data?.points) ? data.points : [];
   const changes = Array.isArray(data?.sn_changes) ? data.sn_changes : [];
   const thrOnu = Number(data?.thresholds?.atten_onu ?? 28);
   const thrOlt = Number(data?.thresholds?.atten_olt ?? 28);
 
+  const pts = _sigChartPoints(allPoints, thrOnu, thrOlt);
+  const last = data?.current;
+  const previous = last && ['dn_atten','up_atten','onu_rx','olt_rx'].some(k => last[k] != null)
+    && (!last.is_online || ['dn_at','up_at','onu_rx_at','olt_rx_at'].some(k => last[k] !== last.updated_at));
+  const saved = previous ? `<div style="margin-bottom:6px;font-size:11px">Последние показания ·
+    ONU Rx ${_sigReading(last,'onu_rx','onu_rx_at','dBm')} · OLT Rx ${_sigReading(last,'olt_rx','olt_rx_at','dBm')} ·
+    Затухание ONU ${_sigReading(last,'dn_atten','dn_at')} · OLT ${_sigReading(last,'up_atten','up_at')}</div>` : '';
+  const warning = data?.duplicate_online
+    ? '<div style="color:var(--warn)">Один SN одновременно Online на нескольких интерфейсах.</div>' : '';
   if (!pts.length) {
-    el.innerHTML = '<div style="font-size:11px;color:var(--txt3);padding:8px 0">Нет записей истории за выбранный период. Включите опрос в <b>Настройки → Сигналы</b>.</div>';
+    el.innerHTML = warning + saved + '<div style="font-size:11px;color:var(--txt3);padding:8px 0">Нет записей истории за выбранный период. Включите опрос в <b>Настройки → Сигналы</b>.</div>';
     return;
   }
 
@@ -8970,7 +9059,7 @@ function renderSignalHistoryChart(containerId, data) {
     <span><span style="display:inline-block;width:14px;height:2px;background:var(--acc);vertical-align:middle;margin-right:4px"></span>Затухание ONU Rx (порог ${E(thrOnu)} dB)</span>
     <span><span style="display:inline-block;width:14px;height:2px;background:var(--warn);vertical-align:middle;margin-right:4px"></span>Затухание OLT Rx (порог ${E(thrOlt)} dB)</span>
     ${changes.length ? `<span style="color:var(--err)">┆ Смена SN: ${changes.length}</span>` : ''}
-    <span style="margin-left:auto;color:var(--txt3)">точек: ${pts.length}</span>
+    <span style="margin-left:auto;color:var(--txt3)">точек: ${pts.length}${pts.length < allPoints.length ? ' из ' + allPoints.length : ''}</span>
   </div>`;
 
   const svg = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;max-height:240px;display:block;background:var(--s2);border:1px solid var(--b1);border-radius:6px">
@@ -9001,7 +9090,7 @@ function renderSignalHistoryChart(containerId, data) {
   </div>` : '';
 
   const changeTsSet = new Set(changes.map(c => `${c.ts}|${c.new_sn}`));
-  const rowsHtml = pts.slice().reverse().map(p => {
+  const renderRow = p => {
     const isSw = changeTsSet.has(`${p.ts}|${p.sn}`);
     return `<tr style="${isSw ? 'background:rgba(239,68,68,.10)' : ''}">
       <td class="mono" style="font-size:10px">${_sigFmtTs(p.ts)}</td>
@@ -9010,15 +9099,30 @@ function renderSignalHistoryChart(containerId, data) {
       <td class="mono">${_sigFmtDb(p.up_atten)}</td>
       <td class="mono" style="font-size:10px">${_sigFmtDb(p.onu_rx, 'dBm')} / ${_sigFmtDb(p.olt_rx, 'dBm')}</td>
     </tr>`;
-  }).join('');
+  };
 
   const tableHtml = `<details style="margin-top:8px">
-    <summary style="cursor:pointer;font-size:11px;color:var(--txt2)">Таблица замеров (${pts.length})</summary>
+    <summary style="cursor:pointer;font-size:11px;color:var(--txt2)">Таблица замеров (${allPoints.length})</summary>
     <div class="tw" style="margin-top:6px;max-height:240px;overflow-y:auto"><table>
       <thead><tr><th>Дата</th><th>SN</th><th>Затухание ONU</th><th>Затухание OLT</th><th>Rx ONU / Rx OLT</th></tr></thead>
-      <tbody>${rowsHtml}</tbody>
+      <tbody></tbody>
     </table></div>
+    <button class="btn bg bsm" type="button">Показать ещё</button>
   </details>`;
 
-  el.innerHTML = legend + svg + changesHtml + tableHtml;
+  el.innerHTML = warning + saved + legend + svg + changesHtml + tableHtml;
+  const details = el.querySelector('details');
+  const more = details.querySelector('button');
+  let end = allPoints.length;
+  const appendRows = () => {
+    const start = Math.max(0, end - 100);
+    const html = allPoints.slice(start, end).reverse().map(renderRow).join('');
+    details.querySelector('tbody').insertAdjacentHTML('beforeend', html);
+    end = start;
+    more.hidden = end === 0;
+  };
+  details.addEventListener('toggle', () => {
+    if (details.open && end === allPoints.length) appendRows();
+  });
+  more.addEventListener('click', appendRows);
 }

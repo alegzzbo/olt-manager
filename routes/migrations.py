@@ -70,24 +70,34 @@ def delete_migration(mid):
         return jsonify({'error': safe_error(e)}), 500
 
 
-def _removal_events(db, sn: str) -> list[dict]:
-    """Удаление / замена ONU по аудиту: после них абонент на порту не числится."""
-    rows = fetchall(db, "SELECT timestamp, username, action, olt, detail FROM audit_log "
-                        "WHERE action IN ('delete_onu','reg_onu') AND result='ok' "
-                        "AND UPPER(detail) LIKE ?", (f'%{sn}%',))
-    out = []
-    for r in rows:
-        d = r['detail'].upper()
-        if r['action'] == 'reg_onu' and re.search(rf'REPLACED={sn}(?!\w)', d):
-            kind = 'replaced'
-        elif r['action'] == 'delete_onu' and re.search(rf'SNS=\S*:{sn}(?!\w)', d):
-            kind = 'deleted'
+def _removals_by_sn(db, serials):
+    """Read the deletion/replacement audit once per lookup, including multi-ONU deletes."""
+    found = {sn.upper(): [] for sn in serials}
+    if not found:
+        return found
+    sql = ("SELECT timestamp, username, action, olt, detail FROM audit_log "
+           "WHERE result='ok' AND ((action='delete_onu' AND detail LIKE ?) "
+           "OR (action='reg_onu' AND detail LIKE ?))")
+    args = ["%sns=%", "%replaced=%"]
+    if len(found) == 1:
+        sql += " AND UPPER(detail) LIKE ?"
+        args.append(f"%{next(iter(found))}%")
+    for row in fetchall(db, sql, args):
+        detail = row["detail"].upper()
+        port = re.search(r"\bPORT=(\S+)", detail)
+        if row["action"] == "reg_onu":
+            kind = "replaced"
+            sns = re.findall(r"\bREPLACED=(\S+)", detail)
         else:
-            continue
-        port = re.search(r'PORT=(\S+)', d)
-        out.append({'timestamp': r['timestamp'], 'olt': r['olt'], 'operator': r['username'],
-                    'port': port.group(1).lower() if port else '', 'event_type': kind})
-    return out
+            kind = "deleted"
+            pairs = re.search(r"\bSNS=(\S+)", detail)
+            sns = [pair.partition(":")[2] for pair in pairs[1].split(",")] if pairs else []
+        for sn in set(sns).intersection(found):
+            found[sn].append({
+                "timestamp": row["timestamp"], "olt": row["olt"], "operator": row["username"],
+                "port": port[1].lower() if port else "", "event_type": kind,
+            })
+    return found
 
 
 @mig_bp.get('/locate')
@@ -122,7 +132,7 @@ def locate_by_sn():
                 '       \'migration\' AS event_type '
                 'FROM migrations WHERE UPPER(sn)=? ORDER BY timestamp DESC',
                 (sn.upper(),))
-            removed = _removal_events(db, sn.upper())
+            removed = _removals_by_sn(db, [sn])[sn.upper()]
 
 
         # Merge and sort all events newest-first
@@ -246,8 +256,9 @@ def reverse_lookup():
                     sn = d.pop('sn')
                     by_sn[sn].append(d)
 
+                removals = _removals_by_sn(db, serials)
                 for sn in serials:
-                    history = by_sn.get(sn)
+                    history = by_sn[sn] + removals[sn.upper()]
                     if not history:
                         continue
                     history.sort(key=lambda e: e['timestamp'], reverse=True)

@@ -106,6 +106,30 @@ class DiagCacheSettingsTests(unittest.TestCase):
 
 
 class DiagReadCacheCoreTests(unittest.TestCase):
+    def test_port_index_isolated_from_offline_lru_and_copies_only_selected_rows(self):
+        cache = DiagReadCache(limit=2)
+        key = ("olt_states", "host")
+        rows = [{"idx": idx} for idx in ("1/1/1:10", "1/1/11:1", "1/1/1:2")]
+        cache.put("host", key, {"states": rows})
+        for i in range(10):
+            cache.put("host", ("onu_offline_time", "host", i), "N/A")
+        self.assertEqual(cache.snapshot()["evictions_offline"], 8)
+        self.assertEqual(cache.snapshot()["entries_olt"], 1)
+        import copy
+        with patch("olt_service.diag_cache.copy.deepcopy", wraps=copy.deepcopy) as clone:
+            result = cache.port_slice("host", key, "1/1/1", 15)
+            clone.assert_called_once_with([rows[2], rows[0]])
+        result[0]["idx"] = "changed"
+        self.assertEqual(cache.get("olt", "host", key, ttl=15)[1]["states"], rows)
+        cache.invalidate("host")
+        self.assertEqual(cache.snapshot()["entries"], 0)
+
+    def test_offline_ttl_loaded_once_per_scope(self):
+        from olt_service.diag_cache import reuse_telnet_offline_times
+        with patch("olt_service.diag_cache.get_diag_cache_ttl", return_value=10) as ttl:
+            reuse_telnet_offline_times({"host": "192.0.2.1"}, [f"1/1/1:{i}" for i in range(1, 65)])
+        self.assertEqual(ttl.call_count, 2)
+
     def test_ttl_hit_expiry_isolation_and_live_ttl_drop(self):
         clock = FakeClock(10.0)
         cache = DiagReadCache(limit=2, clock=clock)
@@ -438,7 +462,11 @@ class OltToPortReuseAndDiagTests(unittest.TestCase):
         # ConnectionManager reset_olt_pool and olt_run_write invalidate target host
         from connection_manager import cm
         diag_cache.put("192.0.2.50", ("k1",), {"a": 4})
-        with patch.object(cm, "_submit", return_value=["ok"]):
+        def fake_submit(coro, **kwargs):
+            coro.close()
+            return ["ok"]
+
+        with patch.object(cm, "_submit", side_effect=fake_submit):
             cm.olt_run_write("192.0.2.50", "u", "p", ["write"])
         self.assertEqual(diag_cache.get("olt", "192.0.2.50", ("k1",)), (False, None))
         self.assertEqual(diag_cache.get("olt", "192.0.2.99", ("k2",)), (True, {"b": 2}))

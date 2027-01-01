@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import datetime
 import logging
 import math
@@ -64,6 +65,8 @@ _MAX_WORKERS = 2
 _PRUNE_INTERVAL_SEC = 86400
 _POLL_RETRY_BACKOFF_SEC = 900
 _GET_MANY_BATCH_ONUS = 16
+_OLT_POLL_TIMEOUT = 300.0
+_MAX_POWER_TIMEOUTS = 3
 _TICK_INTERVAL_SEC = 30.0
 _ZTE_VENDORS = frozenset({"zte", "zte_c620"})
 
@@ -213,6 +216,7 @@ _SIGNAL_SCHEMA_SQLITE = """
         PRIMARY KEY (onu_id, ts)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS idx_sighist_ts ON signal_history(ts);
+    CREATE INDEX IF NOT EXISTS idx_sighist_sn_ts ON signal_history(sn_id, ts);
     CREATE TABLE IF NOT EXISTS signal_port_state (
         olt               TEXT    NOT NULL,
         port              TEXT    NOT NULL,
@@ -295,7 +299,8 @@ def _signal_mariadb_statements(now_ts: int | None = None) -> list[str]:
             up_atten_x100 SMALLINT     DEFAULT NULL,
             onu_rx_x100   SMALLINT     DEFAULT NULL,
             olt_rx_x100   SMALLINT     DEFAULT NULL,
-            PRIMARY KEY (onu_id, ts)
+            PRIMARY KEY (onu_id, ts),
+            INDEX idx_sighist_sn_ts (sn_id, ts)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
         PARTITION BY RANGE (ts) (
         {partitions_sql}
@@ -378,14 +383,44 @@ def ensure_mariadb_partitions(conn, now_ts: int | None = None, ahead_days: int =
     return len(new_defs)
 
 
+_MEASURED_AT = ("dn_at", "up_at", "onu_rx_at", "olt_rx_at")
+
+
+@contextmanager
+def _partition_lock(conn):
+    # Shared by the Flask and connection-service processes, including manual prune.
+    with conn.cursor() as cur:
+        cur.execute("SELECT GET_LOCK(CONCAT('olt-signals:', DATABASE()), 15) AS acquired")
+        if cur.fetchone()["acquired"] != 1:
+            raise TimeoutError("MariaDB: signal_history maintenance lock unavailable")
+        try:
+            yield
+        finally:
+            cur.execute("SELECT RELEASE_LOCK(CONCAT('olt-signals:', DATABASE()))")
+
+
 def ensure_signal_tables_on_conn(conn, backend: str, now_ts: int | None = None) -> None:
     if str(backend).lower() == "mariadb":
         with conn.cursor() as cur:
             for stmt in _signal_mariadb_statements(now_ts=now_ts):
                 cur.execute(stmt)
-        ensure_mariadb_partitions(conn, now_ts=now_ts)
+        with _partition_lock(conn), conn.cursor() as cur:
+            cur.execute("SHOW COLUMNS FROM signal_onu_current")
+            columns = {r["Field"] for r in cur.fetchall()}
+            additions = [f"ADD COLUMN {name} INT UNSIGNED NOT NULL DEFAULT 0"
+                         for name in _MEASURED_AT if name not in columns]
+            if additions:
+                cur.execute("ALTER TABLE signal_onu_current " + ", ".join(additions))
+            cur.execute("SHOW INDEX FROM signal_history WHERE Key_name='idx_sighist_sn_ts'")
+            if not cur.fetchall():
+                cur.execute("CREATE INDEX idx_sighist_sn_ts ON signal_history(sn_id, ts)")
+            ensure_mariadb_partitions(conn, now_ts=now_ts)
     else:
         conn.executescript(_SIGNAL_SCHEMA_SQLITE)
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(signal_onu_current)")}
+        for name in _MEASURED_AT:
+            if name not in columns:
+                conn.execute(f"ALTER TABLE signal_onu_current ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
 
 
 def ensure_signal_tables() -> None:
@@ -426,7 +461,7 @@ def prune_signal_history(retention_days: int | None = None,
     backend = db_type()
 
     if backend == "mariadb":
-        with db_conn() as conn:
+        with db_conn() as conn, _partition_lock(conn):
             ensure_mariadb_partitions(conn, now_ts=ts_now)
             with conn.cursor() as cur:
                 cur.execute(
@@ -548,6 +583,10 @@ async def _snmp_walk(host: str, community: str, base: str, timeout: float = 30.0
     return out
 
 
+class _PowerUnavailable(RuntimeError):
+    """Stop splitting failed batches when the OLT stops responding."""
+
+
 async def _c300_get_many_onu_power(
     host: str,
     community: str,
@@ -567,6 +606,8 @@ async def _c300_get_many_onu_power(
     tx_base = profile["onu_tx"]
     enc = profile["encode"]
 
+    consecutive_timeouts = 0
+
     async def _fetch_chunk(sess, chunk: list[tuple[str, int, int, int, int]]) -> None:
         oids: list[str] = []
         mapping: dict[str, tuple[str, str]] = {}
@@ -578,7 +619,15 @@ async def _c300_get_many_onu_power(
             oids.append(oid_tx)
             mapping[oid_rx] = (idx, "rx")
             mapping[oid_tx] = (idx, "tx")
-        res = await sess.get_many(oids)
+        nonlocal consecutive_timeouts
+        try:
+            res = await sess.get_many(oids)
+        except TimeoutError:
+            consecutive_timeouts += 1
+            if consecutive_timeouts >= _MAX_POWER_TIMEOUTS:
+                raise _PowerUnavailable("SNMP: повторные тайм-ауты чтения мощности ONU")
+            raise
+        consecutive_timeouts = 0
         for oid, raw in (res or {}).items():
             target = mapping.get(str(oid).lstrip("."))
             if not target or raw is None:
@@ -598,16 +647,22 @@ async def _c300_get_many_onu_power(
             batch = online_items[i:i + _GET_MANY_BATCH_ONUS]
             try:
                 await _fetch_chunk(sess, batch)
+            except _PowerUnavailable:
+                raise
             except Exception as exc:
                 log.debug("signal_monitor get_many batch(%d) failed on %s: %r", len(batch), host, exc)
                 for j in range(0, len(batch), 4):
                     sub = batch[j:j + 4]
                     try:
                         await _fetch_chunk(sess, sub)
+                    except _PowerUnavailable:
+                        raise
                     except Exception:
                         for single in sub:
                             try:
                                 await _fetch_chunk(sess, [single])
+                            except _PowerUnavailable:
+                                raise
                             except Exception:
                                 continue
     return onu_rx, onu_tx
@@ -645,6 +700,8 @@ async def collect_olt_signals_async(
         fam = P["family"]
         phase_raw = await _snmp_walk(host, community, P["phase"], timeout=timeout)
 
+    if not phase_raw:
+        raise ValueError("SNMP: пустая таблица phase после повторного опроса")
     sn_raw = await _snmp_walk(host, community, P["sn_port"], timeout=timeout)
     olt_tx_raw = await _snmp_walk(host, community, P["olt_tx"], timeout=timeout)
     olt_rx_raw = await _snmp_walk(host, community, P["olt_rx"], timeout=timeout)
@@ -657,16 +714,18 @@ async def collect_olt_signals_async(
         idx = _decode_key2(k, fam)
         if not idx:
             continue
-        all_idx.add(idx)
         try:
             is_on = int(v) == working_val
         except (TypeError, ValueError):
-            is_on = False
+            continue
+        all_idx.add(idx)
         if is_on:
             online_set.add(idx)
             port_s, onu_s = idx.split(":")
             sh, sl, po = (int(x) for x in port_s.split("/"))
             online_coords.append((idx, sh, sl, po, int(onu_s)))
+    if not all_idx:
+        raise ValueError("SNMP: нет распознанных состояний ONU в phase")
     online_coords.sort(key=lambda t: (t[1], t[2], t[3], t[4]))
 
     sns: dict[str, str] = {}
@@ -674,7 +733,8 @@ async def collect_olt_signals_async(
         idx = _decode_key2(k, fam)
         if not idx:
             continue
-        all_idx.add(idx)
+        if idx not in all_idx:
+            raise ValueError(f"SNMP: неполная таблица phase, нет состояния {idx}")
         sn = _zte_sn_decode(v).strip().upper()
         if sn:
             sns[idx] = sn
@@ -877,11 +937,15 @@ def _evaluate_direction(
     bad_pct_thr: int,
     hysteresis: int,
     now_ts: int,
+    unknown_count: int = 0,
 ) -> tuple[int, int, str | None]:
     """Return (new_problem, new_since, transition: 'problem'|'recovered'|None)."""
     if prev_problem:
         recover_thr = max(0.0, float(bad_pct_thr) - float(hysteresis))
-        if online_count < min_online or bad_count == 0 or bad_pct < recover_thr:
+        # Do not signal recovery if missing measurements could keep the port above the threshold.
+        possible_bad = bad_count + unknown_count
+        possible_pct = round(possible_bad * 100.0 / online_count, 1) if online_count else 0
+        if online_count < min_online or possible_bad == 0 or possible_pct < recover_thr:
             return 0, 0, "recovered"
         return 1, prev_since or now_ts, None
     if online_count >= min_online and bad_pct >= float(bad_pct_thr):
@@ -897,7 +961,7 @@ def _evaluate_olt_ports(
     backend: str,
 ) -> list[dict[str, Any]]:
     """Recompute signal_port_state for *olt_name* from signal_onu_current."""
-    from db import execute, fetchall
+    from db import executemany, fetchall
 
     onu_thr_x100 = int(round(float(cfg["atten_onu_threshold"]) * 100))
     olt_thr_x100 = int(round(float(cfg["atten_olt_threshold"]) * 100))
@@ -908,24 +972,18 @@ def _evaluate_olt_ports(
     existing_rows = fetchall(conn, "SELECT * FROM signal_port_state WHERE olt=?", (olt_name,))
     existing = {str(r["port"]): r for r in existing_rows}
 
-    onus = fetchall(
+    # Missing DDM does not turn an old value into a new measurement.
+    rows = fetchall(
         conn,
-        "SELECT port, is_online, dn_atten_x100, up_atten_x100 FROM signal_onu_current WHERE olt=?",
-        (olt_name,),
+        "SELECT port, COUNT(*) AS total, SUM(is_online) AS online, "
+        "SUM(CASE WHEN is_online=1 AND dn_at=updated_at AND dn_atten_x100 > ? THEN 1 ELSE 0 END) AS bad_onu, "
+        "SUM(CASE WHEN is_online=1 AND up_at=updated_at AND up_atten_x100 > ? THEN 1 ELSE 0 END) AS bad_olt, "
+        "SUM(CASE WHEN is_online=1 AND dn_at=updated_at AND dn_atten_x100 IS NOT NULL THEN 1 ELSE 0 END) AS dn_valid, "
+        "SUM(CASE WHEN is_online=1 AND up_at=updated_at AND up_atten_x100 IS NOT NULL THEN 1 ELSE 0 END) AS up_valid "
+        "FROM signal_onu_current WHERE olt=? GROUP BY port",
+        (onu_thr_x100, olt_thr_x100, olt_name),
     )
-    by_port: dict[str, dict[str, int]] = {}
-    for row in onus:
-        p = str(row["port"])
-        st = by_port.setdefault(p, {"total": 0, "online": 0, "bad_onu": 0, "bad_olt": 0})
-        st["total"] += 1
-        if int(row["is_online"] or 0):
-            st["online"] += 1
-            dn = row.get("dn_atten_x100")
-            up = row.get("up_atten_x100")
-            if dn is not None and int(dn) > onu_thr_x100:
-                st["bad_onu"] += 1
-            if up is not None and int(up) > olt_thr_x100:
-                st["bad_olt"] += 1
+    by_port = {r["port"]: {k: int(v) for k, v in r.items() if k != "port"} for r in rows}
 
     transitions: list[dict[str, Any]] = []
     if backend == "mariadb":
@@ -959,6 +1017,7 @@ def _evaluate_olt_ports(
             "olt_problem_since=excluded.olt_problem_since, updated_at=excluded.updated_at"
         )
 
+    port_rows = []
     all_ports = sorted(set(by_port) | set(existing))
     for port in all_ports:
         st = by_port.get(port, {"total": 0, "online": 0, "bad_onu": 0, "bad_olt": 0})
@@ -972,6 +1031,7 @@ def _evaluate_olt_ports(
             prev_since=int(prev.get("onu_problem_since") or 0),
             online_count=online_c,
             bad_count=st["bad_onu"],
+            unknown_count=online_c - st.get("dn_valid", 0),
             bad_pct=bad_onu_pct,
             min_online=min_online,
             bad_pct_thr=bad_pct_thr,
@@ -983,6 +1043,7 @@ def _evaluate_olt_ports(
             prev_since=int(prev.get("olt_problem_since") or 0),
             online_count=online_c,
             bad_count=st["bad_olt"],
+            unknown_count=online_c - st.get("up_valid", 0),
             bad_pct=bad_olt_pct,
             min_online=min_online,
             bad_pct_thr=bad_pct_thr,
@@ -990,14 +1051,10 @@ def _evaluate_olt_ports(
             now_ts=now_ts,
         )
 
-        execute(
-            conn,
-            upsert_port,
-            (
-                olt_name, port, online_c, st["total"], st["bad_onu"], st["bad_olt"],
-                bad_onu_pct, bad_olt_pct, onu_prob, olt_prob, onu_since, olt_since, now_ts,
-            ),
-        )
+        port_rows.append((
+            olt_name, port, online_c, st["total"], st["bad_onu"], st["bad_olt"],
+            bad_onu_pct, bad_olt_pct, onu_prob, olt_prob, onu_since, olt_since, now_ts,
+        ))
 
         if onu_tr:
             transitions.append({
@@ -1023,6 +1080,8 @@ def _evaluate_olt_ports(
                 "threshold": float(cfg["atten_olt_threshold"]),
                 "ts": now_ts,
             })
+    if port_rows:
+        executemany(conn, upsert_port, port_rows)
     return transitions
 
 
@@ -1097,6 +1156,24 @@ def _dispatch_events(
             log.debug("signal_monitor_update emit failed: %s", exc)
 
 
+def _save_current(conn, rows: list[tuple], backend: str) -> None:
+    """Supply existing IDs explicitly so repeated polls do not consume new IDs."""
+    from db import executemany
+    columns = (
+        "id", "olt", "onu_iface", "port", "sn_id", "sn", "is_online",
+        "dn_atten_x100", "up_atten_x100", "onu_rx_x100", "olt_rx_x100",
+        "olt_tx_x100", "onu_tx_x100", "updated_at", "last_hist_ts",
+        "last_hist_dn_x100", "last_hist_up_x100", "last_hist_sn_id", *_MEASURED_AT,
+    )
+    sql = f"INSERT INTO signal_onu_current ({','.join(columns)}) VALUES ({','.join('?' * len(columns))}) "
+    if backend == "mariadb":
+        sql += "ON DUPLICATE KEY UPDATE " + ",".join(f"{c}=VALUES({c})" for c in columns[3:])
+    else:
+        sql += "ON CONFLICT(olt,onu_iface) DO UPDATE SET " + ",".join(f"{c}=excluded.{c}" for c in columns[3:])
+    for start in range(0, len(rows), 300):
+        executemany(conn, sql, rows[start:start + 300])
+
+
 def ingest_olt_snapshot(
     olt_name: str,
     host: str,
@@ -1144,9 +1221,6 @@ def ingest_olt_snapshot(
     online_count = 0
 
     with db_conn() as conn:
-        if backend == "mariadb":
-            ensure_mariadb_partitions(conn, now_ts=ts_now)
-
         existing_rows = fetchall(conn, "SELECT * FROM signal_onu_current WHERE olt=?", (olt_name,))
         existing = {str(r["onu_iface"]): r for r in existing_rows}
 
@@ -1154,8 +1228,9 @@ def ingest_olt_snapshot(
         sn_map = _resolve_sn_ids(conn, sn_set, backend)
 
         seen_ifaces: set[str] = set()
-        hist_batch: list[tuple] = []
-        new_onu_records: list[tuple[int, str, bool, int | None, int | None, int | None, int | None, int]] = []
+        current_rows = []
+        history = {}
+        serials = {}
 
         for item in onus:
             iface = str(item.get("onu_iface") or "").strip()
@@ -1175,92 +1250,47 @@ def ingest_olt_snapshot(
             olt_tx_x100 = _to_x100(item.get("olt_tx"))
             onu_tx_x100 = _to_x100(item.get("onu_tx")) if is_online else None
 
-            prev = existing.get(iface)
-            if prev is None:
-                write_hist = _should_record_history(
-                    is_online=is_online,
-                    dn_x100=dn_x100,
-                    up_x100=up_x100,
-                    onu_rx_x100=onu_rx_x100,
-                    olt_rx_x100=olt_rx_x100,
-                    sn_id=sn_id,
-                    prev_hist_ts=0,
-                    prev_hist_dn_x100=None,
-                    prev_hist_up_x100=None,
-                    prev_hist_sn_id=0,
-                    now_ts=ts_now,
-                    cfg=cfg,
-                )
-                last_h_ts = ts_now if write_hist else 0
-                last_h_dn = dn_x100 if write_hist else None
-                last_h_up = up_x100 if write_hist else None
-                last_h_sn = sn_id if write_hist else 0
-                onu_id = int(execute(
-                    conn,
-                    "INSERT INTO signal_onu_current "
-                    "(olt, port, onu_iface, sn_id, sn, is_online, dn_atten_x100, up_atten_x100, "
-                    "onu_rx_x100, olt_rx_x100, olt_tx_x100, onu_tx_x100, updated_at, "
-                    "last_hist_ts, last_hist_dn_x100, last_hist_up_x100, last_hist_sn_id) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (
-                        olt_name, port, iface, sn_id, sn, 1 if is_online else 0,
-                        dn_x100, up_x100, onu_rx_x100, olt_rx_x100, olt_tx_x100, onu_tx_x100,
-                        ts_now, last_h_ts, last_h_dn, last_h_up, last_h_sn,
-                    ),
-                ))
-                if write_hist:
-                    hist_batch.append((onu_id, ts_now, sn_id, dn_x100, up_x100, onu_rx_x100, olt_rx_x100))
-                if sn:
-                    new_onu_records.append((onu_id, sn, True, dn_x100, up_x100, onu_rx_x100, olt_rx_x100, ts_now))
-            else:
-                onu_id = int(prev["id"])
-                prev_sn_id = int(prev.get("sn_id") or 0)
-                eff_sn = sn or str(prev.get("sn") or "")
-                eff_sn_id = sn_id if sn else prev_sn_id
-                sn_changed = bool(eff_sn_id and prev_sn_id and eff_sn_id != prev_sn_id)
-                keep_prev = not sn_changed
-                write_hist = _should_record_history(
-                    is_online=is_online,
-                    dn_x100=dn_x100,
-                    up_x100=up_x100,
-                    onu_rx_x100=onu_rx_x100,
-                    olt_rx_x100=olt_rx_x100,
-                    sn_id=eff_sn_id,
-                    prev_hist_ts=int(prev.get("last_hist_ts") or 0),
-                    prev_hist_dn_x100=prev.get("last_hist_dn_x100"),
-                    prev_hist_up_x100=prev.get("last_hist_up_x100"),
-                    prev_hist_sn_id=int(prev.get("last_hist_sn_id") or 0),
-                    now_ts=ts_now,
-                    cfg=cfg,
-                )
-                last_h_ts = ts_now if write_hist else int(prev.get("last_hist_ts") or 0)
-                last_h_dn = dn_x100 if write_hist else prev.get("last_hist_dn_x100")
-                last_h_up = up_x100 if write_hist else prev.get("last_hist_up_x100")
-                last_h_sn = eff_sn_id if write_hist else int(prev.get("last_hist_sn_id") or 0)
-                # Keep last known optical reading for the same SN on offline or transient DDM miss.
-                execute(
-                    conn,
-                    "UPDATE signal_onu_current SET "
-                    "port=?, sn_id=?, sn=?, is_online=?, "
-                    "dn_atten_x100=?, up_atten_x100=?, onu_rx_x100=?, olt_rx_x100=?, "
-                    "olt_tx_x100=?, onu_tx_x100=?, updated_at=?, "
-                    "last_hist_ts=?, last_hist_dn_x100=?, last_hist_up_x100=?, last_hist_sn_id=? "
-                    "WHERE id=?",
-                    (
-                        port, eff_sn_id, eff_sn, 1 if is_online else 0,
-                        dn_x100 if (is_online and dn_x100 is not None) else (prev.get("dn_atten_x100") if keep_prev else None),
-                        up_x100 if (is_online and up_x100 is not None) else (prev.get("up_atten_x100") if keep_prev else None),
-                        onu_rx_x100 if (is_online and onu_rx_x100 is not None) else (prev.get("onu_rx_x100") if keep_prev else None),
-                        olt_rx_x100 if (is_online and olt_rx_x100 is not None) else (prev.get("olt_rx_x100") if keep_prev else None),
-                        olt_tx_x100 if olt_tx_x100 is not None else prev.get("olt_tx_x100"),
-                        onu_tx_x100 if (is_online and onu_tx_x100 is not None) else (prev.get("onu_tx_x100") if keep_prev else None),
-                        ts_now, last_h_ts, last_h_dn, last_h_up, last_h_sn, onu_id,
-                    ),
-                )
-                if write_hist:
-                    hist_batch.append((onu_id, ts_now, eff_sn_id, dn_x100, up_x100, onu_rx_x100, olt_rx_x100))
-                if sn:
-                    new_onu_records.append((onu_id, sn, False, dn_x100, up_x100, onu_rx_x100, olt_rx_x100, ts_now))
+            prev = existing.get(iface, {})
+            old_sn = str(prev.get("sn") or "")
+            effective_sn = sn or old_sn
+            effective_id = sn_id if sn else int(prev.get("sn_id") or 0)
+            keep = not sn or sn == old_sn
+            raw = (dn_x100, up_x100, onu_rx_x100, olt_rx_x100)
+            fields = ("dn_atten_x100", "up_atten_x100", "onu_rx_x100", "olt_rx_x100")
+            values = [v if v is not None or not keep else prev.get(field)
+                      for v, field in zip(raw, fields)]
+            measured = [ts_now if v is not None else (prev.get(field, 0) if keep else 0)
+                        for v, field in zip(raw, _MEASURED_AT)]
+            last = (int(prev.get("last_hist_ts") or 0), prev.get("last_hist_dn_x100"),
+                    prev.get("last_hist_up_x100"), int(prev.get("last_hist_sn_id") or 0))
+            if _should_record_history(
+                is_online=is_online, dn_x100=dn_x100, up_x100=up_x100,
+                onu_rx_x100=onu_rx_x100, olt_rx_x100=olt_rx_x100, sn_id=effective_id,
+                prev_hist_ts=last[0], prev_hist_dn_x100=last[1], prev_hist_up_x100=last[2],
+                prev_hist_sn_id=last[3], now_ts=ts_now, cfg=cfg,
+            ):
+                history[iface] = (ts_now, effective_id, *raw)
+                last = (ts_now, dn_x100, up_x100, effective_id)
+            if sn:
+                serials[iface] = sn
+            if olt_tx_x100 is None:
+                olt_tx_x100 = prev.get("olt_tx_x100")
+            if onu_tx_x100 is None and keep:
+                onu_tx_x100 = prev.get("onu_tx_x100")
+            current_rows.append((
+                prev.get("id"), olt_name, iface, port, effective_id, effective_sn, int(is_online),
+                *values, olt_tx_x100, onu_tx_x100, ts_now, *last, *measured,
+            ))
+
+        _save_current(conn, current_rows, backend)
+        ids = {iface: int(row["id"]) for iface, row in existing.items()}
+        if seen_ifaces.difference(existing):
+            # One lookup for generated IDs, never assume contiguous AUTO_INCREMENT.
+            ids.update({r["onu_iface"]: int(r["id"]) for r in fetchall(
+                conn, "SELECT id, onu_iface FROM signal_onu_current WHERE olt=?", (olt_name,)
+            )})
+        hist_batch = [(ids[iface], *point) for iface, point in history.items()]
+        new_onu_records = [(ids[iface], sn, iface not in existing) for iface, sn in serials.items()]
 
         # Mark ONUs missing from snapshot as offline (preserve onu_id and history).
         missing_ids = [int(r["id"]) for iface, r in existing.items()
@@ -1294,28 +1324,27 @@ def ingest_olt_snapshot(
                 latest_sn = {int(r["onu_id"]): r for r in sn_rows}
 
             insert_sn_rows: list[tuple[int, str, int, int]] = []
-            touch_sn_ids: list[tuple[int, int]] = []
-            for onu_id, sn, is_new, _dn, _up, _urx, _orx, t in new_onu_records:
+            touch_sn_ids: list[int] = []
+            for onu_id, sn, is_new in new_onu_records:
                 prev_s = latest_sn.get(onu_id)
                 if is_new or prev_s is None:
-                    insert_sn_rows.append((onu_id, sn, t, t))
+                    insert_sn_rows.append((onu_id, sn, ts_now, ts_now))
                 elif str(prev_s["sn"]).upper() != sn:
-                    insert_sn_rows.append((onu_id, sn, t, t))
+                    insert_sn_rows.append((onu_id, sn, ts_now, ts_now))
                     sn_changes += 1
                 else:
-                    touch_sn_ids.append((t, int(prev_s["id"])))
+                    touch_sn_ids.append(int(prev_s["id"]))
             if insert_sn_rows:
                 executemany(
                     conn,
                     "INSERT INTO signal_sn_history (onu_id, sn, first_seen_at, last_seen_at) VALUES (?,?,?,?)",
                     insert_sn_rows,
                 )
-            if touch_sn_ids:
-                executemany(
-                    conn,
-                    "UPDATE signal_sn_history SET last_seen_at=? WHERE id=?",
-                    touch_sn_ids,
-                )
+            for i in range(0, len(touch_sn_ids), 500):
+                chunk = touch_sn_ids[i:i + 500]
+                ph = ",".join("?" * len(chunk))
+                execute(conn, f"UPDATE signal_sn_history SET last_seen_at=? WHERE id IN ({ph})",
+                        [ts_now] + chunk)
 
         transitions = _evaluate_olt_ports(conn, olt_name, cfg, ts_now, backend)
 
@@ -1356,10 +1385,6 @@ def _record_olt_poll_error(olt_name: str, host: str, error: str, cfg: dict[str, 
                            now_ts: int | None = None) -> None:
     from db import db_conn, execute, fetchone, upsert_sql
     ts_now = int(time.time() if now_ts is None else now_ts)
-    interval_sec = int(cfg["interval_min"]) * 60
-    backoff_sec = min(interval_sec, _POLL_RETRY_BACKOFF_SEC)
-    # Schedule next retry after backoff_sec while keeping last_ok_at untouched.
-    next_due_anchor = max(1, ts_now - interval_sec + backoff_sec)
     with db_conn() as conn:
         prev = fetchone(conn, "SELECT last_ok_at, total_onus, online_onus FROM signal_olt_state WHERE olt=?",
                         (olt_name,)) or {}
@@ -1372,7 +1397,7 @@ def _record_olt_poll_error(olt_name: str, host: str, error: str, cfg: dict[str, 
                 "olt",
             ),
             (
-                olt_name, host, next_due_anchor,
+                olt_name, host, ts_now,
                 int(prev.get("last_ok_at") or 0),
                 0,
                 int(prev.get("total_onus") or 0),
@@ -1419,6 +1444,12 @@ def recompute_port_states(
 
 # ─── BACKGROUND WORKER ────────────────────────────────────────────────────────
 
+def next_poll_at(row: dict, interval_sec: int) -> int:
+    last = int(row.get("last_poll_at") or 0)
+    delay = min(interval_sec, _POLL_RETRY_BACKOFF_SEC) if row.get("last_error") else interval_sec
+    return last + delay if last else 0
+
+
 def _eligible_olts(settings: dict[str, Any]) -> list[dict[str, str]]:
     global_creds = settings.get("olt_credentials") or {}
     if not isinstance(global_creds, dict):
@@ -1460,11 +1491,17 @@ class SignalMonitorWorker:
     def _run_collector(self, target: dict[str, str]) -> dict[str, Any]:
         if self._collector is not None:
             return self._collector(target)
-        return asyncio.run(
-            collect_olt_signals_async(
-                target["host"], target["community"], target["vendor"], timeout=30.0
-            )
-        )
+
+        async def collect():
+            try:
+                async with asyncio.timeout(_OLT_POLL_TIMEOUT):
+                    return await collect_olt_signals_async(
+                        target["host"], target["community"], target["vendor"], timeout=30.0
+                    )
+            except TimeoutError as exc:
+                raise TimeoutError("SNMP: истекло время опроса OLT") from exc
+
+        return asyncio.run(collect())
 
     def start(self) -> None:
         with self._lock:
@@ -1544,15 +1581,14 @@ class SignalMonitorWorker:
             want = set(only_olts)
             targets = [t for t in targets if t["name"] in want]
         with db_conn() as conn:
-            state_rows = fetchall(conn, "SELECT olt, last_poll_at FROM signal_olt_state")
-        last_poll_map = {str(r["olt"]): int(r["last_poll_at"] or 0) for r in state_rows}
+            state_rows = fetchall(conn, "SELECT olt, last_poll_at, last_error FROM signal_olt_state")
+        due_map = {str(r["olt"]): next_poll_at(r, interval_sec) for r in state_rows}
 
         due: list[dict[str, str]] = []
         skipped = 0
         for t in targets:
             if not force and not only_olts:
-                last_at = last_poll_map.get(t["name"], 0)
-                if last_at and (ts_now - last_at) < interval_sec:
+                if ts_now < due_map.get(t["name"], 0):
                     skipped += 1
                     continue
             if host_is_down(t["host"]):
@@ -1610,10 +1646,19 @@ class SignalMonitorWorker:
                 self._poll_in_progress = False
                 self._current_olts = []
 
+        # Include failed polls in the final UI refresh even if no snapshot was saved.
+        try:
+            from connection_manager import cm
+            emitter = getattr(cm, "_sio", None)
+            if emitter is not None:
+                emitter.emit("signal_monitor_update", {"cycle_done": True}, to="operators")
+        except Exception as exc:
+            log.debug("signal monitor completion event failed: %s", exc)
+
         if ts_now - self._last_prune_ts >= _PRUNE_INTERVAL_SEC:
-            self._last_prune_ts = ts_now
             try:
                 prune_signal_history(int(cfg["retention_days"]), now_ts=ts_now)
+                self._last_prune_ts = ts_now
             except Exception as exc:
                 log.warning("signal_monitor prune failed: %s", exc)
 
