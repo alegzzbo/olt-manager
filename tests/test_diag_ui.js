@@ -21,7 +21,7 @@ function diagnostics(html = template) {
   const context = vm.createContext({
     window: {addEventListener() {}}, setInterval() {},
     document: {
-      getElementById: element, addEventListener() {}, querySelector() {},
+      getElementById: element, addEventListener() {}, querySelector() {}, querySelectorAll() { return []; },
       documentElement: {setAttribute() {}},
     },
     Date: class extends Date {
@@ -644,7 +644,7 @@ test('smart diagnostics colors OLT RX with status icon across ok, warn, err and 
   );
 });
 
-test('renderPag shows first and last pages with ellipsis and handles anonymous callbacks', async () => {
+test('renderPag shows first and last pages with ellipsis and handles anonymous callbacks', () => {
   const {context: ui, element} = diagnostics();
   const labels = html => Array.from(
     html.matchAll(/<(?:button|span)[^>]*>(.*?)<\/(?:button|span)>/g),
@@ -676,18 +676,31 @@ test('renderPag shows first and last pages with ellipsis and handles anonymous c
   assert.match(html, /onclick="_pagInvoke\('sig-onus-pag',10\)"/);
   ui._pagInvoke('sig-onus-pag', 10);
   assert.deepEqual(picked, [10]);
+});
 
+test('sigMonOnus requests the selected page and renders navigation from the response', async () => {
+  const {context: ui, element} = diagnostics();
   ui.URLSearchParams = URLSearchParams;
-  ui.GET = async () => ({items: [], total: 500, page: 1, per_page: 50, thresholds: {atten_onu: 28, atten_olt: 28}});
+  element('sig-f-bad').querySelector = () => null;
+  const requests = [];
+  ui.api = async (method, path) => {
+    const url = new URL(path, 'http://localhost');
+    const page = Number(url.searchParams.get('page'));
+    requests.push([method, url.pathname, page]);
+    return {items: [], total: 500, page, per_page: 50, thresholds: {atten_onu: 28, atten_olt: 28}};
+  };
   await ui.sigMonOnus(1);
-  html = element('sig-onus-pag').innerHTML;
+  const html = element('sig-onus-pag').innerHTML;
   assert.match(html, /onclick="sigMonOnus\(2\)"/);
   assert.match(html, /onclick="sigMonOnus\(10\)"/);
+
+  await ui.sigMonOnus(10);
+  assert.deepEqual(requests, [['GET', '/signals/onus', 1], ['GET', '/signals/onus', 10]]);
+  assert.match(element('sig-onus-pag').innerHTML, /onclick="sigMonOnus\(9\)"/);
 });
 
 test('signals problem ports support sorting by both count and percent', () => {
   const {context: ui, element} = diagnostics();
-  ui.document.querySelectorAll = () => [];
   vm.runInContext('_sigMonState.ports = ' + JSON.stringify([
     {olt: 'OLT-1', port: 'gpon-olt_1/1/1', online_count: 50, total_count: 60, bad_onu_count: 15, bad_onu_pct: 30, bad_olt_count: 2, bad_olt_pct: 80, onu_problem: 1, olt_problem: 1},
     {olt: 'OLT-2', port: 'gpon-olt_1/1/2', online_count: 10, total_count: 12, bad_onu_count: 5, bad_onu_pct: 80, bad_olt_count: 12, bad_olt_pct: 25, onu_problem: 1, olt_problem: 0},
