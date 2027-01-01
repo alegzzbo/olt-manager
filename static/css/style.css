@@ -77,6 +77,10 @@ tr.inc-detail-row .card{margin-bottom:0}
 #inc-sess-pag{margin-top:0}
 #inc-sess-tables th{position:sticky;top:0;background:var(--s2);z-index:1}
 .mono{font-family:var(--mono)}
+.port-onu-link{font:inherit;color:var(--acc);background:none;border:none;cursor:pointer;text-decoration:underline;text-underline-offset:2px;white-space:nowrap}
+.port-onu-link:hover{color:var(--txt)}
+#d-port-hist{margin:auto;min-width:0;width:min(94vw,840px);max-width:94vw;color:var(--txt)}
+#d-port-hist::backdrop{background:rgba(0,0,0,.6)}
 /* BADGES */
 .badge{display:inline-block;padding:2px 6px;border-radius:4px;font-size:10px;font-weight:600}
 .bok2{background:rgba(61,220,132,.1);color:var(--ok);border:1px solid rgba(61,220,132,.2)}

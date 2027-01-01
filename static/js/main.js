@@ -1815,13 +1815,14 @@ function renderPortSigsTable() {
   });
 
   if(!entries.length) {
-    tbody.innerHTML = `<tr><td colspan="5" style="color:var(--txt3);text-align:center;padding:12px">
+    tbody.innerHTML = `<tr><td colspan="6" style="color:var(--txt3);text-align:center;padding:12px">
       ${filterOn ? `Нет ONU с затуханием > ${_sigThr()} dB` : hideNa ? 'Нет онлайн ONU' : 'Нет данных'}</td></tr>`;
     return;
   }
 
+  const olt = S.portSigsOlt;
   tbody.innerHTML = entries.map(e => {
-    const rx   = parseFloat(e.onu_rx);
+    const rx   = parseFloat(e.onu_rx ?? e.rx);
     const tx   = parseFloat(e.olt_tx);
     const att  = parseFloat(e.atten_dn);
     const rxCls  = !isNaN(rx) ? (rx >= -25 ? 'sg' : rx >= -28 ? 'sw' : 'sr') : '';
@@ -1829,8 +1830,21 @@ function renderPortSigsTable() {
     const bar = !isNaN(att)
       ? `<div class="sig-bar" style="width:60px"><div class="sig-fill" style="width:${Math.max(0,Math.min(100,(att/40)*100))}%;background:${att<=25?'var(--ok)':att<=31?'var(--warn)':'var(--err)'}"></div></div>`
       : '';
-    const label = e.onu_iface ? E(e.onu_iface) : E(e.onu||'');
-    return `<tr><td class="mono" style="font-size:10px">${label}</td><td class="${rxCls}" style="font-weight:500">${E(e.onu_rx)} dBm</td><td style="color:var(--txt3)">${E(e.olt_tx)} dBm</td><td class="${attCls}" style="font-weight:500">${E(e.atten_dn)} dB</td><td>${bar}</td></tr>`;
+    const iface = _normOnu(e.onu_iface || String(e.onu || ''));
+    const valid = olt && /^gpon-onu_\d+\/\d+\/\d+:\d+$/.test(iface);
+    const label = valid
+      ? `<button type="button" class="port-onu-link" onclick="sigOpenDiag('${EA(olt)}','${EA(iface)}',false)" title="Диагностика ONU">${E(iface)}</button>`
+      : E(iface);
+    const history = valid
+      ? `<button type="button" class="btn bg bsm" onclick="sigMonOpenHistory('${EA(olt)}','${EA(iface)}','d-port-hist')" aria-label="История сигналов ${E(iface)}">📈 История</button>`
+      : '';
+    return `<tr>
+      <td class="mono" style="font-size:10px">${label}</td>
+      <td class="${rxCls}" style="font-weight:500">${E(e.onu_rx ?? e.rx ?? 'n/a')} dBm</td>
+      <td style="color:var(--txt3)">${E(e.olt_tx ?? 'n/a')} dBm</td>
+      <td class="${attCls}" style="font-weight:500">${E(e.atten_dn ?? 'n/a')} dB</td>
+      <td>${bar}</td><td>${history}</td>
+    </tr>`;
   }).join('');
 }
 
@@ -2403,6 +2417,7 @@ async function diagPortSignals() {
     const d = await POST('/diag/port_signals',
       _withNoCache('d-port-nocache', {olt:_portOlt(), onu_addr:_portAddr()}));
     if(key !== _portKeyNow()) return;
+    S.portSigsOlt = _portOlt();
     S.portSigsData = d.entries || [];
     renderPortSigsTable();
     show('d-port-sigs-card'); S.portKey = _portKeyNow();
@@ -8287,8 +8302,6 @@ const _sigMonState = {
   eventPage: 1,
   progress: {},
   page: 1,
-  histDays: 30,
-  histTarget: null,
   diagHistDays: 30,
   thresholds: { atten_onu: 28, atten_olt: 28 },
   summary: null,
@@ -8472,7 +8485,7 @@ function sigSubTab(id, el) {
 }
 
 let _sigTimer = null, _sigLoading = false, _sigDirty = false;
-let _sigOnusRequest = 0, _sigPortsRequest = 0, _sigHistoryRequest = 0, _diagHistoryRequest = 0;
+let _sigOnusRequest = 0, _sigPortsRequest = 0, _diagHistoryRequest = 0;
 
 function _sigScheduleLoad(final = false) {
   if (!document.getElementById('p-signals')?.classList.contains('act')) return;
@@ -8992,40 +9005,42 @@ function sigOpenDiag(olt, target, isPort) {
   }
 }
 
-async function sigMonOpenHistory(olt, onuIface) {
-  _sigMonState.histTarget = { olt, onu_iface: onuIface };
-  const title = document.getElementById('sig-mon-hist-title');
-  if (title) title.textContent = `${olt} / ${onuIface}`;
-  show('sig-mon-hist-card');
-  await sigMonLoadHistory();
+// Separate targets and request counters keep the monitoring card and port dialog independent.
+const _ifaceHistory = {
+  'sig-mon-hist': { days: 30, request: 0 },
+  'd-port-hist': { days: 30, request: 0 },
+};
+
+function sigMonOpenHistory(olt, onuIface, prefix = 'sig-mon-hist') {
+  _ifaceHistory[prefix].target = { olt, onu_iface: onuIface };
+  document.getElementById(prefix + '-title').textContent = `${olt} / ${onuIface}`;
+  if (prefix === 'd-port-hist') document.getElementById(prefix).showModal();
+  else show(prefix + '-card');
+  return sigMonLoadHistory(prefix);
 }
 
-function sigMonSetHistDays(days) {
-  _sigMonState.histDays = days;
+function sigMonSetHistDays(days, prefix = 'sig-mon-hist') {
+  _ifaceHistory[prefix].days = days;
   [7, 30, 0].forEach(d => {
-    const b = document.getElementById('sig-mon-hist-d' + d);
+    const b = document.getElementById(prefix + '-d' + d);
     if (b) { b.classList.toggle('bp', d === days); b.classList.toggle('bg', d !== days); }
   });
-  sigMonLoadHistory();
+  return sigMonLoadHistory(prefix);
 }
 
-async function sigMonLoadHistory() {
-  const requestId = ++_sigHistoryRequest;
-  if (!_sigMonState.histTarget) return;
-  const body = document.getElementById('sig-mon-hist-body');
-  if (!body) return;
+async function sigMonLoadHistory(prefix) {
+  const view = _ifaceHistory[prefix];
+  if (!view.target) return;
+  const requestId = ++view.request;
+  const bodyId = prefix + '-body';
+  const body = document.getElementById(bodyId);
   body.innerHTML = '<div style="font-size:11px;color:var(--txt3)">Загрузка истории…</div>';
   try {
-    const params = new URLSearchParams({
-      olt: _sigMonState.histTarget.olt,
-      onu_iface: _sigMonState.histTarget.onu_iface,
-      days: String(_sigMonState.histDays),
-    });
+    const params = new URLSearchParams({ ...view.target, days: String(view.days) });
     const d = await GET('/signals/history?' + params);
-    if (requestId !== _sigHistoryRequest) return;
-    renderSignalHistoryChart('sig-mon-hist-body', d);
+    if (requestId === view.request) renderSignalHistoryChart(bodyId, d);
   } catch (e) {
-    if (requestId !== _sigHistoryRequest) return;
+    if (requestId !== view.request) return;
     body.innerHTML = `<div style="color:var(--err);font-size:11px">Ошибка: ${E(e.message)}</div>`;
   }
 }

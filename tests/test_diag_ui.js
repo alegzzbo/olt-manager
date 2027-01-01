@@ -725,6 +725,68 @@ test('signals problem ports support sorting by both count and percent', () => {
   assert.deepEqual(order(), ['OLT-1', 'OLT-2']);
 });
 
+test('port signals open the displayed ONU and preserve the port table and filters', async () => {
+  const {context: ui, element} = diagnostics();
+  element('d-port-sigs-thr').dataset = {};
+  element('d-olt').value = 'OLT-1';
+  element('d-onu').value = '1/2/3';
+  const posts = [];
+  ui.diagPortAdmin = ui.termPrint = ui.renderDiag = ui.diagLoadSignalHistory = ui._portSync = () => {};
+  ui.toast = msg => assert.fail(msg);
+  ui.api = async (method, path, body) => {
+    assert.equal(method, 'POST');
+    posts.push([path, body.olt, body.onu_addr]);
+    return {entries:[
+      {onu_iface:'gpon-onu_1/2/3:17', onu:'17', onu_rx:'-31', olt_tx:'4', atten_dn:'35'},
+      {onu:'gpon-onu_1/2/3:18', rx:'-24'},
+      {onu_iface:'gpon-onu_1/2/3:19', onu_rx:'n/a', atten_dn:'n/a'},
+    ]};
+  };
+  await ui.diagPortSignals();
+  const table = element('d-port-sigs-tbody');
+  assert.match(table.innerHTML, /-24 dBm/);
+  assert.equal((table.innerHTML.match(/sigMonOpenHistory/g) || []).length, 3);
+  element('d-port-sigs-filter').checked = true;
+  ui.renderPortSigsTable();
+  assert.doesNotMatch(table.innerHTML, /:18|:19/);
+  const click = table.innerHTML.match(/onclick="(sigOpenDiag[^"]+)"/)[1];
+  vm.runInContext(click, ui);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(posts[1], ['/diag/onu','OLT-1','gpon-onu_1/2/3:17']);
+  assert.equal(ui.state.portKey, 'OLT-1|1/2/3');
+  assert.equal(element('d-port-sigs-filter').checked, true);
+});
+
+test('port signal history uses the saved OLT even for n/a, independently of monitoring', async () => {
+  const {context: ui, element} = diagnostics();
+  ui.URLSearchParams = URLSearchParams;
+  ui.state.portSigsOlt = 'OLT A';
+  ui.state.portSigsData = [{onu_iface:'gpon-onu_1/2/3:9', onu_rx:'n/a', atten_dn:'n/a'}];
+  element('d-olt').value = 'OLT B';
+  element('d-port-hist').showModal = () => { element('d-port-hist').open = true; };
+  const calls = [];
+  ui.api = (method, path) => new Promise(resolve => calls.push({method, url:new URL(path, 'http://localhost'), resolve}));
+  ui.renderSignalHistoryChart = (id, d) => { element(id).innerHTML = d.sn; };
+  ui.renderPortSigsTable();
+  const click = element('d-port-sigs-tbody').innerHTML.match(/onclick="(sigMonOpenHistory[^"]+)"/)[1];
+  const old = vm.runInContext(click, ui);
+  assert.equal(element('d-port-hist').open, true);
+  assert.equal(element('d-port-hist-title').textContent, 'OLT A / gpon-onu_1/2/3:9');
+  assert.equal(calls[0].method, 'GET');
+  assert.equal(calls[0].url.pathname, '/signals/history');
+  assert.deepEqual(Object.fromEntries(calls[0].url.searchParams), {olt:'OLT A',onu_iface:'gpon-onu_1/2/3:9',days:'30'});
+  const recent = ui.sigMonSetHistDays(7, 'd-port-hist');
+  const monitoring = ui.sigMonOpenHistory('OLT B', 'gpon-onu_1/1/1:1');
+  assert.equal(calls[1].url.searchParams.get('days'), '7');
+  assert.equal(calls[2].url.searchParams.get('days'), '30');
+  calls[1].resolve({sn:'current'});
+  calls[2].resolve({sn:'other'});
+  calls[0].resolve({sn:'old'});
+  await Promise.all([old, recent, monitoring]);
+  assert.equal(element('d-port-hist-body').innerHTML, 'current');
+  assert.equal(element('sig-mon-hist-body').innerHTML, 'other');
+});
+
 test('late ONU pages and history responses cannot replace a newer selection', async () => {
   const {context: ui, element} = diagnostics();
   ui.URLSearchParams = URLSearchParams;
