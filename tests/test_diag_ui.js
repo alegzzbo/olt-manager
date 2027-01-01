@@ -32,6 +32,125 @@ function diagnostics(html = template) {
   return {context, element};
 }
 
+function updateView(id, tabId) {
+  const {context:ui, element} = diagnostics();
+  const storage = new Map();
+  ui.sessionStorage = {
+    getItem: key => storage.get(key),
+    setItem: (key, value) => storage.set(key, value),
+    removeItem: key => storage.delete(key),
+  };
+  ui.performance = {getEntriesByType: () => [{type:'reload'}]};
+  Object.assign(ui.state, {user:'operator', role:'user', settings:{password:'private'}});
+  const tab = tabId && Object.assign(element(tabId), {id:tabId, matches:() => true});
+  if (tab) tab.classList.contains = name => name === 'adm-only' && tabId === 'atab-log';
+  const panel = Object.assign(element('p-' + id), {
+    id:'p-' + id, contains:el => el === tab,
+    querySelector:sel => sel === '.stab.act' ? tab : null,
+  });
+  ui.document.querySelector = sel => sel === '.panel.act' ? panel :
+    sel === '.main' ? {scrollTop:0} : sel.startsWith('.ni') ? {} : null;
+  const calls = [];
+  ui.nav = name => calls.push(name);
+  return {ui, element, storage, calls};
+}
+
+test('update snapshot is single-use, ignores other accounts and excludes commands and credentials', () => {
+  const {ui, element, storage, calls} = updateView('reg');
+  element('r-sn').value = 'ZTEG12345678';
+  element('r-iface-cmds').value = 'private commands';
+  element('c-op').value = 'private password';
+  ui._saveUpdateContext();
+  assert.doesNotMatch([...storage.values()][0], /private|cmds|password/);
+  const ctx = ui._takeUpdateContext();
+  assert.equal(ui._takeUpdateContext(), undefined);
+  assert.equal(storage.size, 0);
+  assert.equal(ui._restoreUpdateContext({...ctx, user:'other'}), false);
+  assert.equal(ui._restoreUpdateContext({...ctx, role:'admin'}), false);
+  assert.deepEqual(calls, []);
+  element('r-sn').value = '';
+  element('r-iface-cmds').value = '';
+  ctx.fields['r-iface-cmds'] = 'unexpected';
+  assert.equal(ui._restoreUpdateContext(ctx), true);
+  assert.equal(element('r-sn').value, 'ZTEG12345678');
+  assert.equal(element('r-iface-cmds').value, '');
+  assert.deepEqual(calls, ['reg']);
+});
+
+test('expired, corrupt, non-reload and admin-only update contexts are discarded', () => {
+  const {ui, storage, calls} = updateView('mig', 'atab-log');
+  ui._saveUpdateContext();
+  const [[key, raw]] = storage;
+  assert.equal(ui._restoreUpdateContext(ui._takeUpdateContext()), false);
+  assert.deepEqual(calls, []);
+  for (const bad of ['{', JSON.stringify({...JSON.parse(raw), at:Date.now()-121000})]) {
+    storage.set(key, bad);
+    assert.equal(ui._takeUpdateContext(), undefined);
+    assert.equal(storage.size, 0);
+  }
+  storage.set(key, raw);
+  ui.performance.getEntriesByType = () => [{type:'navigate'}];
+  assert.equal(ui._takeUpdateContext(), undefined);
+  assert.equal(storage.size, 0);
+});
+
+test('update restores signal filters, tab, page and sorting before fetching the list once', () => {
+  const {ui, element, calls} = updateView('signals', 'sig-tab-onus');
+  element('sig-f-q').value = 'serial';
+  Object.assign(element('sig-f-online'), {type:'checkbox', checked:false});
+  vm.runInContext("_sigMonState.page = 4; _sigMonState.onuSort = {col:'sn',dir:1}", ui);
+  ui._saveUpdateContext();
+  element('sig-f-q').value = '';
+  element('sig-f-online').checked = true;
+  vm.runInContext("_sigMonState.page = 1; _sigMonState.onuSort = {col:'dn',dir:-1}", ui);
+  ui.sigMonOnus = () => calls.push('extra request');
+  ui.sigMonLoad = () => calls.push(vm.runInContext(
+    "[_sigMonState.tab, _sigMonState.page, _sigMonState.onuSort.col, gv('sig-f-q'), document.getElementById('sig-f-online').checked].join('/')", ui));
+  assert.equal(ui._restoreUpdateContext(ui._takeUpdateContext()), true);
+  assert.deepEqual(calls, ['signals', 'onus/4/sn/serial/false']);
+});
+
+test('update repeats only completed diagnostics on the same supported target', () => {
+  const {ui, element, calls} = updateView('diag', 'dtab-onu');
+  element('p-diag').querySelector = sel => sel === '.stab.act' ? element('dtab-onu') : element('d-act-card');
+  const olt = element('d-olt');
+  Object.assign(olt, {value:'OLT-1', tagName:'SELECT', options:[{value:'OLT-1'}]});
+  ui.state.onuResult = {olt:'OLT-1', onu:'gpon-onu_1/2/3:5'};
+  element('d-onu').value = '2/3:5';
+  ui._portSync = ui._syncOltTools = () => {};
+  ui.diagTab = id => calls.push(id);
+  ui.diagRun = () => calls.push('read');
+  ui._saveUpdateContext();
+  const ctx = ui._takeUpdateContext();
+  ui._restoreUpdateContext(ctx);
+  assert.deepEqual(calls, ['diag', 'onu', 'read']);
+  calls.length = 0;
+  element('d-onu').value = '2/3:6';
+  ui._saveUpdateContext();
+  ui._restoreUpdateContext(ui._takeUpdateContext());
+  assert.deepEqual(calls, ['diag', 'onu']);
+  calls.length = 0;
+  Object.assign(olt, {value:'', options:[]});
+  ui._restoreUpdateContext(ctx);
+  assert.equal(olt.value, '');
+  assert.deepEqual(calls, ['diag', 'onu']);
+});
+
+test('update restores the submitted BRAS session by identity and leaves edited queries unsubmitted', async () => {
+  const {ui, element, calls} = updateView('bras');
+  const selected = {bras:'A', interface:'if1', ip:'192.0.2.1', mac:'a'};
+  ui.state.selSess = selected;
+  ui.state.brasQuery = element('bq').value = 'login';
+  ui.brasSearch = async () => { calls.push('search'); ui.window._sessions = [{...selected, interface:'if2'}, selected]; };
+  ui.brasSelect = index => calls.push(index);
+  ui._saveUpdateContext();
+  await ui._resumeUpdateView(ui._takeUpdateContext());
+  element('bq').value = 'draft';
+  ui._saveUpdateContext();
+  await ui._resumeUpdateView(ui._takeUpdateContext());
+  assert.deepEqual(calls, ['search', 1]);
+});
+
 test('incident Stop offsets render defaults, preserve zero and reject invalid minutes', () => {
   const view = diagnostics();
   view.context._incCfgRender({});

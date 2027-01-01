@@ -1374,19 +1374,19 @@
 <div class="panel" id="p-cfg">
   <div class="sh"><div class="st">Настройки</div></div>
   <div class="stabs" style="flex-wrap:wrap">
-    <div class="stab act" onclick="cfgTab('bras',this)">BRAS</div>
-    <div class="stab" onclick="cfgTab('olt',this)">OLT / Алиасы</div>
-    <div class="stab" onclick="cfgTab('rogue-c',this)">Unconfigured ONU</div>
-    <div class="stab" onclick="cfgTab('pools',this)">Соединения</div>
-    <div class="stab" onclick="cfgTab('signals',this)">Сигналы</div>
+    <div class="stab act" id="cfg-tab-bras" onclick="cfgTab('bras',this)">BRAS</div>
+    <div class="stab" id="cfg-tab-olt" onclick="cfgTab('olt',this)">OLT / Алиасы</div>
+    <div class="stab" id="cfg-tab-rogue-c" onclick="cfgTab('rogue-c',this)">Unconfigured ONU</div>
+    <div class="stab" id="cfg-tab-pools" onclick="cfgTab('pools',this)">Соединения</div>
+    <div class="stab" id="cfg-tab-signals" onclick="cfgTab('signals',this)">Сигналы</div>
     <div class="stab" id="cfg-tab-sessions" onclick="cfgTab('sessions',this)">Сеансы</div>
-    <div class="stab" onclick="cfgTab('zabbix',this)">Zabbix</div>
-    <div class="stab" onclick="cfgTab('esb',this)">ESB</div>
-    <div class="stab" onclick="cfgTab('inc',this)">Аварии</div>
-    <div class="stab" onclick="cfgTab('apikeys',this)">API ключи</div>
-    <div class="stab" onclick="cfgTab('oxidized',this)">Oxidized</div>
-    <div class="stab" onclick="cfgTab('onu-map',this)">ONU маппинг</div>
-    <div class="stab" onclick="cfgTab('addrbook',this);addrBookLoad()">Адр. книга</div>
+    <div class="stab" id="cfg-tab-zabbix" onclick="cfgTab('zabbix',this)">Zabbix</div>
+    <div class="stab" id="cfg-tab-esb" onclick="cfgTab('esb',this)">ESB</div>
+    <div class="stab" id="cfg-tab-inc" onclick="cfgTab('inc',this)">Аварии</div>
+    <div class="stab" id="cfg-tab-apikeys" onclick="cfgTab('apikeys',this)">API ключи</div>
+    <div class="stab" id="cfg-tab-oxidized" onclick="cfgTab('oxidized',this)">Oxidized</div>
+    <div class="stab" id="cfg-tab-onu-map" onclick="cfgTab('onu-map',this)">ONU маппинг</div>
+    <div class="stab" id="cfg-tab-addrbook" onclick="cfgTab('addrbook',this);addrBookLoad()">Адр. книга</div>
   </div>
   <div id="cfg-sessions" class="cfg-sub h">
     <div class="card">
@@ -1794,8 +1794,8 @@
     <div class="ss" id="oxd-stat-line">кэш не загружен — нажмите 🔄 в Настройках → Oxidized</div>
   </div>
   <div class="stabs" id="oxd-tabs">
-    <div class="stab act" onclick="oxdTab('search',this)">Поиск по SN</div>
-    <div class="stab"     onclick="oxdTab('dups',this)">Дубликаты</div>
+    <div class="stab act" id="otab-search" onclick="oxdTab('search',this)">Поиск по SN</div>
+    <div class="stab" id="otab-dups" onclick="oxdTab('dups',this)">Дубликаты</div>
   </div>
 
   <!-- ПОИСК -->

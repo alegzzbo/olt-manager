@@ -105,6 +105,200 @@ async function themeLoad() {
 }
 
 // ════════════════════════════════════
+// Одноразовый снимок только для обновления по плашке. Не сериализуем S,
+// конфигурацию, ответы оборудования, команды и подтверждения операций.
+const UPDATE_KEY = 'olt-manager.update.v1';
+const UPDATE_FIELDS = {
+  bras: ['bq'],
+  diag: ['d-olt', 'd-onu', 'd-sn', 'd-mac', 'd-sig-hist-mode', 'd-port-filter',
+    'd-port-sigs-filter', 'd-port-sigs-thr', 'd-port-sigs-hide-na', 'd-olt-vlan',
+    'd-olt-admin-only', 'd-olt-filter', 'd-olt-state-search', 'snmp-interval', 'snmp-debug-oid'],
+  reg: ['r-olt', 'r-port', 'r-sn'],
+  copy: ['cp-s-olt', 'cp-s-sns-area', 'cp-s-port', 'cp-d-olt', 'cp-d-port'],
+  mon: ['mon-q', 'mon-bad', 'mon-auto'],
+  inc: ['inc-filter', 'inc-login', 'inc-date-field', 'inc-date-from', 'inc-date-to', 'inc-per-page'],
+  signals: ['sig-p-olt', 'sig-p-q', 'sig-p-dir', 'sig-p-only-prob', 'sig-f-olt', 'sig-f-port',
+    'sig-f-q', 'sig-f-dn-min', 'sig-f-dn-max', 'sig-f-up-min', 'sig-f-up-max', 'sig-f-bad',
+    'sig-f-sort', 'sig-f-online', 'sig-f-prob', 'sig-e-olt', 'sig-e-port', 'sig-e-direction',
+    'sig-e-status', 'sig-e-sort', 'sig-e-id', 'sig-e-from', 'sig-e-to'],
+  mig: ['audit-sn-search', 'audit-rev-port', 'rf-sn', 'rf-olt', 'rf-df', 'rf-dt', 'rf-signal',
+    'mf-s', 'mf-src', 'mf-dst', 'mf-df', 'mf-dt', 'al-s', 'al-u'],
+  oxd: ['oxd-sn-q', 'oxd-olt-filter'],
+  esb: ['esb-q'],
+  addr: ['addr-search'],
+};
+
+function _saveUpdateContext() {
+  const panel = document.querySelector('.panel.act');
+  if (!S.user || !panel) return;
+  const id = panel.id.slice(2);
+  const tab = panel.querySelector('.stab.act')?.id;
+  const ctx = {user:S.user, role:S.role, at:Date.now(), id, tab, fields:{},
+    scroll:document.querySelector('.main').scrollTop};
+  for (const key of UPDATE_FIELDS[id] || []) {
+    const el = document.getElementById(key);
+    if (el) ctx.fields[key] = el.type === 'checkbox' ? el.checked : el.value;
+  }
+  if (id === 'bras' && S.brasQuery === gv('bq').trim()) {
+    ctx.searched = true;
+    if (S.selSess) ctx.session = _sessKey(S.selSess);
+  } else if (id === 'diag') {
+    const visible = key => panel.querySelector('#' + key + ':not(.h)') !== null;
+    ctx.days = _sigMonState.diagHistDays;
+    ctx.onu = S.onuResult?.olt === gv('d-olt') && S.onuResult.onu === _normOnu(gv('d-onu')) && visible('d-act-card');
+    if (S.portKey && S.portKey === _portKeyNow()) {
+      ctx.portState = PORT.key === S.portKey && visible('d-port-state-card');
+      ctx.portSignals = visible('d-port-sigs-card');
+      ctx.portStats = visible('d-port-stats-card');
+    }
+    ctx.oltState = OLT_STATE.olt === gv('d-olt') && OLT_STATE.states.length > 0;
+    ctx.oltSignals = S.oltSignalsName === gv('d-olt') && visible('d-olt-sigs-card');
+    ctx.oltAdmin = _oltAdmin.olt === gv('d-olt') && visible('d-olt-admin-card');
+  } else if (id === 'signals') {
+    const {page, eventPage, portSort, onuSort, oltSort} = _sigMonState;
+    ctx.signals = {page, eventPage, portSort, onuSort, oltSort};
+  } else if (id === 'inc') {
+    ctx.archive = _incArchive;
+    ctx.page = _incPage;
+    ctx.sort = _incSort[_incArchive];
+    ctx.exact = _incExactLogin;
+    const i = _incCurr;
+    if (i) ctx.incident = {id:i.id, login:i.session_login || '', sessionPage:i.session_page, sessionState:i.session_state,
+      sessionSearch:gv('inc-sess-filter'), sessionPort:gv('inc-sess-port'), sessionSize:i.session_per_page};
+  } else if (id === 'mig') {
+    ctx.page = tab === 'atab-mig' ? S.migPage : tab === 'atab-log' ? S.logPage : S.regHistPage;
+  } else if (id === 'copy') {
+    ctx.radios = Array.from(panel.querySelectorAll('input[type=radio]:checked'), el => [el.name, el.value]);
+  } else if (id === 'oxd' || id === 'esb') {
+    ctx.searched = id === 'oxd' ? S.oxdQuery === gv('oxd-sn-q').trim() : S.esbQuery === gv('esb-q').trim();
+  }
+  sessionStorage.setItem(UPDATE_KEY, JSON.stringify(ctx));
+}
+
+function _takeUpdateContext() {
+  try {
+    const raw = sessionStorage.getItem(UPDATE_KEY);
+    if (!raw) return;
+    sessionStorage.removeItem(UPDATE_KEY);
+    const ctx = JSON.parse(raw);
+    const age = Date.now() - ctx.at;
+    if (age >= 0 && age < 120000 && performance.getEntriesByType('navigation')[0]?.type === 'reload') return ctx;
+  } catch {} // Хранилище может быть отключено.
+}
+
+function _restoreUpdateContext(ctx) {
+  if (!ctx || ctx.user !== S.user || ctx.role !== S.role || !/^[a-z]+$/.test(ctx.id)) return false;
+  const panel = document.getElementById('p-' + ctx.id);
+  const item = document.querySelector(`.ni[onclick^="nav('${ctx.id}',"]:not(.h)`);
+  if (!panel || !item) return false;
+  const tab = ctx.tab && document.getElementById(ctx.tab);
+  if (tab && (!panel.contains(tab) || !tab.matches('.stab:not(.h)') ||
+      (tab.classList.contains('adm-only') && S.role !== 'admin'))) return false;
+
+  nav(ctx.id, item);
+  for (const key of UPDATE_FIELDS[ctx.id] || []) {
+    const el = document.getElementById(key);
+    const value = ctx.fields?.[key];
+    if (!el) continue;
+    if (el.type === 'checkbox' && typeof value === 'boolean') el.checked = value;
+    else if (typeof value === 'string') {
+      if (el.tagName === 'SELECT' && !Array.from(el.options).some(o => o.value === value)) continue;
+      el.value = value;
+      if (key.endsWith('-olt')) gv2(key + '-search', value);
+    }
+  }
+  _resumeUpdateView(ctx, panel, tab).catch(() => toast('Не удалось восстановить все данные раздела', 'warn'));
+  if (ctx.scroll > 0 && typeof ResizeObserver !== 'undefined') _restoreUpdateScroll(panel, ctx.scroll);
+  return true;
+}
+
+// Таблицы и история сигналов могут появиться после первого рендера.
+function _restoreUpdateScroll(panel, top) {
+  const main = document.querySelector('.main');
+  const stop = () => {
+    observer.disconnect();
+    clearTimeout(timer);
+    for (const event of events) document.removeEventListener(event, stop, true);
+  };
+  const observer = new ResizeObserver(() => {
+    if (!panel.classList.contains('act')) return stop();
+    main.scrollTop = top;
+    if (main.scrollTop >= top - 1) stop();
+  });
+  const timer = setTimeout(stop, 10000);
+  const events = ['pointerdown', 'keydown', 'wheel'];
+  for (const event of events) document.addEventListener(event, stop, true);
+  observer.observe(panel);
+}
+
+async function _resumeUpdateView(ctx, panel, tab) {
+  const page = Number.isSafeInteger(ctx.page) && ctx.page > 0 ? ctx.page : 1;
+  switch (ctx.id) {
+    case 'bras':
+      if (ctx.searched && gv('bq').trim()) {
+        await brasSearch();
+        const index = window._sessions?.findIndex(s => _sessKey(s) === ctx.session);
+        if (index >= 0 && gv('bq') === ctx.fields.bq) brasSelect(index);
+      }
+      break;
+    case 'diag': {
+      const olt = gv('d-olt');
+      S.diagOlt = olt;
+      _portSync();
+      _syncOltTools();
+      if ([0, 7, 30].includes(ctx.days)) _setDiagHistoryRange(ctx.days);
+      if (!tab) break;
+      // Загрузчики карточек сами запрашивают статус порта. При незавершённом вводе опрос не нужен.
+      diagTab(tab.id.slice('dtab-'.length), tab, {skipAdmin:true});
+      if (!olt) break;
+      if (tab.id === 'dtab-onu' && ctx.onu && gv('d-onu')) return diagRun();
+      if (tab.id === 'dtab-port' && _portKeyNow()) {
+        return Promise.all([ctx.portState && diagPortState({keepFilters:true}),
+          ctx.portSignals && diagPortSignals({keepFilters:true}), ctx.portStats && diagPortInterface()]);
+      }
+      if (tab.id === 'dtab-olt') {
+        return Promise.all([ctx.oltState && diagOltStateAll(), ctx.oltSignals && diagOltSignals(),
+          ctx.oltAdmin && diagOltAdmin()]);
+      }
+      break;
+    }
+    case 'copy':
+      for (const el of panel.querySelectorAll('input[type=radio]')) {
+        if (ctx.radios?.some(([name, value]) => name === el.name && value === el.value)) el.checked = true;
+      }
+      cpModeChange(panel.querySelector('[name=cp-mode]:checked').value);
+      cpSrcChange(panel.querySelector('[name=cp-src]:checked').value);
+      cpPortSrcChange(panel.querySelector('[name=cp-port-src]:checked').value);
+      break;
+    case 'mon': return monLoad();
+    case 'addr': return addrBookLoad();
+    case 'cfg': tab?.click(); break;
+    case 'mig': return auditInit(tab, page);
+    case 'signals':
+      for (const key of ['page', 'eventPage', 'portSort', 'onuSort', 'oltSort']) {
+        if (ctx.signals?.[key]) _sigMonState[key] = ctx.signals[key];
+      }
+      if (tab) sigSubTab(tab.id.slice('sig-tab-'.length), tab, false);
+      return sigMonLoad();
+    case 'inc': {
+      const archive = ctx.archive === 1 ? 1 : 0;
+      if (_incColumns.some(([key]) => key === ctx.sort?.key)) _incSort[archive] = ctx.sort;
+      _incExactLogin = ctx.exact === true;
+      await incTab(archive, false, page);
+      const i = ctx.incident;
+      if (i && !_incCurr && _incList.some(row => row.id === i.id)) return incOpen(i.id, i);
+      break;
+    }
+    case 'oxd':
+      tab?.click();
+      await oxdInit();
+      oxdFilterOlts();
+      if (ctx.searched && tab?.id === 'otab-search' && gv('oxd-sn-q') === ctx.fields['oxd-sn-q']) return oxdSearch(false);
+      break;
+    case 'esb': if (ctx.searched) return esbSearch(); break;
+  }
+}
+
 // Hot-reload: poll /api/version every 30s
 // CSS reloads silently, JS/HTML shows update notification
 (function() {
@@ -145,7 +339,11 @@ async function themeLoad() {
     el.id = id;
     el.style.cssText = 'position:fixed;bottom:70px;right:16px;z-index:9999;background:var(--acc);color:var(--acc-txt, #fff);padding:10px 16px;border-radius:8px;font-size:13px;cursor:pointer;box-shadow:0 2px 8px rgba(0,0,0,.4)';
     el.innerHTML = '🔄 Доступно обновление — нажмите для применения';
-    el.onclick = () => location.reload();
+    el.title = 'Раздел и фильтры сохранятся. Завершите редактирование и запись перед обновлением.';
+    el.onclick = () => {
+      try { _saveUpdateContext(); } catch {} // Обновление доступно и без sessionStorage.
+      location.reload();
+    };
     document.body.appendChild(el);
   }
   setInterval(_checkVersion, 30000);
@@ -158,6 +356,7 @@ document.addEventListener('visibilitychange', () => {
 S.tabVisible = !document.hidden;
 
 document.addEventListener('DOMContentLoaded', async () => {
+  const updateContext = _takeUpdateContext();
   themeLoad();
   try {
     const me = await GET('/auth/me');
@@ -246,7 +445,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   addGemRow(); addGemRow(); addGemRow();
 
   // ── URL deep-link: ?module=bras&q=user OR ?module=diag&olt=X&q=gpon-onu_... ──
-  _handleUrlParams();
+  if (!_restoreUpdateContext(updateContext)) _handleUrlParams();
   monInit();
 
   // Delegated dblclick for MAC cells in diagnostics (data-dblclick="mac")
@@ -902,6 +1101,7 @@ async function brasSearch() {
   S.selSess = null; window._selSess = null;
   try {
     const d = await POST('/bras/search', _withNoCache('bras-nocache', {query: q}));
+    S.brasQuery = q;
     renderBrasSessions(d.sessions);
     if (d.errors?.length) document.getElementById('bras-err-lbl').textContent = d.errors.join('; ');
     else document.getElementById('bras-err-lbl').textContent = '';
@@ -1323,7 +1523,7 @@ function diagTab(id, el, opts) {
   document.getElementById('dsub-' + id).classList.remove('h');
   el.classList.add('act');
   // When switching to PORT tab, copy olt_port label
-  if (id === 'port') diagPortAdmin(opts);
+  if (id === 'port' && !opts?.skipAdmin) diagPortAdmin(opts);
   if (id === 'olt') _syncOltTools();
 }
 
@@ -1372,6 +1572,7 @@ async function diagRun() {
     const d = await POST('/diag/onu', _withNoCache('d-onu-nocache', {olt,onu_addr:onu}));
     if(olt !== gv('d-olt') || onu !== _normOnu(gv('d-onu'))) return;
     renderDiag(d);
+    S.onuResult = {olt, onu};
     diagLoadSignalHistory();
     // Update port tab label
     const m = onu.match(/gpon-onu_(\d+\/\d+\/\d+):\d+/);
@@ -1940,7 +2141,7 @@ function _phaseColor(p) {
 async function diagPortState(opts) {
   const key = _portKeyNow(), seq = ++PORT.request;
   const _pf = document.getElementById('d-port-filter');
-  if(_pf) _pf.value = 'all';
+  if(_pf && !opts?.keepFilters) _pf.value = 'all';
   PORT.timeFilter = null;
   document.getElementById('d-time-filter-wrap')?.classList.add('h');
   if(!_portOlt()||!_portAddr()){ toast('Сначала выполните диагностику','warn'); return; }
@@ -2407,9 +2608,9 @@ function portTimeFilterClear() {
 }
 
 
-async function diagPortSignals() {
+async function diagPortSignals(opts) {
   const _sf = document.getElementById('d-port-sigs-filter');
-  if(_sf) _sf.checked = false;
+  if(_sf && !opts?.keepFilters) _sf.checked = false;
   if(!_portOlt()||!_portAddr()){ toast('Сначала выполните диагностику','warn'); return; }
   diagTab('port', document.getElementById('dtab-port'));
   const btn = document.querySelector('button[onclick="diagPortSignals()"]');
@@ -3024,6 +3225,7 @@ async function diagOltSignals() {
     const d = await POST('/diag/olt_signals', _withNoCache('d-olt-nocache', {olt}));
     if(d.error) throw new Error(d.error);
     renderDbmTable('d-olt-sigs-tbody', d.signals, 'power');
+    S.oltSignalsName = olt;
     show('d-olt-sigs-card');
     termClear('d-term-olt');
     termPrint('d-term-olt', `OLT TX сигналы: ${d.signals.length} портов`);
@@ -5159,7 +5361,7 @@ async function apiKeyRevoke(name, action) {
 
 function cfgTab(id, el) {
   document.querySelectorAll('.cfg-sub').forEach(s => s.classList.add('h'));
-  document.querySelectorAll('.stab').forEach(t => t.classList.remove('act'));
+  document.querySelectorAll('#p-cfg .stab').forEach(t => t.classList.remove('act'));
   document.getElementById('cfg-'+id).classList.remove('h');
   el.classList.add('act');
   if(id === 'apikeys') apiKeysLoad();
@@ -5572,29 +5774,30 @@ async function diagLookupSn() {
 // AUDIT panel — tabs + data loaders
 // ════════════════════════════════════
 
-function auditInit() {
-  // Load first tab data on nav
-  regHistLoad(1);
+function auditInit(tab, page = 1) {
   // Hide admin-only tabs for non-admins
   if(S.role !== 'admin') {
     document.querySelectorAll('.adm-only').forEach(el => el.classList.add('h'));
   }
+  if (tab) return auditTab(tab.id.slice('atab-'.length), tab, page);
+  return regHistLoad(1);
 }
 
-function auditTab(id, el) {
-  document.querySelectorAll('.audit-sub').forEach(s => s.classList.add('h'));
+function auditTab(id, el, page = 1) {
+  document.querySelectorAll('#p-mig .audit-sub').forEach(s => s.classList.add('h'));
   document.querySelectorAll('#audit-tabs .stab').forEach(t => t.classList.remove('act'));
   document.getElementById('asub-' + id).classList.remove('h');
   el.classList.add('act');
   // Lazy-load on first switch
-  if(id === 'mig')  migLoad(1);
-  if(id === 'log')  auditLogLoad(1);
-  if(id === 'reg')  regHistLoad(1);
+  if(id === 'mig')  return migLoad(page);
+  if(id === 'log')  return auditLogLoad(page);
+  if(id === 'reg')  return regHistLoad(page);
 }
 
 // ── Registrations tab ─────────────────────────────────────────────────────────
 
 async function regHistLoad(page) {
+  S.regHistPage = page;
   const sn     = gv('rf-sn').trim();
   const olt    = document.getElementById('rf-olt')?.value    || '';
   const df     = gv('rf-df').trim();
@@ -5696,6 +5899,7 @@ function _fillRegHistOlts() {
 // ── Audit log tab ─────────────────────────────────────────────────────────────
 
 async function auditLogLoad(page) {
+  S.logPage = page;
   const q = gv('al-s').trim();
   const u = gv('al-u').trim();
   try {
@@ -6054,6 +6258,7 @@ async function oxdSearch(manual = true) {
   try {
     const d = await GET(`/oxidized/search?q=${encodeURIComponent(q)}`, {signal: ctrl.signal});
     if(reqSeq !== _oxdSearchSeq || ctrl.signal.aborted) return;
+    S.oxdQuery = q;
 
     const tbody = document.getElementById('oxd-search-tbody');
     const res   = document.getElementById('oxd-search-results');
@@ -7255,6 +7460,7 @@ async function esbSearch(force=false) {
   try {
     const url = `/esb/search?q=${encodeURIComponent(q)}` + (force ? '&force=1' : '');
     const d = await GET(url);
+    S.esbQuery = q;
 
     if(!d.found) {
       const hint = d.hint ? `\n${d.hint}` : '';
@@ -7506,12 +7712,12 @@ function _incNotify(d){
        onclick: () => _incOpenFromToast(d.id)});
 }
 
-function incTab(a, checkArchive = false){
+function incTab(a, checkArchive = false, page = 1){
   _incArchive = a;
   document.getElementById('inc-tab-a').className = 'btn bsm ' + (a ? 'bg' : 'bw');
   document.getElementById('inc-tab-h').className = 'btn bsm ' + (a ? 'bw' : 'bg');
   document.getElementById('inc-date-field').classList.toggle('h', !a);
-  return incLoad(1, checkArchive);
+  return incLoad(page, checkArchive);
 }
 function incSearch(){
   clearTimeout(_incSearchTimer);
@@ -8613,12 +8819,13 @@ function _sigNotifyEvent(d) {
   }
 }
 
-function sigSubTab(id, el) {
+function sigSubTab(id, el, load = true) {
   _sigMonState.tab = id;
   document.querySelectorAll('.sig-sub').forEach(x => x.classList.add('h'));
   document.querySelectorAll('#sig-tabs .stab').forEach(x => x.classList.remove('act'));
   document.getElementById('sig-sub-' + id)?.classList.remove('h');
   if (el) el.classList.add('act');
+  if (!load) return;
   if (id === 'ports') sigMonPorts();
   else if (id === 'onus') sigMonOnus(_sigMonState.page);
   else if (id === 'olts') { sigMonRenderOlts(); sigRefreshProgress(); }
@@ -9186,12 +9393,16 @@ async function sigMonLoadHistory(prefix) {
   }
 }
 
-function diagSetSigHistDays(days) {
+function _setDiagHistoryRange(days) {
   _sigMonState.diagHistDays = days;
   [7, 30, 0].forEach(d => {
     const b = document.getElementById('d-sig-hist-d' + d);
     if (b) { b.classList.toggle('bp', d === days); b.classList.toggle('bg', d !== days); }
   });
+}
+
+function diagSetSigHistDays(days) {
+  _setDiagHistoryRange(days);
   diagLoadSignalHistory();
 }
 
