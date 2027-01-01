@@ -883,14 +883,19 @@ if state_data['states']:
 
 ## Мониторинг оптического затухания (сессионные маршруты `/api/signals/*`)
 
-Все `GET`-маршруты читают только из БД и не обращаются к оборудованию.
+Все `GET`-маршруты доступны после входа и не обращаются к оборудованию. Данные читаются из БД, кроме оперативного статуса воркера.
+
+- `GET /api/signals/status` — `running`, `enabled`, `poll_in_progress`, `current_olts`, `done`, `total`, `progress`. В `progress` ключом служит имя OLT, значением — `state` (`queued|running|done|error`), `stage`, `processed`, `total` (для табличного чтения `null`) и `elapsed_sec` текущего или последнего цикла. В режиме service используется RPC `signals.status`. При недоступности службы возвращается HTTP 503.
+- `GET /api/signals/events?event_id=&olt=&port=&direction=onu|olt&status=active|insufficient|recovered&from_ts=&to_ts=&sort=start|end|duration|peak&order=asc|desc&page=1&per_page=50` — события, пересекающие интервал включительно (Unix-секунды). По умолчанию новые сверху, до 200 записей на страницу. Ответ содержит `total`, `page`, `per_page`, `items`. Каждая запись содержит `id`, `olt`, `port`, `direction`, `status`, `started_at`, `updated_at`, `recovered_at` (до закрытия `null`), `duration_sec`, `start_online/bad/pct` и `last_online/bad/pct` (отдельные поля с соответствующим префиксом), `last_measured`, `peak_pct`, `threshold_db`, `threshold_pct`, `imported`. Для перенесённых событий `imported=1`, начальные значения взяты из последнего доступного снимка, пороги неизвестны. Socket.IO передаёт `event_id` и `measured_count` в `signal_port_event` при открытии и закрытии.
 
 - `GET /api/signals/summary` — текущие настройки `signal_monitor`, сводные счётчики (`problem_ports`, `onu_problem_ports`, `olt_problem_ports`, `total_ports`, `total_onus`, `online_onus`, `bad_onu_onus`, `bad_olt_onus`), `last_poll_at`, `next_poll_at` и список `olts` из `signal_olt_state`.
-- `GET /api/signals/ports?olt=&only_problem=1&dir=all|onu|olt&q=` — список портов из `signal_port_state` с раздельными флагами `onu_problem` и `olt_problem`.
+- `GET /api/signals/ports?olt=&only_problem=1&dir=all|onu|olt&q=` — список портов из `signal_port_state` с флагами `onu_problem`, `olt_problem`, `onu_insufficient`, `olt_insufficient` и количеством актуальных замеров `onu_measured`, `olt_measured`. При нехватке данных открытые проблемы сохраняют флаг и время начала.
 - `GET /api/signals/onus?olt=&port=&q=&online_only=1&problem_ports_only=0&bad_dir=all|any|onu|olt&dn_min=&dn_max=&up_min=&up_max=&sort=dn_desc|dn_asc|up_desc|up_asc|olt_asc|olt_desc|onu_asc|onu_desc|sn_asc|sn_desc|rx_asc|rx_desc|updated_desc|updated_asc&page=1&per_page=50` — постраничный список ONU с фильтрами по затуханию ONU/OLT, логину/адресу из адресной книги и числом замен серийного номера (`sn_changes_count`).
 - `GET /api/signals/history?olt=&onu_iface=&sn=&days=30` — история замеров (`points`), перечень замен модема (`sn_changes` со значениями до/после), таймлайн SN (`sn_timeline`) и пороги. При передаче `olt` + `onu_iface` возвращается история порта с маркерами смен SN; при передаче одного `sn` — история конкретного серийника. `days=0` возвращает всю доступную историю.
 - `POST /api/signals/poll` (`admin`, CSRF) — запуск внеочередного фонового опроса всех ZTE OLT либо одного OLT (`{"olt": "..."}`). В режиме `OLT_CONNECTION_OWNER=service` вызывается RPC `signals.poll_now`.
-- `POST /api/signals/prune` (`admin`, CSRF) — ручной запуск очистки старой истории (опционально `{"retention_days": 30}`).
+- `POST /api/signals/prune` (`admin`, CSRF) — ручной запуск очистки старой истории (опционально `{"retention_days": 30}`) и закрытых событий по сохранённому `signal_monitor.event_retention_days` (1–3650, по умолчанию 90).
+
+Дополнительный контроль Online при восстановлении включается через `signal_monitor.recover_online_guard` (по умолчанию `false`). Минимальную долю от числа Online при открытии задаёт `recover_online_pct` (1–100, по умолчанию 70).
 
 В `summary` поле `last_poll_at` содержит время последней попытки, включая неудачную. Для каждой OLT доступны `last_ok_at` и `next_poll_at`. Общий `next_poll_at` показывает ближайший срок, при отключённом автоопросе равен нулю. После цикла Socket.IO отправляет `signal_monitor_update` с `cycle_done: true`, без обязательных счётчиков.
 

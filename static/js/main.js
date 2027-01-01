@@ -436,6 +436,9 @@ function renderCfg() {
   gv2('c-sig-port-pct',   sm.port_bad_pct ?? 30);
   gv2('c-sig-port-min-on',sm.port_min_online ?? 5);
   gv2('c-sig-port-hyst',  sm.port_recover_hysteresis ?? 5);
+  gv2('c-sig-event-days', sm.event_retention_days ?? 90);
+  gv2('c-sig-online-pct', sm.recover_online_pct ?? 70);
+  _smChk('c-sig-guard', sm.recover_online_guard);
   _sigSyncThresholdHints(sm.atten_onu_threshold ?? 28, sm.atten_olt_threshold ?? 28);
   const _kaEl = document.getElementById('c-ka-reconnect');
   if(_kaEl) _kaEl.checked = !!s.olt_keepalive_reconnect;
@@ -725,7 +728,9 @@ async function cfgSave() {
       const pp = numInt('c-sig-port-pct', 1, 100, '% Online ONU');
       const pm = numInt('c-sig-port-min-on', 1, 128, 'Мин. Online ONU на порту');
       const ph = numInt('c-sig-port-hyst', 0, 50, 'Гистерезис закрытия');
-      if ([iv, rt, db, hb, ao, al, pp, pm, ph].some(x => x === null)) return;
+      const events = numInt('c-sig-event-days', 1, 3650, 'Хранение событий');
+      const onlinePct = numInt('c-sig-online-pct', 1, 100, 'Минимум Online при восстановлении');
+      if ([iv, rt, db, hb, ao, al, pp, pm, ph, events, onlinePct].some(x => x === null)) return;
       s.signal_monitor = {
         enabled: !!document.getElementById('c-sig-enabled')?.checked,
         interval_min: iv,
@@ -737,6 +742,9 @@ async function cfgSave() {
         port_bad_pct: pp,
         port_min_online: pm,
         port_recover_hysteresis: ph,
+        event_retention_days: events,
+        recover_online_guard: !!document.getElementById('c-sig-guard')?.checked,
+        recover_online_pct: onlinePct,
       };
     }
   }
@@ -778,7 +786,7 @@ function fillDropdowns() {
       olts.map(o=>`<option value="${E(o.name)}" ${o.name===cur?'selected':''}>${E(o.name)} (${E(o.host)})</option>`).join('');
   });
   const opts = '<option value="">Все</option>'+olts.map(o=>`<option value="${E(o.name)}">${E(o.name)}</option>`).join('');
-  ['mf-src','mf-dst','sig-p-olt','sig-f-olt'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=opts;});
+  ['mf-src','mf-dst','sig-p-olt','sig-f-olt','sig-e-olt'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=opts;});
 }
 
 // ════════════════════════════════════
@@ -8276,6 +8284,8 @@ function _syncNotifyChecks() {
 
 const _sigMonState = {
   tab: 'ports',
+  eventPage: 1,
+  progress: {},
   page: 1,
   histDays: 30,
   histTarget: null,
@@ -8433,14 +8443,18 @@ function _sigNotifyEvent(d) {
   if (!prefs[key]) return;
   const title = d.event === 'recovered' ? '✅ Порт восстановлен' : '⚠️ Проблемный порт';
   const body = d.text || `${d.olt || ''} ${d.port || ''}`;
-  toast(`${title}: ${body.replace(/\n/g, ' · ')}`, d.event === 'recovered' ? 'ok' : 'warn', 6000);
+  const open = () => {
+    nav('signals', document.querySelector('.ni[onclick*="signals"]'));
+    document.getElementById('sig-e-form').reset();
+    gv2('sig-e-id', String(d.event_id || ''));
+    sigSubTab('events', document.getElementById('sig-tab-events'));
+  };
+  toast(`${title}: ${body.replace(/\n/g, ' · ')}`, d.event === 'recovered' ? 'ok' : 'warn',
+        6000, '', { onClick: open, title: 'Открыть событие' });
   if (_bnOk()) {
     _bn(title, body, {
       tag: `sig-${d.olt || ''}-${d.port || ''}-${d.direction || ''}`,
-      onclick: () => {
-        const ni = document.querySelector('.ni[onclick*="signals"]');
-        if (ni) { nav('signals', ni); sigMonLoad(); }
-      },
+      onclick: open,
     });
   }
 }
@@ -8453,7 +8467,8 @@ function sigSubTab(id, el) {
   if (el) el.classList.add('act');
   if (id === 'ports') sigMonPorts();
   else if (id === 'onus') sigMonOnus(_sigMonState.page);
-  else if (id === 'olts') sigMonRenderOlts();
+  else if (id === 'olts') { sigMonRenderOlts(); sigRefreshProgress(); }
+  else if (id === 'events') sigMonEvents();
 }
 
 let _sigTimer = null, _sigLoading = false, _sigDirty = false;
@@ -8512,11 +8527,73 @@ async function sigMonLoad() {
     sigMonRenderOlts();
     if (_sigMonState.tab === 'onus') await sigMonOnus(_sigMonState.page);
     else if (_sigMonState.tab === 'ports') await sigMonPorts();
+    else if (_sigMonState.tab === 'events') await sigMonEvents(_sigMonState.eventPage);
+    else if (_sigMonState.tab === 'olts') sigRefreshProgress();
   } catch (e) {
     toast('Ошибка загрузки сигналов: ' + e.message, 'err');
   } finally {
     _sigLoading = false;
     if (_sigDirty) { _sigDirty = false; _sigScheduleLoad(); }
+  }
+}
+
+let _sigEventRequest = 0;
+async function sigMonEvents(page = 1) {
+  const request = ++_sigEventRequest;
+  const tbody = document.getElementById('sig-events-tbody');
+  const count = document.getElementById('sig-e-count');
+  _sigMonState.eventPage = page;
+  const params = new URLSearchParams({page: String(page)});
+  for (const key of ['olt','port','direction','status','sort','id']) {
+    const value = gv('sig-e-' + key).trim();
+    if (value) params.set(key === 'id' ? 'event_id' : key, value);
+  }
+  for (const key of ['from','to']) {
+    const value = gv('sig-e-' + key);
+    if (value) {
+      const time = new Date(value + (key === 'from' ? 'T00:00:00' : 'T23:59:59'));
+      params.set(key + '_ts', String(Math.floor(time.getTime() / 1000)));
+    }
+  }
+  count.textContent = 'Загрузка…';
+  try {
+    const data = await api('GET', '/signals/events?' + params);
+    if (request !== _sigEventRequest) return;
+    const pages = Math.ceil(data.total / data.per_page);
+    if (page > 1 && page > pages) return sigMonEvents(pages || 1);
+    count.textContent = `Событий · ${data.total}`;
+    renderPag('sig-events-pag', page, pages, sigMonEvents);
+    const expanded = new Set(Array.from(tbody.querySelectorAll('tr[data-event]:not(.h)'), el => el.dataset.event));
+    tbody.innerHTML = data.items.map(r => {
+      const id = Number(r.id);
+      const status = r.status === 'recovered' ? '<span class="badge bok2">Восстановлено</span>' :
+        r.status === 'insufficient' ? '<span class="badge" style="color:var(--warn)">Недостаточно данных</span>' :
+        '<span class="badge berr2">Проблема</span>';
+      const start = r.imported ? 'Последний снимок до обновления' : 'При открытии';
+      const limits = r.imported ? 'Исходные пороги неизвестны' :
+        `Пороги при открытии · ${E(r.threshold_db)} дБ и ${E(r.threshold_pct)}% Online`;
+      const show = expanded.has(String(id)) || params.has('event_id');
+      return `<tr>
+        <td><button class="btn bg bsm" onclick="document.getElementById('sig-event-${id}').classList.toggle('h')" title="Подробности события">№${id} ▾</button></td>
+        <td>${E(r.olt)}<br><span class="mono">${E(r.port)}</span></td>
+        <td>${E(r.direction.toUpperCase())} Rx</td><td>${status}</td>
+        <td>${_sigFmtTs(r.started_at)}</td><td>${_sigFmtTs(r.recovered_at)}</td>
+        <td>${_sigDuration(r.duration_sec)}</td><td>${Number(r.peak_pct).toFixed(1)}%</td>
+        <td style="white-space:nowrap">
+          <button class="btn bg bsm" onclick="sigOpenPortOnus('${EA(r.olt)}','${EA(r.port)}')">ONU</button>
+          <button class="btn bg bsm" onclick="sigOpenDiag('${EA(r.olt)}','${EA(r.port)}',true)">Диагностика</button>
+        </td></tr>
+        <tr id="sig-event-${id}" data-event="${id}" class="${show ? '' : 'h'}"><td colspan="9">
+          ${start} · выше порога ${E(r.start_bad)} из ${E(r.start_online)} Online (${Number(r.start_pct).toFixed(1)}%). ${limits}<br>
+          ${_sigFmtTs(r.updated_at)} · выше порога ${E(r.last_bad)} из ${E(r.last_online)} Online
+          (${Number(r.last_pct).toFixed(1)}%) · измерено ${E(r.last_measured ?? '—')} из ${E(r.last_online)}
+        </td></tr>`;
+    }).join('') || '<tr><td colspan="9">Событий по заданным фильтрам нет</td></tr>';
+  } catch (e) {
+    if (request !== _sigEventRequest) return;
+    count.textContent = '';
+    tbody.innerHTML = `<tr><td colspan="9">${E(e.message)}</td></tr>`;
+    renderPag('sig-events-pag', 1, 0, sigMonEvents);
   }
 }
 
@@ -8609,19 +8686,29 @@ function sigMonRenderPorts() {
     return;
   }
   tbody.innerHTML = ports.map(p => {
-    const onuProb = !!Number(p.onu_problem);
-    const oltProb = !!Number(p.olt_problem);
     const tags = [];
-    if (onuProb) tags.push('<span class="badge berr2">ONU Rx</span>');
-    if (oltProb) tags.push('<span class="badge berr2">OLT Rx</span>');
+    function counts(dir) {
+      const bad = Number(p[`bad_${dir}_count`]);
+      const measured = p[`${dir}_measured`];
+      const problem = Number(p[`${dir}_problem`]);
+      const missing = Number(p[`${dir}_insufficient`]);
+      const label = dir.toUpperCase() + ' Rx';
+      if (missing) tags.push(`<span class="badge" style="color:var(--warn)">${label} · Недостаточно данных</span>`);
+      else if (problem) tags.push(`<span class="badge berr2">${label}</span>`);
+      const pct = p.online_count ? Number(p[`bad_${dir}_pct`] || 0).toFixed(1) + '% Online' : '—';
+      const measuredPct = measured ? (100 * bad / measured).toFixed(1) + '%' : '—';
+      return `<td><span style="${problem && !missing ? 'color:var(--err);font-weight:600' : ''}">
+        ${bad} (${pct})</span>
+        <div style="font-size:11px;color:var(--txt3)">Замеры ${E(measured ?? '—')}/${E(p.online_count)} · выше порога ${measuredPct}</div></td>`;
+    }
+    const cells = counts('onu') + counts('olt');
     if (!tags.length) tags.push('<span class="badge bok2">OK</span>');
     const since = _sigPortSince(p);
     return `<tr>
       <td>${E(p.olt)}</td>
       <td class="mono">${E(p.port)}</td>
       <td>${E(p.online_count)} / ${E(p.total_count)}</td>
-      <td style="${onuProb ? 'color:var(--err);font-weight:600' : ''}">${E(p.bad_onu_count)} (${Number(p.bad_onu_pct || 0).toFixed(1)}%)</td>
-      <td style="${oltProb ? 'color:var(--err);font-weight:600' : ''}">${E(p.bad_olt_count)} (${Number(p.bad_olt_pct || 0).toFixed(1)}%)</td>
+      ${cells}
       <td><div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">${tags.join('')}</div></td>
       <td class="mono" style="font-size:10.5px">${since ? _sigFmtTs(since) : '—'}</td>
       <td style="white-space:nowrap">
@@ -8633,6 +8720,11 @@ function sigMonRenderPorts() {
 }
 
 function sigOpenPortOnus(olt, port) {
+  // A port opened from the journal may have no Online ONUs left.
+  if (_sigMonState.tab === 'events') {
+    sigMonResetFilters(false);
+    document.getElementById('sig-f-online').checked = false;
+  }
   gv2('sig-f-olt', olt);
   gv2('sig-f-port', port);
   const prob = document.getElementById('sig-f-prob');
@@ -8668,7 +8760,7 @@ function sigOnuSortSelectChanged() {
   sigMonOnus(1);
 }
 
-function sigMonResetFilters() {
+function sigMonResetFilters(reload = true) {
   gv2('sig-f-olt', '');
   gv2('sig-f-port', '');
   gv2('sig-f-q', '');
@@ -8681,7 +8773,7 @@ function sigMonResetFilters() {
   _sigMonState.onuSort = { col: 'dn', dir: -1 };
   const on = document.getElementById('sig-f-online'); if (on) on.checked = true;
   const pr = document.getElementById('sig-f-prob'); if (pr) pr.checked = false;
-  sigMonOnus(1);
+  if (reload) sigMonOnus(1);
 }
 
 async function sigMonOnus(page = 1) {
@@ -8764,14 +8856,66 @@ function sigSortOlts(col) {
   sigMonRenderOlts();
 }
 
+let _sigProgressTimer = null, _sigProgressBusy = false;
+function _sigProgressVisible() {
+  return _sigMonState.tab === 'olts' && !document.hidden &&
+    document.getElementById('p-signals')?.classList.contains('act');
+}
+
+async function sigRefreshProgress() {
+  if (!_sigProgressVisible() || _sigProgressBusy) return;
+  clearTimeout(_sigProgressTimer);
+  _sigProgressBusy = true;
+  const error = document.getElementById('sig-progress-error');
+  let delay = 10000;
+  try {
+    const data = await api('GET', '/signals/status');
+    _sigMonState.progress = data.progress || {};
+    if (data.poll_in_progress) delay = 3000;
+    error.textContent = '';
+  } catch (e) {
+    _sigMonState.progress = {};
+    error.textContent = 'Ход опроса недоступен. ' + e.message;
+  } finally {
+    _sigProgressBusy = false;
+    if (_sigProgressVisible()) {
+      sigMonRenderOlts();
+      _sigProgressTimer = setTimeout(sigRefreshProgress, delay);
+    }
+  }
+}
+
+document.addEventListener('visibilitychange', sigRefreshProgress);
+
+function _sigDuration(seconds) {
+  const n = Math.max(0, Math.floor(seconds || 0));
+  return [Math.floor(n / 86400) + ' д', Math.floor(n / 3600) % 24 + ' ч',
+          Math.floor(n / 60) % 60 + ' мин', n % 60 + ' с'].filter(x => !x.startsWith('0 ')).join(' ') || '0 с';
+}
+
+function _sigProgressText(row) {
+  if (!row) return '—';
+  if (row.state === 'queued') return 'В очереди';
+  const stage = row.state === 'done' ? 'Готово' :
+    (row.state === 'error' ? 'Ошибка · ' : '') + E(row.stage);
+  const count = row.total != null ? `${Number(row.processed)}/${Number(row.total)} ONU` :
+    (row.processed && row.state !== 'done' ? `${Number(row.processed)} строк` : '');
+  return [stage, count, _sigDuration(row.elapsed_sec)].filter(Boolean).join(' · ');
+}
+
 function sigMonRenderOlts() {
   const tbody = document.getElementById('sig-olts-tbody');
   if (!tbody) return;
   const st = _sigMonState.oltSort;
   _sigUpdateSortIndicators('data-sig-lsort', st.col, st.dir);
   const rows = (_sigMonState.summary?.olts || []).slice();
+  const progress = new Map(Object.entries(_sigMonState.progress));
+  const known = new Set(rows.map(r => r.olt));
+  for (const olt of progress.keys()) {
+    if (!known.has(olt)) rows.push({olt, host:'—', online_onus:'—', total_onus:'—'});
+  }
   if (!rows.length) {
-    tbody.innerHTML = `<tr><td colspan="9" style="color:var(--txt3);text-align:center;padding:12px">Опросы ещё не выполнялись</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="10" style="color:var(--txt3);text-align:center;padding:12px">Опросы ещё не выполнялись</td></tr>`;
     return;
   }
   const dir = st.dir;
@@ -8794,6 +8938,7 @@ function sigMonRenderOlts() {
   tbody.innerHTML = rows.map(r => `<tr>
     <td>${E(r.olt)}</td>
     <td class="mono">${E(r.host)}</td>
+    <td>${_sigProgressText(progress.get(r.olt))}</td>
     <td class="mono" style="font-size:10.5px">${_sigFmtTs(r.last_poll_at)}</td>
     <td class="mono" style="font-size:10.5px">${_sigFmtTs(r.last_ok_at)}</td>
     <td class="mono" style="font-size:10.5px">${_sigFmtTs(r.next_poll_at)}</td>
@@ -8808,6 +8953,7 @@ async function sigPollNow(olt = null) {
   try {
     const body = olt ? { olt } : {};
     const d = await POST('/signals/poll', body);
+    if (_sigProgressVisible()) setTimeout(sigRefreshProgress, 500);
     if (d.started) {
       toast(olt ? `Опрос ${olt} запущен` : 'Фоновый опрос всех ZTE OLT запущен', 'ok', 4000);
     } else {

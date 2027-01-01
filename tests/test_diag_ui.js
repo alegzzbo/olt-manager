@@ -777,7 +777,7 @@ test('signal chart reduces dense samples and loads the original table in pages',
   assert.equal(points.length, 8760);
 });
 
-test('signal updates coalesce and OLT tab only reloads summary', async () => {
+test('signal updates coalesce and OLT progress stops when hidden', async () => {
   const {context: ui, element} = diagnostics();
   element('p-signals').classList.contains = () => true;
   element('sig-f-bad').querySelector = () => null;
@@ -791,5 +791,57 @@ test('signal updates coalesce and OLT tab only reloads summary', async () => {
   assert.equal(timers.size, 1);
   [...timers.values()][0]();
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(paths, ['/signals/summary']);
+  assert.deepEqual(paths, ['/signals/summary', '/signals/status']);
+  ui.document.hidden = true;
+  await ui.sigRefreshProgress();
+  assert.equal(paths.length, 2);
+  ui.document.hidden = false;
+  ui.api = async () => ({progress:{OLT1:{state:'running', stage:'OMCI Rx/Tx', processed:16, total:1000, elapsed_sec:123}}});
+  await ui.sigRefreshProgress();
+  assert.match(element('sig-olts-tbody').innerHTML, /OMCI Rx\/Tx · 16\/1000 ONU · 2 мин 3 с/);
+});
+
+test('signal notification links to one expanded event, with both port actions', async () => {
+  const {context: ui, element} = diagnostics();
+  ui.URLSearchParams = URLSearchParams;
+  ui._sigNotifyPrefs = () => ({onu_recovered:true});
+  ui._bnOk = () => true;
+  element('sig-e-form').reset = () => {};
+  element('sig-events-tbody').querySelectorAll = () => [];
+  let click, browser, path;
+  ui.toast = (...args) => { click = args[4].onClick; };
+  ui._bn = (_, __, opts) => { browser = opts.onclick; };
+  ui.api = async (_, p) => {
+    path = p;
+    return {total:1,per_page:50,items:[{id:17,olt:'A',port:'gpon-olt_1/1/1',direction:'onu',status:'recovered',
+      start_pct:33,peak_pct:50,last_pct:0,started_at:100,recovered_at:160,duration_sec:60}]};
+  };
+  ui._sigNotifyEvent({event_id:17,direction:'onu',event:'recovered'});
+  assert.equal(browser, click);
+  click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(path, /event_id=17/);
+  const html = element('sig-events-tbody').innerHTML;
+  assert.match(html, /Восстановлено/);
+  assert.match(html, /data-event="17" class=""/);
+  assert.match(html, /sigOpenDiag/);
+  assert.match(html, /sigOpenPortOnus/);
+  element('sig-f-q').value = 'other modem';
+  element('sig-f-online').checked = true;
+  ui.sigMonOnus = () => {};
+  ui.sigOpenPortOnus('A', 'gpon-olt_1/1/1');
+  assert.equal(element('sig-f-port').value, 'gpon-olt_1/1/1');
+  assert.equal(element('sig-f-q').value, '');
+  assert.equal(element('sig-f-online').checked, false);
+});
+
+test('insufficient fresh measurements keep a yellow unresolved direction', () => {
+  const {context: ui, element} = diagnostics();
+  vm.runInContext("_sigMonState.ports = [{olt:'A',port:'gpon-olt_1/1/1',onu_problem:1,onu_insufficient:1,online_count:8,onu_measured:4,bad_onu_count:1,bad_onu_pct:12.5}]", ui);
+  ui.sigMonRenderPorts();
+  const html = element('sig-ports-tbody').innerHTML;
+  assert.match(html, /ONU Rx · Недостаточно данных/);
+  assert.match(html, /Замеры 4\/8 · выше порога 25.0%/);
+  assert.match(html, /12.5% Online/);
+  assert.doesNotMatch(html, /berr2|bok2/);
 });

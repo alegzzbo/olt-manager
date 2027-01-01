@@ -376,7 +376,10 @@ class SignalCollectorTests(unittest.TestCase):
         with patch("snmp._profile", new=AsyncMock(side_effect=profiles)), \
              patch("snmp.forget_platform") as forget_m, \
              patch("snmp._session", side_effect=lambda *a, **k: sess600):
-            snap6 = asyncio.run(sm.collect_olt_signals_async("192.0.2.10", "pub", "zte"))
+            progress = Mock()
+            snap6 = asyncio.run(sm.collect_olt_signals_async("192.0.2.10", "pub", "zte", progress=progress))
+        progress.assert_any_call("Rx ONU", 1, None, True)
+        progress.assert_any_call("Tx ONU", 1, None, True)
         forget_m.assert_called_once_with("192.0.2.10")
         self.assertEqual(snap6["family"], "c600")
         self.assertEqual(snap6["online_onus"], 1)
@@ -806,17 +809,132 @@ class SignalReviewTests(unittest.TestCase):
         import snmp
         session = AsyncMock()
         session.__aenter__.return_value = session
-        session.get_many.side_effect = TimeoutError
-        with patch("snmp._session", return_value=session), self.assertRaises(RuntimeError):
-            asyncio.run(sm._c300_get_many_onu_power(
-                "192.0.2.1", "test", snmp._ZTE_PROFILES["c300"],
-                [(str(i), 1, 1, 1, i) for i in range(1, 65)]))
-        self.assertEqual(session.get_many.await_count, 3)
+        profile = snmp._ZTE_PROFILES["c300"]
+        items = [(str(i), 1, 1, 1, i) for i in range(1, 17)]
+        session.get_many.side_effect = [TimeoutError] * 3 + [{}] * 6
+        with patch("snmp._session", return_value=session):
+            asyncio.run(sm._c300_get_many_onu_power("192.0.2.1", "test", profile, items))
+            self.assertEqual([len(c.args[0]) for c in session.get_many.await_args_list],
+                             [32, 8, 2, 2, 2, 2, 8, 8, 8])
+            session.get_many.side_effect = TimeoutError
+            with self.assertRaisesRegex(RuntimeError, "нет ответов"):
+                asyncio.run(sm._c300_get_many_onu_power("192.0.2.1", "test", profile, items[:1]))
+
         async def stall(*args, **kwargs):
+            kwargs["progress"]("OMCI", 16, 200, True)
             await asyncio.Event().wait()
-        with (patch.object(sm, "_OLT_POLL_TIMEOUT", 0.01),
-              patch.object(sm, "collect_olt_signals_async", stall), self.assertRaises(TimeoutError)):
-            sm.SignalMonitorWorker()._run_collector(self.target)
+
+        for limit, error in (("_OLT_POLL_TIMEOUT", "лимит опроса"), ("_IDLE_TIMEOUT", "нет прогресса")):
+            with (patch.object(sm, limit, 0.01), patch.object(sm, "collect_olt_signals_async", stall),
+                  self.assertRaisesRegex(TimeoutError, error)):
+                sm.SignalMonitorWorker()._run_collector(self.target)
+
+    def test_slow_omci_with_progress_can_exceed_five_minutes(self):
+        import snmp
+        profile = snmp._ZTE_PROFILES["c300"]
+        clock = [time.monotonic()]
+        worker = sm.SignalMonitorWorker()
+        worker._progress["A"] = dict(state="running", start=clock[0])
+        samples = []
+
+        async def walk(base):
+            if base == profile["phase"]:
+                for port in range(32):
+                    index = profile["encode"](1, 1 + port // 16, 1 + port % 16)
+                    for onu in range(1, 126):
+                        yield f"{base}.{index}.{onu}", 3
+
+        async def read(oids):
+            samples.append(worker.status()["progress"]["A"])
+            clock[0] += 2
+            await asyncio.sleep(0)
+            return {oid: 65535 for oid in oids}
+
+        session = AsyncMock()
+        session.__aenter__.return_value = session
+        session.getbulk = walk
+        session.get_many.side_effect = read
+        with (patch("snmp._profile", AsyncMock(return_value=profile)), patch("snmp._session", return_value=session),
+              patch("time.monotonic", side_effect=lambda: clock[0])):
+            result = worker._run_collector(self.target)
+        self.assertEqual((len(samples), result["online_onus"], result["duration_ms"]), (250, 4000, 500000))
+        self.assertEqual((samples[-1]["processed"], samples[-1]["total"]), (3984, 4000))
+        self.assertEqual(worker.status()["progress"]["A"]["processed"], 4000)
+
+    def test_live_status_is_owner_only(self):
+        from olt_rpc.adapter import OltRpcUnavailable
+        with (patch.dict(os.environ, {"OLT_RPC_TOKEN": "x" * 32}),
+              patch("routes.signals.olt_rpc_route_enabled", return_value=True),
+              patch("olt_rpc.adapter.OltReadOnlyRpcAdapter.signals_status", return_value={"done": 5}) as rpc,
+              patch.object(sm.signal_monitor, "status") as local):
+            self.assertEqual(self.get("signals/status"), {"done": 5})
+            rpc.side_effect = OltRpcUnavailable("private")
+            self.assertEqual(self.client.get("/api/signals/status").status_code, 503)
+            self.get("signals/summary")
+            local.assert_not_called()
+
+    def test_event_lifecycle_coverage_and_filters(self):
+        def sample(ts, dn, up=20):
+            rows = [dict(self.onu(sn=f"SN{i}", dn=v), onu_iface=f"gpon-onu_1/1/1:{i}", up_atten=up)
+                    for i, v in enumerate(dn, 1)]
+            return self.ingest(ts, *rows)["transitions"]
+
+        first = sample(100, [35, 35, 20, 20], 34)
+        self.assertEqual(len(first), 2)
+        event_id = next(e["event_id"] for e in first if e["direction"] == "onu")
+        self.assertEqual(self.ingest(110, self.onu(online=False))["transitions"], [])
+        self.assertEqual(self.get("signals/events?status=insufficient")["total"], 2)
+        self.assertEqual(sample(120, [35, 35, 35, 20], 34), [])
+        second = sample(130, [20, 20, 20, None])
+        self.assertEqual([t["direction"] for t in second], ["olt"])
+        port = self.get("signals/ports")["ports"][0]
+        self.assertEqual((port["onu_measured"], port["olt_measured"]), (3, 4))
+        self.assertEqual((port["onu_problem"], port["onu_insufficient"], port["onu_problem_since"]), (1, 1, 100))
+        self.assertEqual(sample(140, [20] * 4 + [None])[0]["event_id"], event_id)
+        event = self.get(f"signals/events?event_id={event_id}")["items"][0]
+        self.assertEqual((event["start_pct"], event["peak_pct"], event["last_pct"]), (50, 75, 0))
+        self.assertEqual((event["duration_sec"], event["recovered_at"], event["status"]), (40, 140, "recovered"))
+        self.assertNotEqual(sample(150, [34])[0]["event_id"], event_id)
+        history = self.get("signals/events?olt=A&port=1/1/1&direction=onu&from_ts=139&to_ts=145")
+        self.assertEqual([e["id"] for e in history["items"]], [event_id])
+        self.assertEqual(self.get("signals/events?per_page=1&page=2&sort=duration")["items"][0]["id"], event_id)
+        self.assertEqual(self.client.get("/api/signals/events?sort=bad").status_code, 400)
+        sm.prune_events(1, now_ts=86400 + 145)
+        self.assertEqual(self.get("signals/events")["total"], 1)
+
+    def test_failed_snapshot_rolls_back_recovery(self):
+        self.ingest(100, self.onu())
+        write = db_mod.executemany
+
+        def fail_port_save(conn, sql, rows):
+            if "INSERT INTO signal_port_state" in sql:
+                raise RuntimeError("port insert")
+            return write(conn, sql, rows)
+
+        with patch("db.executemany", fail_port_save), self.assertRaisesRegex(RuntimeError, "port insert"):
+            self.ingest(200, self.onu(dn=20))
+        self.assertEqual(self.get("signals/events")["items"][0]["status"], "active")
+        self.assertEqual(self.get("signals/ports")["ports"][0]["updated_at"], 100)
+        self.assertEqual(self.get("signals/onus")["items"][0]["dn_atten"], 33)
+
+    def test_online_guard_and_import(self):
+        self.assertFalse(self.cfg["recover_online_guard"])
+        self.cfg["recover_online_guard"] = True
+        rows = [dict(self.onu(sn=f"S{i}"), onu_iface=f"gpon-onu_1/1/1:{i}") for i in range(1, 11)]
+        self.ingest(100, *rows)
+        self.ingest(105, *rows)
+        with db_mod.db_conn() as conn:
+            db_mod.execute(conn, "DELETE FROM signal_port_events")
+        sm.ensure_signal_tables()
+        sm.ensure_signal_tables()
+        imported = self.get("signals/events")
+        self.assertEqual(imported["total"], 1)
+        event = imported["items"][0]
+        self.assertEqual((event["started_at"], event["imported"], event["threshold_db"]), (100, 1, None))
+        good = [dict(r, dn_atten=20) for r in rows]
+        self.assertEqual(self.ingest(110, *good[:6])["transitions"], [])
+        self.assertEqual(self.get("signals/events")["items"][0]["status"], "insufficient")
+        self.assertEqual(self.ingest(120, *good[:7])["transitions"][0]["event"], "recovered")
 
     def test_port_and_large_address_search(self):
         self.ingest(100, self.onu(), self.onu(10, "SN2"), self.onu(16, "SN3"))

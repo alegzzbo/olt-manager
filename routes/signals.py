@@ -15,6 +15,7 @@ from olt_service.signal_monitor import (
     _eligible_olts,
     normalize_signal_monitor_settings,
     prune_signal_history,
+    prune_events,
     signal_monitor,
 )
 
@@ -85,6 +86,73 @@ def _norm_port_filter(raw: str) -> str:
         return ""
     s = s.replace("gpon_olt-", "gpon-olt_").replace("gpon_onu-", "gpon-onu_")
     return s
+
+
+@signals_bp.get("/api/signals/status")
+@login_required
+def signals_status():
+    if olt_rpc_route_enabled("OLT_RPC_ROUTING"):
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter, OltRpcUnavailable
+        try:
+            return jsonify(OltReadOnlyRpcAdapter(timeout=10.0).signals_status())
+        except OltRpcUnavailable:
+            return jsonify({"error": "Нет связи со службой мониторинга сигналов"}), 503
+    return jsonify(signal_monitor.status())
+
+
+@signals_bp.get("/api/signals/events")
+@login_required
+def signals_events():
+    args = request.args
+    page = _parse_int(args.get("page"), 1, 1, 10000000)
+    per_page = _parse_int(args.get("per_page"), 50, 1, 200)
+    now = int(time.time())
+    where, params = [], []
+    for key, choices in (("direction", ("onu", "olt")), ("status", ("active", "insufficient", "recovered"))):
+        value = args.get(key)
+        if value:
+            if value not in choices:
+                return jsonify({"error": f"Недопустимый фильтр {key}"}), 400
+            where.append(f"{key}=?")
+            params.append(value)
+    if args.get("olt"):
+        where.append("olt=?")
+        params.append(args["olt"].strip())
+    if args.get("port"):
+        port = _norm_port_filter(args["port"])
+        if re.fullmatch(r"\d+/\d+/\d+", port):
+            port = "gpon-olt_" + port
+        where.append("port=?")
+        params.append(port)
+    # Include any episode overlapping the requested time range, even if it opened earlier.
+    for key, clause in (("event_id", "id=?"), ("from_ts", "(recovered_at IS NULL OR recovered_at>=?)"),
+                        ("to_ts", "started_at<=?")):
+        if args.get(key):
+            try:
+                value = int(args[key])
+                if not 0 <= value < 2**63:
+                    raise ValueError
+            except ValueError:
+                return jsonify({"error": f"Недопустимое значение {key}"}), 400
+            where.append(clause)
+            params.append(value)
+    if args.get("from_ts") and args.get("to_ts") and int(args["from_ts"]) > int(args["to_ts"]):
+        return jsonify({"error": "Дата начала позже даты окончания"}), 400
+    order = {"start": "started_at", "end": "recovered_at", "duration": "duration_sec",
+             "peak": "peak_pct"}.get(args.get("sort", "start"))
+    if not order:
+        return jsonify({"error": "Недопустимая сортировка"}), 400
+    direction = "ASC" if args.get("order") == "asc" else "DESC"
+    ws = " WHERE " + " AND ".join(where) if where else ""
+    with db_conn() as db:
+        count = fetchone(db, "SELECT COUNT(*) AS n FROM signal_port_events" + ws, params)["n"]
+        items = fetchall(db, f"""SELECT id, olt, port, direction, status, started_at, recovered_at,
+            updated_at, COALESCE(recovered_at, ?) - started_at AS duration_sec,
+            start_online, start_bad, start_pct, peak_pct, last_online, last_bad, last_pct,
+            last_measured, threshold_db, threshold_pct, imported
+            FROM signal_port_events {ws} ORDER BY {order} {direction}, id {direction} LIMIT ? OFFSET ?""",
+            [now, *params, per_page, (page - 1) * per_page])
+    return jsonify(items=items, total=count, page=page, per_page=per_page)
 
 
 @signals_bp.get("/api/signals/summary")
@@ -162,9 +230,9 @@ def signals_ports():
         else:
             where.append("(onu_problem = 1 OR olt_problem = 1)")
     elif direction == "onu":
-        where.append("bad_onu_count > 0")
+        where.append("(bad_onu_count > 0 OR onu_problem=1 OR onu_insufficient=1)")
     elif direction == "olt":
-        where.append("bad_olt_count > 0")
+        where.append("(bad_olt_count > 0 OR olt_problem=1 OR olt_insufficient=1)")
     if q:
         like = f"%{q}%"
         where.append("(olt LIKE ? OR port LIKE ?)")
@@ -174,6 +242,7 @@ def signals_ports():
     sql = (
         f"SELECT olt, port, online_count, total_count, bad_onu_count, bad_olt_count, "
         f"bad_onu_pct, bad_olt_pct, onu_problem, olt_problem, "
+        f"onu_measured, olt_measured, onu_insufficient, olt_insufficient, "
         f"onu_problem_since, olt_problem_since, updated_at "
         f"FROM signal_port_state {ws} "
         f"ORDER BY (CASE WHEN onu_problem=1 OR olt_problem=1 THEN 0 ELSE 1 END) ASC, "
@@ -554,4 +623,6 @@ def signals_prune():
             return jsonify({"error": "retention_days — укажите целое число от 1 до 365"}), 400
         days = val
     res = prune_signal_history(days)
+    cfg = normalize_signal_monitor_settings(load_settings().get("signal_monitor"))
+    prune_events(cfg["event_retention_days"])
     return jsonify({"ok": True, **res})

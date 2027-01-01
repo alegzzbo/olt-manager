@@ -12,12 +12,17 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Callable
 
+from olt_service.signal_events import ensure_event_schema, prune_events, record_direction
+
 log = logging.getLogger(__name__)
 
 SIGNAL_MONITOR_DEFAULTS: dict[str, Any] = {
     "enabled": False,
     "interval_min": 120,
     "retention_days": 30,
+    "event_retention_days": 90,
+    "recover_online_guard": False,
+    "recover_online_pct": 70,
     "deadband_db": 0.5,
     "heartbeat_hours": 24,
     "atten_onu_threshold": 28.0,
@@ -37,10 +42,13 @@ SIGNAL_THRESHOLD_KEYS = frozenset({
     "port_bad_pct",
     "port_min_online",
     "port_recover_hysteresis",
+    "recover_online_guard",
+    "recover_online_pct",
 })
 
 _BOOL_KEYS = frozenset({
     "enabled",
+    "recover_online_guard",
     "notify_onu_problem",
     "notify_onu_recovered",
     "notify_olt_problem",
@@ -49,6 +57,8 @@ _BOOL_KEYS = frozenset({
 _INT_RANGES: dict[str, tuple[int, int]] = {
     "interval_min": (60, 1440),
     "retention_days": (1, 365),
+    "event_retention_days": (1, 3650),
+    "recover_online_pct": (1, 100),
     "heartbeat_hours": (1, 168),
     "port_bad_pct": (1, 100),
     "port_min_online": (1, 128),
@@ -65,8 +75,8 @@ _MAX_WORKERS = 2
 _PRUNE_INTERVAL_SEC = 86400
 _POLL_RETRY_BACKOFF_SEC = 900
 _GET_MANY_BATCH_ONUS = 16
-_OLT_POLL_TIMEOUT = 300.0
-_MAX_POWER_TIMEOUTS = 3
+_OLT_POLL_TIMEOUT = 1800.0
+_IDLE_TIMEOUT = 120.0
 _TICK_INTERVAL_SEC = 30.0
 _ZTE_VENDORS = frozenset({"zte", "zte_c620"})
 
@@ -415,12 +425,15 @@ def ensure_signal_tables_on_conn(conn, backend: str, now_ts: int | None = None) 
             if not cur.fetchall():
                 cur.execute("CREATE INDEX idx_sighist_sn_ts ON signal_history(sn_id, ts)")
             ensure_mariadb_partitions(conn, now_ts=now_ts)
+            ensure_event_schema(conn, backend)
     else:
         conn.executescript(_SIGNAL_SCHEMA_SQLITE)
         columns = {r[1] for r in conn.execute("PRAGMA table_info(signal_onu_current)")}
         for name in _MEASURED_AT:
             if name not in columns:
                 conn.execute(f"ALTER TABLE signal_onu_current ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+
+        ensure_event_schema(conn, backend)
 
 
 def ensure_signal_tables() -> None:
@@ -570,21 +583,27 @@ def _parse_olt_tx_map(raw_map: dict, fam: str) -> dict[str, float]:
     return out
 
 
-async def _snmp_walk(host: str, community: str, base: str, timeout: float = 30.0) -> dict[str, Any]:
+async def _snmp_walk(host: str, community: str, base: str, timeout: float = 30.0, *,
+                     progress=None, stage="SNMP") -> dict[str, Any]:
     from snmp import _session
     out: dict[str, Any] = {}
     pref = base + "."
+    if progress:
+        progress(stage, 0, None, False)
     async with _session(host, community, timeout=timeout) as sess:
         async for oid, val in sess.getbulk(base):
             oid_s = str(oid).lstrip(".")
             if not oid_s.startswith(pref):
                 break
-            out[oid_s[len(pref):]] = val
+            suffix = oid_s[len(pref):]
+            if progress and suffix not in out:
+                progress(stage, len(out) + 1, None, True)
+            out[suffix] = val
     return out
 
 
 class _PowerUnavailable(RuntimeError):
-    """Stop splitting failed batches when the OLT stops responding."""
+    """No power request received a response, even after splitting the batches."""
 
 
 async def _c300_get_many_onu_power(
@@ -592,7 +611,8 @@ async def _c300_get_many_onu_power(
     community: str,
     profile: dict,
     online_items: list[tuple[str, int, int, int, int]],
-    timeout: float = 20.0,
+    timeout: float = 30.0,
+    *, progress=None,
 ) -> tuple[dict[str, float | None], dict[str, float | None]]:
     """Fetch (onu_rx, onu_tx) via paired get_many ONLY for online ONUs on C300/C320."""
     from snmp import _session, _zte_onu_rx_dbm
@@ -606,7 +626,10 @@ async def _c300_get_many_onu_power(
     tx_base = profile["onu_tx"]
     enc = profile["encode"]
 
-    consecutive_timeouts = 0
+    done = 0
+    stage = "OMCI Rx/Tx"
+    if progress:
+        progress(stage, 0, len(online_items), False)
 
     async def _fetch_chunk(sess, chunk: list[tuple[str, int, int, int, int]]) -> None:
         oids: list[str] = []
@@ -619,15 +642,12 @@ async def _c300_get_many_onu_power(
             oids.append(oid_tx)
             mapping[oid_rx] = (idx, "rx")
             mapping[oid_tx] = (idx, "tx")
-        nonlocal consecutive_timeouts
-        try:
+        nonlocal done
+        async with asyncio.timeout(timeout):
             res = await sess.get_many(oids)
-        except TimeoutError:
-            consecutive_timeouts += 1
-            if consecutive_timeouts >= _MAX_POWER_TIMEOUTS:
-                raise _PowerUnavailable("SNMP: повторные тайм-ауты чтения мощности ONU")
-            raise
-        consecutive_timeouts = 0
+        done += len(chunk)
+        if progress:
+            progress(stage, done, len(online_items), True)
         for oid, raw in (res or {}).items():
             target = mapping.get(str(oid).lstrip("."))
             if not target or raw is None:
@@ -647,24 +667,20 @@ async def _c300_get_many_onu_power(
             batch = online_items[i:i + _GET_MANY_BATCH_ONUS]
             try:
                 await _fetch_chunk(sess, batch)
-            except _PowerUnavailable:
-                raise
             except Exception as exc:
                 log.debug("signal_monitor get_many batch(%d) failed on %s: %r", len(batch), host, exc)
                 for j in range(0, len(batch), 4):
                     sub = batch[j:j + 4]
                     try:
                         await _fetch_chunk(sess, sub)
-                    except _PowerUnavailable:
-                        raise
                     except Exception:
                         for single in sub:
                             try:
                                 await _fetch_chunk(sess, [single])
-                            except _PowerUnavailable:
-                                raise
                             except Exception:
                                 continue
+    if not done:
+        raise _PowerUnavailable("SNMP: нет ответов на запросы мощности ONU")
     return onu_rx, onu_tx
 
 
@@ -674,6 +690,7 @@ async def collect_olt_signals_async(
     vendor: str = "zte",
     *,
     timeout: float = 30.0,
+    progress=None,
 ) -> dict[str, Any]:
     """Collect phase, SN, olt_tx, olt_rx, onu_rx, onu_tx via SNMP only (no Telnet)."""
     if (vendor or "zte").lower() not in _ZTE_VENDORS:
@@ -686,10 +703,14 @@ async def collect_olt_signals_async(
     t0 = time.monotonic()
     P = await _profile(host, community, timeout=min(timeout, 5.0))
     fam = P["family"]
+
+    async def walk(key, stage):
+        return await _snmp_walk(host, community, P[key], timeout=timeout, progress=progress, stage=stage)
+
     phase_raw: dict[str, Any] = {}
     phase_err: Exception | None = None
     try:
-        phase_raw = await _snmp_walk(host, community, P["phase"], timeout=timeout)
+        phase_raw = await walk("phase", "Состояния ONU")
     except TimeoutError as exc:
         phase_err = exc
 
@@ -698,13 +719,13 @@ async def collect_olt_signals_async(
         forget_platform(host)
         P = await _profile(host, community, timeout=min(timeout, 5.0))
         fam = P["family"]
-        phase_raw = await _snmp_walk(host, community, P["phase"], timeout=timeout)
+        phase_raw = await walk("phase", "Состояния ONU")
 
     if not phase_raw:
         raise ValueError("SNMP: пустая таблица phase после повторного опроса")
-    sn_raw = await _snmp_walk(host, community, P["sn_port"], timeout=timeout)
-    olt_tx_raw = await _snmp_walk(host, community, P["olt_tx"], timeout=timeout)
-    olt_rx_raw = await _snmp_walk(host, community, P["olt_rx"], timeout=timeout)
+    sn_raw = await walk("sn_port", "Серийные номера")
+    olt_tx_raw = await walk("olt_tx", "Tx OLT")
+    olt_rx_raw = await walk("olt_rx", "Rx OLT")
 
     working_val = 4 if fam == "c600" else 3
     all_idx: set[str] = set()
@@ -754,8 +775,8 @@ async def collect_olt_signals_async(
     onu_rx_map: dict[str, float | None] = {}
     onu_tx_map: dict[str, float | None] = {}
     if fam == "c600":
-        onu_rx_raw = await _snmp_walk(host, community, P["onu_rx"], timeout=timeout)
-        onu_tx_raw = await _snmp_walk(host, community, P["onu_tx"], timeout=timeout)
+        onu_rx_raw = await walk("onu_rx", "Rx ONU")
+        onu_tx_raw = await walk("onu_tx", "Tx ONU")
         for k, v in onu_rx_raw.items():
             idx = _decode_key2(k, fam)
             if idx:
@@ -772,7 +793,7 @@ async def collect_olt_signals_async(
                     pass
     else:
         onu_rx_map, onu_tx_map = await _c300_get_many_onu_power(
-            host, community, P, online_coords, timeout=max(15.0, min(timeout, 25.0))
+            host, community, P, online_coords, timeout=timeout, progress=progress
         )
 
     missing_power = [
@@ -780,6 +801,8 @@ async def collect_olt_signals_async(
         if onu_rx_map.get(c[0]) is None and onu_tx_map.get(c[0]) is None
     ]
     if 0 < len(missing_power) <= 32:
+        if progress:
+            progress("Перепроверка состояния ONU", None, None, False)
         try:
             enc = P["encode"]
             phase_base = P["phase"]
@@ -926,33 +949,6 @@ def _port_summary_counts(conn) -> dict[str, int]:
     }
 
 
-def _evaluate_direction(
-    *,
-    prev_problem: int,
-    prev_since: int,
-    online_count: int,
-    bad_count: int,
-    bad_pct: float,
-    min_online: int,
-    bad_pct_thr: int,
-    hysteresis: int,
-    now_ts: int,
-    unknown_count: int = 0,
-) -> tuple[int, int, str | None]:
-    """Return (new_problem, new_since, transition: 'problem'|'recovered'|None)."""
-    if prev_problem:
-        recover_thr = max(0.0, float(bad_pct_thr) - float(hysteresis))
-        # Do not signal recovery if missing measurements could keep the port above the threshold.
-        possible_bad = bad_count + unknown_count
-        possible_pct = round(possible_bad * 100.0 / online_count, 1) if online_count else 0
-        if online_count < min_online or possible_bad == 0 or possible_pct < recover_thr:
-            return 0, 0, "recovered"
-        return 1, prev_since or now_ts, None
-    if online_count >= min_online and bad_pct >= float(bad_pct_thr):
-        return 1, now_ts, "problem"
-    return 0, 0, None
-
-
 def _evaluate_olt_ports(
     conn,
     olt_name: str,
@@ -965,12 +961,10 @@ def _evaluate_olt_ports(
 
     onu_thr_x100 = int(round(float(cfg["atten_onu_threshold"]) * 100))
     olt_thr_x100 = int(round(float(cfg["atten_olt_threshold"]) * 100))
-    min_online = int(cfg["port_min_online"])
-    bad_pct_thr = int(cfg["port_bad_pct"])
-    hysteresis = int(cfg["port_recover_hysteresis"])
-
-    existing_rows = fetchall(conn, "SELECT * FROM signal_port_state WHERE olt=?", (olt_name,))
-    existing = {str(r["port"]): r for r in existing_rows}
+    existing = {r["port"] for r in fetchall(
+        conn, "SELECT port FROM signal_port_state WHERE olt=?", (olt_name,))}
+    opened = {(r["port"], r["direction"]): r for r in fetchall(
+        conn, "SELECT * FROM signal_port_events WHERE olt=? AND open_slot=1", (olt_name,))}
 
     # Missing DDM does not turn an old value into a new measurement.
     rows = fetchall(
@@ -986,100 +980,31 @@ def _evaluate_olt_ports(
     by_port = {r["port"]: {k: int(v) for k, v in r.items() if k != "port"} for r in rows}
 
     transitions: list[dict[str, Any]] = []
+    fields = ("olt", "port", "online_count", "total_count", "bad_onu_count", "bad_olt_count",
+              "bad_onu_pct", "bad_olt_pct", "onu_problem", "olt_problem", "onu_problem_since",
+              "olt_problem_since", "updated_at", "onu_measured", "olt_measured",
+              "onu_insufficient", "olt_insufficient")
+    upsert_port = f"INSERT INTO signal_port_state ({','.join(fields)}) VALUES ({','.join('?' * len(fields))}) "
     if backend == "mariadb":
-        upsert_port = (
-            "INSERT INTO signal_port_state "
-            "(olt, port, online_count, total_count, bad_onu_count, bad_olt_count, "
-            "bad_onu_pct, bad_olt_pct, onu_problem, olt_problem, "
-            "onu_problem_since, olt_problem_since, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON DUPLICATE KEY UPDATE "
-            "online_count=VALUES(online_count), total_count=VALUES(total_count), "
-            "bad_onu_count=VALUES(bad_onu_count), bad_olt_count=VALUES(bad_olt_count), "
-            "bad_onu_pct=VALUES(bad_onu_pct), bad_olt_pct=VALUES(bad_olt_pct), "
-            "onu_problem=VALUES(onu_problem), olt_problem=VALUES(olt_problem), "
-            "onu_problem_since=VALUES(onu_problem_since), "
-            "olt_problem_since=VALUES(olt_problem_since), updated_at=VALUES(updated_at)"
-        )
+        upsert_port += "ON DUPLICATE KEY UPDATE " + ",".join(f"{c}=VALUES({c})" for c in fields[2:])
     else:
-        upsert_port = (
-            "INSERT INTO signal_port_state "
-            "(olt, port, online_count, total_count, bad_onu_count, bad_olt_count, "
-            "bad_onu_pct, bad_olt_pct, onu_problem, olt_problem, "
-            "onu_problem_since, olt_problem_since, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) "
-            "ON CONFLICT(olt, port) DO UPDATE SET "
-            "online_count=excluded.online_count, total_count=excluded.total_count, "
-            "bad_onu_count=excluded.bad_onu_count, bad_olt_count=excluded.bad_olt_count, "
-            "bad_onu_pct=excluded.bad_onu_pct, bad_olt_pct=excluded.bad_olt_pct, "
-            "onu_problem=excluded.onu_problem, olt_problem=excluded.olt_problem, "
-            "onu_problem_since=excluded.onu_problem_since, "
-            "olt_problem_since=excluded.olt_problem_since, updated_at=excluded.updated_at"
-        )
+        upsert_port += "ON CONFLICT(olt,port) DO UPDATE SET " + ",".join(f"{c}=excluded.{c}" for c in fields[2:])
 
     port_rows = []
-    all_ports = sorted(set(by_port) | set(existing))
-    for port in all_ports:
-        st = by_port.get(port, {"total": 0, "online": 0, "bad_onu": 0, "bad_olt": 0})
-        prev = existing.get(port, {})
-        online_c = st["online"]
-        bad_onu_pct = round(st["bad_onu"] * 100.0 / online_c, 1) if online_c else 0.0
-        bad_olt_pct = round(st["bad_olt"] * 100.0 / online_c, 1) if online_c else 0.0
-
-        onu_prob, onu_since, onu_tr = _evaluate_direction(
-            prev_problem=int(prev.get("onu_problem") or 0),
-            prev_since=int(prev.get("onu_problem_since") or 0),
-            online_count=online_c,
-            bad_count=st["bad_onu"],
-            unknown_count=online_c - st.get("dn_valid", 0),
-            bad_pct=bad_onu_pct,
-            min_online=min_online,
-            bad_pct_thr=bad_pct_thr,
-            hysteresis=hysteresis,
-            now_ts=now_ts,
-        )
-        olt_prob, olt_since, olt_tr = _evaluate_direction(
-            prev_problem=int(prev.get("olt_problem") or 0),
-            prev_since=int(prev.get("olt_problem_since") or 0),
-            online_count=online_c,
-            bad_count=st["bad_olt"],
-            unknown_count=online_c - st.get("up_valid", 0),
-            bad_pct=bad_olt_pct,
-            min_online=min_online,
-            bad_pct_thr=bad_pct_thr,
-            hysteresis=hysteresis,
-            now_ts=now_ts,
-        )
-
+    for port in sorted(set(by_port) | existing):
+        st = by_port.get(port, {"total": 0, "online": 0, "bad_onu": 0, "bad_olt": 0,
+                                "dn_valid": 0, "up_valid": 0})
+        onu, onu_since, dn_pct, dn_missing = record_direction(
+            conn, cfg, opened.get((port, "onu")), olt_name, port, "onu", st["online"],
+            st["dn_valid"], st["bad_onu"], now_ts, transitions)
+        olt, olt_since, up_pct, up_missing = record_direction(
+            conn, cfg, opened.get((port, "olt")), olt_name, port, "olt", st["online"],
+            st["up_valid"], st["bad_olt"], now_ts, transitions)
         port_rows.append((
-            olt_name, port, online_c, st["total"], st["bad_onu"], st["bad_olt"],
-            bad_onu_pct, bad_olt_pct, onu_prob, olt_prob, onu_since, olt_since, now_ts,
+            olt_name, port, st["online"], st["total"], st["bad_onu"], st["bad_olt"],
+            dn_pct, up_pct, onu, olt, onu_since, olt_since, now_ts,
+            st["dn_valid"], st["up_valid"], dn_missing, up_missing,
         ))
-
-        if onu_tr:
-            transitions.append({
-                "olt": olt_name,
-                "port": port,
-                "direction": "onu",
-                "event": "problem" if onu_tr == "problem" else "recovered",
-                "online_count": online_c,
-                "bad_count": st["bad_onu"],
-                "bad_pct": bad_onu_pct,
-                "threshold": float(cfg["atten_onu_threshold"]),
-                "ts": now_ts,
-            })
-        if olt_tr:
-            transitions.append({
-                "olt": olt_name,
-                "port": port,
-                "direction": "olt",
-                "event": "problem" if olt_tr == "problem" else "recovered",
-                "online_count": online_c,
-                "bad_count": st["bad_olt"],
-                "bad_pct": bad_olt_pct,
-                "threshold": float(cfg["atten_olt_threshold"]),
-                "ts": now_ts,
-            })
     if port_rows:
         executemany(conn, upsert_port, port_rows)
     return transitions
@@ -1221,6 +1146,11 @@ def ingest_olt_snapshot(
     online_count = 0
 
     with db_conn() as conn:
+        if backend == "mariadb":
+            # Serialize snapshots of this OLT before the first consistent read. Range
+            # locks on empty port/event tables can deadlock two different OLTs.
+            execute(conn, "INSERT INTO signal_olt_state (olt,last_error) VALUES (?, '') "
+                    "ON DUPLICATE KEY UPDATE olt=olt", (olt_name,))
         existing_rows = fetchall(conn, "SELECT * FROM signal_onu_current WHERE olt=?", (olt_name,))
         existing = {str(r["onu_iface"]): r for r in existing_rows}
 
@@ -1424,6 +1354,8 @@ def recompute_port_states(
     backend = db_type()
     all_transitions: list[dict[str, Any]] = []
     with db_conn() as conn:
+        if backend == "mariadb":
+            fetchall(conn, "SELECT olt FROM signal_olt_state ORDER BY olt FOR UPDATE")
         olts = [str(r["olt"]) for r in fetchall(conn, "SELECT DISTINCT olt FROM signal_onu_current")]
         port_olts = [str(r["olt"]) for r in fetchall(conn, "SELECT DISTINCT olt FROM signal_port_state")]
         for olt_name in sorted(set(olts) | set(port_olts)):
@@ -1483,6 +1415,7 @@ class SignalMonitorWorker:
         self._current_olts: list[str] = []
         self._done = 0
         self._total = 0
+        self._progress: dict[str, dict[str, Any]] = {}
         self._last_prune_ts = 0
         self._pending_manual: set[str] = set()
         self._pending_full = False
@@ -1493,13 +1426,32 @@ class SignalMonitorWorker:
             return self._collector(target)
 
         async def collect():
+            loop = asyncio.get_running_loop()
+            total_limit = asyncio.timeout(_OLT_POLL_TIMEOUT)
+            idle_limit = asyncio.timeout(_IDLE_TIMEOUT)
+
+            def advance(stage, processed, total, received):
+                if received:
+                    idle_limit.reschedule(loop.time() + _IDLE_TIMEOUT)
+                with self._lock:
+                    row = self._progress.get(target["name"])
+                    if row is not None:
+                        row["stage"] = stage
+                        if processed is not None:
+                            row.update(processed=processed, total=total)
+
             try:
-                async with asyncio.timeout(_OLT_POLL_TIMEOUT):
+                async with total_limit, idle_limit:
                     return await collect_olt_signals_async(
-                        target["host"], target["community"], target["vendor"], timeout=30.0
+                        target["host"], target["community"], target["vendor"],
+                        timeout=30.0, progress=advance,
                     )
             except TimeoutError as exc:
-                raise TimeoutError("SNMP: истекло время опроса OLT") from exc
+                if total_limit.expired():
+                    raise TimeoutError(f"SNMP: превышен лимит опроса OLT ({_OLT_POLL_TIMEOUT:g} с)") from exc
+                if idle_limit.expired():
+                    raise TimeoutError(f"SNMP: нет прогресса {_IDLE_TIMEOUT:g} с") from exc
+                raise TimeoutError("SNMP: истекло время ожидания ответа") from exc
 
         return asyncio.run(collect())
 
@@ -1557,6 +1509,13 @@ class SignalMonitorWorker:
                 "enabled": self._enabled,
                 "poll_in_progress": self._poll_in_progress,
                 "current_olts": list(self._current_olts),
+                "progress": {
+                    name: dict(state=row["state"], stage=row["stage"], processed=row["processed"],
+                               total=row["total"], elapsed_sec=int(
+                                   (row.get("end") or time.monotonic()) - row["start"]
+                               ) if row.get("start") is not None else 0)
+                    for name, row in self._progress.items()
+                },
                 "done": self._done,
                 "total": self._total,
             }
@@ -1596,6 +1555,14 @@ class SignalMonitorWorker:
                 continue
             due.append(t)
 
+        if ts_now - self._last_prune_ts >= _PRUNE_INTERVAL_SEC:
+            try:
+                prune_events(cfg["event_retention_days"], now_ts=ts_now)
+                prune_signal_history(int(cfg["retention_days"]), now_ts=ts_now)
+                self._last_prune_ts = ts_now
+            except Exception as exc:
+                log.warning("signal_monitor prune failed: %s", exc)
+
         if not due:
             return {"polled": 0, "skipped": skipped, "errors": 0}
 
@@ -1604,6 +1571,8 @@ class SignalMonitorWorker:
             self._current_olts = []
             self._done = 0
             self._total = len(due)
+            self._progress = {t["name"]: dict(state="queued", stage="", processed=0, total=None)
+                              for t in due}
 
         polled = 0
         errors = 0
@@ -1611,12 +1580,18 @@ class SignalMonitorWorker:
         def _work(target: dict[str, str]) -> tuple[str, bool, str]:
             with self._lock:
                 self._current_olts.append(target["name"])
+                row = self._progress[target["name"]]
+                row.update(state="running", stage="Платформа", start=time.monotonic())
+            result = "error"
             try:
                 snap = self._run_collector(target)
+                with self._lock:
+                    row.update(stage="Сохранение")
                 ingest_olt_snapshot(
                     target["name"], target["host"], snap, cfg,
                     now_ts=int(time.time() if now_ts is None else now_ts),
                 )
+                result = "done"
                 return target["name"], True, ""
             except Exception as exc:
                 log.warning("signal_monitor poll %s (%s) failed: %s",
@@ -1628,6 +1603,7 @@ class SignalMonitorWorker:
                 with self._lock:
                     if target["name"] in self._current_olts:
                         self._current_olts.remove(target["name"])
+                    row.update(state=result, end=time.monotonic())
                     self._done += 1
 
         try:
@@ -1654,13 +1630,6 @@ class SignalMonitorWorker:
                 emitter.emit("signal_monitor_update", {"cycle_done": True}, to="operators")
         except Exception as exc:
             log.debug("signal monitor completion event failed: %s", exc)
-
-        if ts_now - self._last_prune_ts >= _PRUNE_INTERVAL_SEC:
-            try:
-                prune_signal_history(int(cfg["retention_days"]), now_ts=ts_now)
-                self._last_prune_ts = ts_now
-            except Exception as exc:
-                log.warning("signal_monitor prune failed: %s", exc)
 
         return {"polled": polled, "skipped": skipped, "errors": errors}
 

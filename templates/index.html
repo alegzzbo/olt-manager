@@ -1008,6 +1008,39 @@
     <div class="stab act" id="sig-tab-ports" onclick="sigSubTab('ports',this)">Проблемные порты</div>
     <div class="stab" id="sig-tab-onus" onclick="sigSubTab('onus',this)">Все ONU</div>
     <div class="stab" id="sig-tab-olts" onclick="sigSubTab('olts',this)">Статус OLT</div>
+    <div class="stab" id="sig-tab-events" onclick="sigSubTab('events',this)">История событий</div>
+  </div>
+
+  <div id="sig-sub-events" class="sig-sub h">
+    <form class="card" id="sig-e-form" onsubmit="event.preventDefault();sigMonEvents()">
+      <div class="fr" style="align-items:center;gap:8px;flex-wrap:wrap">
+        <label>С <input class="fc" type="date" id="sig-e-from" style="width:auto"></label>
+        <label>По <input class="fc" type="date" id="sig-e-to" style="width:auto"></label>
+        <select class="fc" id="sig-e-olt" style="max-width:180px"><option value="">Все OLT</option></select>
+        <input class="fc" id="sig-e-port" placeholder="Порт 1/1/1" style="width:145px">
+        <select class="fc" id="sig-e-direction" style="width:auto">
+          <option value="">Оба направления</option><option value="onu">ONU Rx</option><option value="olt">OLT Rx</option>
+        </select>
+        <select class="fc" id="sig-e-status" style="width:auto">
+          <option value="">Все состояния</option><option value="active">Проблема</option>
+          <option value="insufficient">Недостаточно данных</option><option value="recovered">Восстановлено</option>
+        </select>
+        <select class="fc" id="sig-e-sort" style="width:auto">
+          <option value="start">Сначала новые</option><option value="end">Последние восстановления</option>
+          <option value="duration">Сначала долгие</option><option value="peak">По максимуму %</option>
+        </select>
+        <input class="fc" type="number" min="1" id="sig-e-id" placeholder="№ события" style="width:120px">
+        <button class="btn bp bsm" type="submit">Показать</button>
+        <button class="btn bg bsm" type="button" onclick="this.form.reset();sigMonEvents()">Сбросить</button>
+        <span id="sig-e-count"></span>
+      </div>
+    </form>
+    <div class="card"><div class="tw"><table><thead><tr>
+      <th>Событие</th><th>OLT / порт</th><th>Направление</th><th>Состояние</th>
+      <th>Начало</th><th>Восстановление</th><th>Длительность</th><th>Макс. %</th><th>Действия</th>
+    </tr></thead><tbody id="sig-events-tbody"></tbody></table></div>
+      <div class="pag" id="sig-events-pag"></div>
+    </div>
   </div>
 
   <!-- Ports subtab -->
@@ -1130,9 +1163,11 @@
 
   <!-- OLTs subtab -->
   <div id="sig-sub-olts" class="sig-sub h">
+    <div id="sig-progress-error" style="color:var(--warn)" role="status"></div>
     <div class="card"><div class="tw"><table><thead><tr>
       <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('olt')">OLT<span class="sig-si" data-sig-lsort="olt"></span></th>
       <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('host')">Host<span class="sig-si" data-sig-lsort="host"></span></th>
+      <th>Ход опроса</th>
       <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('last_poll_at')">Последний опрос<span class="sig-si" data-sig-lsort="last_poll_at"></span></th>
       <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('last_ok_at')">Успешно<span class="sig-si" data-sig-lsort="last_ok_at"></span></th>
       <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('next_poll_at')">Следующий опрос<span class="sig-si" data-sig-lsort="next_poll_at"></span></th>
@@ -1140,7 +1175,7 @@
       <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('online_onus')">Online / Всего<span class="sig-si" data-sig-lsort="online_onus"></span></th>
       <th style="cursor:pointer;user-select:none" onclick="sigSortOlts('last_error')">Ошибка<span class="sig-si" data-sig-lsort="last_error"></span></th>
       <th></th>
-    </tr></thead><tbody id="sig-olts-tbody"><tr><td colspan="9" style="color:var(--txt3)">Нет данных</td></tr></tbody></table></div></div>
+    </tr></thead><tbody id="sig-olts-tbody"><tr><td colspan="10" style="color:var(--txt3)">Нет данных</td></tr></tbody></table></div></div>
   </div>
 </div>
 
@@ -1612,6 +1647,14 @@
         <div class="fg" style="max-width:170px">
           <label class="fl">Гистерезис закрытия, %</label>
           <input class="fc" type="number" id="c-sig-port-hyst" min="0" max="50" value="5">
+        </div>
+        <div class="fg" style="max-width:210px">
+          <label class="fl">Хранение закрытых событий, дней</label>
+          <input class="fc" type="number" id="c-sig-event-days" min="1" max="3650" value="90">
+        </div>
+        <div class="fg">
+          <label class="fl"><input type="checkbox" id="c-sig-guard"> Для восстановления требовать минимум Online от начала события, %</label>
+          <input class="fc" type="number" id="c-sig-online-pct" min="1" max="100" value="70" style="max-width:110px">
         </div>
       </div>
     </div>

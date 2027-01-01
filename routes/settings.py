@@ -17,6 +17,7 @@ from olt_service.signal_monitor import (
     SIGNAL_THRESHOLD_KEYS,
     normalize_signal_monitor_settings,
     prune_signal_history,
+    prune_events,
     recompute_port_states,
     signal_monitor,
     validate_signal_monitor_settings,
@@ -185,6 +186,12 @@ def settings_post():
         except Exception:
             import logging
             logging.getLogger(__name__).exception("signal_monitor port recompute failed")
+    if new_sig['event_retention_days'] < old_sig['event_retention_days']:
+        try:
+            prune_events(new_sig['event_retention_days'])
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("signal event prune failed")
     if new_sig['retention_days'] < old_sig['retention_days']:
         try:
             prune_signal_history(new_sig['retention_days'])
