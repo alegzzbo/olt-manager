@@ -786,7 +786,17 @@ function fillDropdowns() {
       olts.map(o=>`<option value="${E(o.name)}" ${o.name===cur?'selected':''}>${E(o.name)} (${E(o.host)})</option>`).join('');
   });
   const opts = '<option value="">Все</option>'+olts.map(o=>`<option value="${E(o.name)}">${E(o.name)}</option>`).join('');
-  ['mf-src','mf-dst','sig-p-olt','sig-f-olt','sig-e-olt'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=opts;});
+  ['mf-src','mf-dst'].forEach(id=>{const el=document.getElementById(id);if(el)el.innerHTML=opts;});
+  for (const id of ['sig-p-olt','sig-f-olt','sig-e-olt']) {
+    const select = document.getElementById(id);
+    if (!select) continue;
+    const prev = select.value;
+    select.innerHTML = opts;
+    select.value = prev;
+    if (select.selectedIndex < 0) select.value = '';
+    if (!document.getElementById(id + '-search')) _sigInitOltSearch(select);
+    gv2(id + '-search', select.value);
+  }
 }
 
 // ════════════════════════════════════
@@ -2418,7 +2428,9 @@ async function diagPortSignals() {
       _withNoCache('d-port-nocache', {olt:_portOlt(), onu_addr:_portAddr()}));
     if(key !== _portKeyNow()) return;
     S.portSigsOlt = _portOlt();
-    S.portSigsData = d.entries || [];
+    const order = new Intl.Collator(undefined, {numeric:true});
+    S.portSigsData = (d.entries || []).slice().sort((a,b) =>
+      order.compare(a.onu_iface || a.onu, b.onu_iface || b.onu));
     renderPortSigsTable();
     show('d-port-sigs-card'); S.portKey = _portKeyNow();
     termClear('d-term-port');
@@ -4663,27 +4675,30 @@ function _filterRegOutput(raw) {
   }).join('\n').trim();
 }
 
-function cpText(text){
-  if(!text){toast('Нечего копировать','warn');return;}
+function cpText(text, notify = toast){
+  if(!text){notify('Нечего копировать','warn');return;}
   // Modern clipboard API (requires HTTPS or localhost, must be in user gesture)
   if(navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(text)
-      .then(() => toast('Скопировано','ok'))
-      .catch(() => _cpTextFallback(text));
+      .then(() => notify('Скопировано','ok'), () => _cpTextFallback(text, notify));
     return;
   }
-  _cpTextFallback(text);
+  _cpTextFallback(text, notify);
 }
 
-function _cpTextFallback(text){
+function _cpTextFallback(text, notify = toast){
   const ta=document.createElement('textarea');
   ta.value=text;ta.style.position='fixed';ta.style.opacity='0';
-  document.body.appendChild(ta);ta.focus();ta.select();
+  // A modal dialog makes elements outside it inert, including a clipboard textarea.
+  const focus = document.activeElement;
+  (document.querySelector('dialog[open]') || document.body).appendChild(ta);
+  ta.focus({preventScroll:true});ta.select();
   let copied = false;
   try { copied = document.execCommand('copy'); } catch {}
-  document.body.removeChild(ta);
-  if(copied) toast('Скопировано','ok');
-  else toast('Ошибка копирования — скопируйте вручную','warn');
+  ta.remove();
+  focus?.focus({preventScroll:true});
+  if(copied) notify('Скопировано','ok');
+  else notify('Ошибка копирования — скопируйте вручную','warn');
 }
 
 function fmtBytes(b){
@@ -8297,6 +8312,115 @@ function _syncNotifyChecks() {
 // SIGNAL ATTENUATION MONITORING & SVG HISTORY CHART
 // ════════════════════════════════════
 
+function _sigSetOlt(id, name) {
+  gv2(id, name);
+  gv2(id + '-search', name);
+}
+
+function _sigOltFields(o) {
+  return [o.name, o.host, ...(o.aliases || [])].map(_oltNorm);
+}
+
+function _sigOltMatches(query) {
+  const q = _oltNorm(query);
+  const olts = (S.settings?.olts || []).filter(o => o.name);
+  if (!q) return [{name:'', host:''}, ...olts];
+  const exact = [], prefix = [], partial = [];
+  for (const o of olts) {
+    const fields = _sigOltFields(o);
+    if (fields.includes(q)) exact.push(o);
+    else if (fields.some(v => v.startsWith(q))) prefix.push(o);
+    else if (fields.some(v => v.includes(q))) partial.push(o);
+  }
+  return [...exact, ...prefix, ...partial];
+}
+
+// Keep the select as the canonical API value. Typing only filters local suggestions.
+function _sigInitOltSearch(select) {
+  const id = select.id;
+  const wrap = document.createElement('div');
+  wrap.className = 'sig-olt-search';
+  wrap.innerHTML = `<input class="fc" type="search" id="${id}-search" autocomplete="off"
+    placeholder="Все OLT · имя или IP" aria-label="Поиск OLT по имени, IP или псевдониму"
+    role="combobox" aria-controls="${id}-list" aria-autocomplete="list" aria-expanded="false">
+    <div class="sig-olt-list h" role="listbox" id="${id}-list" aria-label="Станции OLT"></div>`;
+  select.classList.add('h');
+  select.after(wrap);
+  const input = wrap.querySelector('input'), list = wrap.querySelector('[role=listbox]');
+  let matches = [], index = -1;
+
+  function close() {
+    input.value = select.value;
+    input.setAttribute('aria-expanded', 'false');
+    input.removeAttribute('aria-activedescendant');
+    list.classList.add('h');
+    index = -1;
+  }
+
+  function apply(name) {
+    const changed = select.value !== name;
+    _sigSetOlt(id, name);
+    close();
+    if (!changed) return;
+    if (id === 'sig-e-olt') sigMonEvents(1);
+    else select.dispatchEvent(new Event('change'));
+  }
+
+  function highlight(i) {
+    if (!matches.length) return;
+    list.children[index]?.setAttribute('aria-selected', 'false');
+    index = (i + matches.length) % matches.length;
+    const option = list.children[index];
+    option.setAttribute('aria-selected', 'true');
+    input.setAttribute('aria-activedescendant', option.id);
+    option.scrollIntoView({block:'nearest'});
+  }
+
+  function suggest(query) {
+    matches = _sigOltMatches(query);
+    index = -1;
+    list.innerHTML = matches.map((o, i) => `<div role="option" id="${id}-opt-${i}" data-index="${i}">
+      <span>${E(o.name || 'Все OLT')}</span><span>${E(o.host || '')}</span></div>`).join('')
+      || '<div role="status">OLT не найдены</div>';
+    list.classList.remove('h');
+    input.setAttribute('aria-expanded', 'true');
+    input.removeAttribute('aria-activedescendant');
+    highlight(query ? 0 : Math.max(0, matches.findIndex(o => o.name === select.value)));
+  }
+
+  input.onfocus = () => { input.select(); suggest(''); };
+  input.onclick = () => { if (list.classList.contains('h')) { input.select(); suggest(''); } };
+  input.oninput = () => {
+    if (!input.value) apply('');
+    else suggest(input.value);
+  };
+  input.onkeydown = e => {
+    if (e.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      close();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (list.classList.contains('h')) suggest('');
+      highlight(index + (e.key === 'ArrowDown' ? 1 : -1));
+    } else if (e.key === 'Enter' && !list.classList.contains('h')) {
+      e.preventDefault();
+      if (index >= 0) apply(matches[index].name);
+    }
+  };
+  input.onblur = () => {
+    const best = matches[0];
+    const exact = best && _sigOltFields(best).includes(_oltNorm(input.value));
+    if (input.value !== select.value && (matches.length === 1 || exact)) apply(best.name);
+    else close();
+  };
+  list.onmousedown = e => e.preventDefault();
+  list.onclick = e => {
+    const option = e.target.closest('[role=option]');
+    if (option) apply(matches[Number(option.dataset.index)].name);
+  };
+}
+
 const _sigMonState = {
   tab: 'ports',
   eventPage: 1,
@@ -8738,7 +8862,7 @@ function sigOpenPortOnus(olt, port) {
     sigMonResetFilters(false);
     document.getElementById('sig-f-online').checked = false;
   }
-  gv2('sig-f-olt', olt);
+  _sigSetOlt('sig-f-olt', olt);
   gv2('sig-f-port', port);
   const prob = document.getElementById('sig-f-prob');
   if (prob) prob.checked = false;
@@ -8774,7 +8898,7 @@ function sigOnuSortSelectChanged() {
 }
 
 function sigMonResetFilters(reload = true) {
-  gv2('sig-f-olt', '');
+  _sigSetOlt('sig-f-olt', '');
   gv2('sig-f-port', '');
   gv2('sig-f-q', '');
   gv2('sig-f-dn-min', '');
@@ -9115,6 +9239,38 @@ function _sigChartPoints(points, thrOnu, thrOlt) {
   return points.filter((_, i) => keep.has(i));
 }
 
+function _sigMeasurementsText(points, current) {
+  const number = value => value == null || !Number.isFinite(Number(value)) ? '—' : Number(value).toFixed(2);
+  const lines = [];
+  if (points.length > 1) {
+    lines.push(`Замеры GPON · ${points.length}`,
+      'Затухание, дБ · OLT → ONU / ONU → OLT',
+      'Приём, дБм · на ONU / на OLT', '— нет замера');
+  }
+  let previous = '';
+  for (let i = points.length - 1; i >= 0; i--) {
+    const p = points[i];
+    // In SN mode an ONU may have moved. Each point carries its original location.
+    const location = `OLT ${p.olt || current?.olt || '—'} · ${p.onu_iface || current?.onu_iface || '—'} · SN ${p.sn || '—'}`;
+    if (location !== previous) {
+      if (lines.length) lines.push('');
+      lines.push(location);
+      previous = location;
+    }
+    const timestamp = _sigFmtTs(p.ts) + ':' + String(new Date(p.ts * 1000).getSeconds()).padStart(2, '0');
+    if (points.length === 1) {
+      lines.push(timestamp,
+        `Затухание OLT → ONU · ${_sigFmtDb(p.dn_atten, 'дБ')}`,
+        `Затухание ONU → OLT · ${_sigFmtDb(p.up_atten, 'дБ')}`,
+        `Приём на ONU · ${_sigFmtDb(p.onu_rx, 'дБм')}`,
+        `Приём на OLT · ${_sigFmtDb(p.olt_rx, 'дБм')}`);
+    } else {
+      lines.push(`${timestamp} · затухание ${number(p.dn_atten)} / ${number(p.up_atten)} · приём ${number(p.onu_rx)} / ${number(p.olt_rx)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 function renderSignalHistoryChart(containerId, data) {
   const el = document.getElementById(containerId);
   if (!el) return;
@@ -9251,7 +9407,7 @@ function renderSignalHistoryChart(containerId, data) {
   </div>` : '';
 
   const changeTsSet = new Set(changes.map(c => `${c.ts}|${c.new_sn}`));
-  const renderRow = p => {
+  const renderRow = (p, index) => {
     const isSw = changeTsSet.has(`${p.ts}|${p.sn}`);
     return `<tr style="${isSw ? 'background:rgba(239,68,68,.10)' : ''}">
       <td class="mono" style="font-size:10px">${_sigFmtTs(p.ts)}</td>
@@ -9259,25 +9415,42 @@ function renderSignalHistoryChart(containerId, data) {
       <td class="mono">${_sigFmtDb(p.dn_atten)}</td>
       <td class="mono">${_sigFmtDb(p.up_atten)}</td>
       <td class="mono" style="font-size:10px">${_sigFmtDb(p.onu_rx, 'dBm')} / ${_sigFmtDb(p.olt_rx, 'dBm')}</td>
+      <td><button class="btn bg bsm bic" type="button" data-copy-point="${index}" title="Копировать замер" aria-label="Копировать замер за ${_sigFmtTs(p.ts)}">📋</button></td>
     </tr>`;
   };
 
   const tableHtml = `<details style="margin-top:8px">
     <summary style="cursor:pointer;font-size:11px;color:var(--txt2)">Таблица замеров (${allPoints.length})</summary>
+    <div class="fr" style="margin-top:6px;align-items:center">
+      <button class="btn bg bsm" type="button" data-copy-point="all">📋 Копировать всё (${allPoints.length})</button>
+      <span role="status" style="font-size:11px"></span>
+    </div>
     <div class="tw" style="margin-top:6px;max-height:240px;overflow-y:auto"><table>
-      <thead><tr><th>Дата</th><th>SN</th><th>Затухание ONU</th><th>Затухание OLT</th><th>Rx ONU / Rx OLT</th></tr></thead>
+      <thead><tr><th>Дата</th><th>SN</th><th>Затухание ONU</th><th>Затухание OLT</th><th>Rx ONU / Rx OLT</th><th>Копия</th></tr></thead>
       <tbody></tbody>
     </table></div>
-    <button class="btn bg bsm" type="button">Показать ещё</button>
+    <button class="btn bg bsm" type="button" data-more>Показать ещё</button>
   </details>`;
 
   el.innerHTML = warning + saved + legend + svg + changesHtml + tableHtml;
   const details = el.querySelector('details');
-  const more = details.querySelector('button');
+  const more = details.querySelector('[data-more]');
+  const status = details.querySelector('[role=status]');
+  details.addEventListener('click', event => {
+    const button = event.target.closest('[data-copy-point]');
+    if (!button) return;
+    const index = button.dataset.copyPoint;
+    const points = index === 'all' ? allPoints : [allPoints[Number(index)]];
+    status.textContent = '';
+    cpText(_sigMeasurementsText(points, last), (message, kind) => {
+      status.style.color = kind === 'ok' ? 'var(--ok)' : 'var(--warn)';
+      status.textContent = kind === 'ok' ? `Скопировано замеров · ${points.length}` : message;
+    });
+  });
   let end = allPoints.length;
   const appendRows = () => {
     const start = Math.max(0, end - 100);
-    const html = allPoints.slice(start, end).reverse().map(renderRow).join('');
+    const html = allPoints.slice(start, end).reverse().map((p, i) => renderRow(p, end - 1 - i)).join('');
     details.querySelector('tbody').insertAdjacentHTML('beforeend', html);
     end = start;
     more.hidden = end === 0;

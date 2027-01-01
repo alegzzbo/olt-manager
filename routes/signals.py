@@ -22,10 +22,6 @@ from olt_service.signal_monitor import (
 signals_bp = Blueprint("signals", __name__)
 
 _ONU_SORTS = {
-    "olt_asc": "c.olt ASC, c.port ASC, c.onu_iface ASC",
-    "olt_desc": "c.olt DESC, c.port DESC, c.onu_iface DESC",
-    "onu_asc": "c.onu_iface ASC, c.olt ASC",
-    "onu_desc": "c.onu_iface DESC, c.olt ASC",
     "sn_asc": "CASE WHEN c.sn = '' THEN 1 ELSE 0 END ASC, c.sn ASC, c.olt ASC, c.onu_iface ASC",
     "sn_desc": "CASE WHEN c.sn = '' THEN 1 ELSE 0 END ASC, c.sn DESC, c.olt ASC, c.onu_iface ASC",
     "dn_desc": (
@@ -55,6 +51,33 @@ _ONU_SORTS = {
     "updated_desc": "c.updated_at DESC, c.olt ASC, c.onu_iface ASC",
     "updated_asc": "c.updated_at ASC, c.olt ASC, c.onu_iface ASC",
 }
+
+
+def _onu_order_sql(key: str, backend: str) -> str:
+    """Order canonical gpon-onu_shelf/slot/port:id numerically before LIMIT."""
+    if key not in {"onu_asc", "onu_desc", "olt_asc", "olt_desc"}:
+        return _ONU_SORTS.get(key, _ONU_SORTS["dn_desc"])
+
+    address = f"SUBSTR(c.onu_iface, {len('gpon-onu_') + 1})"
+    if backend == "mariadb":
+        parts = [
+            f"SUBSTRING_INDEX({address}, '/', 1)",
+            f"SUBSTRING_INDEX(SUBSTRING_INDEX({address}, '/', 2), '/', -1)",
+            f"SUBSTRING_INDEX(SUBSTRING_INDEX({address}, '/', -1), ':', 1)",
+            "SUBSTRING_INDEX(c.onu_iface, ':', -1)",
+        ]
+        numbers = [f"CAST({part} AS UNSIGNED)" for part in parts]
+    else:
+        # SQLite's INTEGER cast reads the leading number up to the next separator.
+        slot = "SUBSTR(c.onu_iface, INSTR(c.onu_iface, '/') + 1)"
+        port = f"SUBSTR({slot}, INSTR({slot}, '/') + 1)"
+        onu = "SUBSTR(c.onu_iface, INSTR(c.onu_iface, ':') + 1)"
+        numbers = [f"CAST({part} AS INTEGER)" for part in (address, slot, port, onu)]
+    direction = "DESC" if key.endswith("_desc") else "ASC"
+    numeric = ", ".join(f"{n} {direction}" for n in numbers)
+    if key.startswith("olt_"):
+        return f"c.olt {direction}, {numeric}, c.id ASC"
+    return f"{numeric}, c.olt ASC, c.id ASC"
 
 
 def _parse_opt_float(raw: str | None) -> float | None:
@@ -276,7 +299,7 @@ def signals_onus():
     up_min = _parse_opt_float(request.args.get("up_min"))
     up_max = _parse_opt_float(request.args.get("up_max"))
     sort_key = (request.args.get("sort") or "dn_desc").strip()
-    order_sql = _ONU_SORTS.get(sort_key, _ONU_SORTS["dn_desc"])
+    order_sql = _onu_order_sql(sort_key, db_type())
     page = _parse_int(request.args.get("page"), 1, 1, 100000)
     per_page = _parse_int(request.args.get("per_page"), 50, 1, 200)
 

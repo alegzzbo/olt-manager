@@ -699,6 +699,22 @@ test('sigMonOnus requests the selected page and renders navigation from the resp
   assert.match(element('sig-onus-pag').innerHTML, /onclick="sigMonOnus\(9\)"/);
 });
 
+test('signal OLT suggestions match names, hosts and aliases and prioritize exact matches', () => {
+  const {context: ui} = diagnostics();
+  ui.state.settings = {olts: [
+    {name:'East-OLT-11',host:'192.0.2.11'},
+    {name:'East-OLT-1',host:'192.0.2.1',aliases:['North_Town']},
+    {name:'West',host:'node.example'},
+  ]};
+  const names = query => Array.from(ui._sigOltMatches(query), o => o.name);
+  assert.deepEqual(names(''), ['', 'East-OLT-11', 'East-OLT-1', 'West']);
+  assert.deepEqual(names(' east_OLT-1 '), ['East-OLT-1', 'East-OLT-11']);
+  assert.deepEqual(names('192.0.2.1'), ['East-OLT-1', 'East-OLT-11']);
+  assert.deepEqual(names('NORTH town'), ['East-OLT-1']);
+  assert.deepEqual(names('ODE.EX'), ['West']);
+  assert.deepEqual(names('unknown'), []);
+});
+
 test('signals problem ports support sorting by both count and percent', () => {
   const {context: ui, element} = diagnostics();
   vm.runInContext('_sigMonState.ports = ' + JSON.stringify([
@@ -740,12 +756,14 @@ test('port signals open the displayed ONU and preserve the port table and filter
       {onu_iface:'gpon-onu_1/2/3:17', onu:'17', onu_rx:'-31', olt_tx:'4', atten_dn:'35'},
       {onu:'gpon-onu_1/2/3:18', rx:'-24'},
       {onu_iface:'gpon-onu_1/2/3:19', onu_rx:'n/a', atten_dn:'n/a'},
+      {onu_iface:'gpon-onu_1/2/3:2', onu:'2', onu_rx:'-22', olt_tx:'4', atten_dn:'26'},
     ]};
   };
   await ui.diagPortSignals();
   const table = element('d-port-sigs-tbody');
   assert.match(table.innerHTML, /-24 dBm/);
-  assert.equal((table.innerHTML.match(/sigMonOpenHistory/g) || []).length, 3);
+  assert.equal((table.innerHTML.match(/sigMonOpenHistory/g) || []).length, 4);
+  assert.ok(table.innerHTML.indexOf('1/2/3:2') < table.innerHTML.indexOf('1/2/3:17'));
   element('d-port-sigs-filter').checked = true;
   ui.renderPortSigsTable();
   assert.doesNotMatch(table.innerHTML, /:18|:19/);
@@ -825,18 +843,48 @@ test('signal chart reduces dense samples and loads the original table in pages',
   assert.ok(small.length < 800);
   for (const i of [0,139,140,141,144,412,413,8759]) assert.ok(small.includes(points[i]));
   const el = element('sig-mon-hist-body');
-  let toggle, click, table = '';
+  let toggle, click, copy, copied, table = '';
+  ui.cpText = text => { copied = text; };
   const more = {addEventListener(_, cb) { click = cb; }};
   const body = {insertAdjacentHTML(_, html) { table += html; }};
-  el.querySelector = () => ({open:true, addEventListener(_, cb) { toggle = cb; },
-    querySelector(tag) { return tag === 'button' ? more : body; }});
+  el.querySelector = () => ({open:true, addEventListener(type, cb) {
+    if(type === 'toggle') toggle = cb;
+    if(type === 'click') copy = cb;
+  }, querySelector(tag) { return tag === '[data-more]' ? more : body; }});
   ui.renderSignalHistoryChart('sig-mon-hist-body', {points});
   assert.equal(table, '');
   toggle();
   assert.equal(table.match(/<tr/g).length, 100);
+  assert.match(table, /data-copy-point="8759"/);
+  const copyPoint = key => copy({target:{closest: () => ({dataset:{copyPoint:key}})}});
+  copyPoint('all');
+  assert.equal(copied.match(/· затухание /g).length, points.length);
+  assert.match(copied, /37\.00 \/ 23\.00/);
+  assert.ok(copied.indexOf('SN B') < copied.indexOf('SN A'));
   click();
   assert.equal(table.match(/<tr/g).length, 200);
+  assert.match(table, /data-copy-point="8659"/);
+  copyPoint('8659');
+  assert.ok(copied.includes(ui._sigFmtTs(points[8659].ts)));
   assert.equal(points.length, 8760);
+});
+
+test('copied measurements identify the original interface and explain the optical directions', () => {
+  const {context: ui} = diagnostics();
+  const current = {olt:'NEW',onu_iface:'gpon-onu_1/1/1:10'};
+  const p = {ts:1700000000, sn:'ZTEG1', dn_atten:31.2, up_atten:0, onu_rx:-26.2, olt_rx:null};
+  const text = ui._sigMeasurementsText([p], current);
+  assert.match(text, /OLT NEW · gpon-onu_1\/1\/1:10 · SN ZTEG1/);
+  assert.match(text, /Затухание OLT → ONU · 31\.20 дБ/);
+  assert.match(text, /Затухание ONU → OLT · 0\.00 дБ/);
+  assert.match(text, /Приём на ONU · -26\.20 дБм/);
+  assert.match(text, /Приём на OLT · —/);
+  const prev = {...p,olt:'OLD',onu_iface:'gpon-onu_1/1/2:5'};
+  assert.doesNotMatch(ui._sigMeasurementsText([prev], current), /NEW/);
+  const all = ui._sigMeasurementsText([prev,{...p,...current,ts:1700000300}], current);
+  assert.ok(all.indexOf('OLT NEW') < all.indexOf('OLT OLD'));
+  assert.match(all, /Приём, дБм · на ONU \/ на OLT/);
+  assert.match(all, /приём -26\.20 \/ —/);
 });
 
 test('signal updates coalesce and OLT progress stops when hidden', async () => {
@@ -892,6 +940,7 @@ test('signal notification links to one expanded event, with both port actions', 
   element('sig-f-online').checked = true;
   ui.sigMonOnus = () => {};
   ui.sigOpenPortOnus('A', 'gpon-olt_1/1/1');
+  assert.equal(element('sig-f-olt').value, 'A');
   assert.equal(element('sig-f-port').value, 'gpon-olt_1/1/1');
   assert.equal(element('sig-f-q').value, '');
   assert.equal(element('sig-f-online').checked, false);

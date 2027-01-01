@@ -936,6 +936,24 @@ class SignalReviewTests(unittest.TestCase):
         self.assertEqual(self.get("signals/events")["items"][0]["status"], "insufficient")
         self.assertEqual(self.ingest(120, *good[:7])["transitions"][0]["event"], "recovered")
 
+    def test_numeric_onu_order_across_pages(self):
+        names = ["1/1/1:1", "1/1/1:2", "1/1/1:10", "1/1/1:101", "1/1/2:1",
+                 "1/1/10:1", "1/2/1:1", "1/10/1:1", "2/1/1:1", "10/1/1:1"]
+        rows = [dict(self.onu(sn=f"SN{i}"), port="gpon-olt_" + name.split(":")[0],
+                     onu_iface="gpon-onu_" + name) for i, name in enumerate(names)]
+        self.ingest(100, *reversed(rows))
+        self.ingest(101, rows[1], olt="B")
+        for key in ("onu_asc", "onu_desc", "olt_asc", "olt_desc"):
+            expected = names if key.endswith("asc") else names[::-1]
+            actual = []
+            for page in range(1, 5):
+                data = self.get(f"signals/onus?olt=A&sort={key}&per_page=3&page={page}")
+                actual.extend(r["onu_iface"].split("_")[1] for r in data["items"])
+            self.assertEqual(actual, expected, key)
+        mixed = self.get("signals/onus?sort=onu_asc&per_page=4")["items"]
+        self.assertEqual([(r["olt"], r["onu_iface"].split("_")[1]) for r in mixed],
+                         [("A", names[0]), ("A", names[1]), ("B", names[1]), ("A", names[2])])
+
     def test_port_and_large_address_search(self):
         self.ingest(100, self.onu(), self.onu(10, "SN2"), self.onu(16, "SN3"))
         with db_mod.db_conn() as conn:
