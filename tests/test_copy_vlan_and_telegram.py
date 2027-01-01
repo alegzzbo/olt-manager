@@ -5,6 +5,7 @@ import json
 import runpy
 import sqlite3
 import sys
+import threading
 import unittest
 from contextlib import closing, nullcontext
 from pathlib import Path
@@ -105,6 +106,8 @@ class CopyVlanTests(unittest.TestCase):
         payload = {
             'olt': 'C620', 'target_port': 'gpon-olt_1/1/1', 'vlan_rules': self.rules,
             'onus': [{'sn': 'ZTEGC1234567', 'type': 'F660',
+                      'interface_lines': ['description Test'],
+                      'pon_mng_lines': ['service 1 gemport 1 vlan 100'],
                       'vport_lines': ['service-port 100 user-vlan untagged vlan 100']}],
         }
         with (
@@ -123,6 +126,14 @@ class CopyVlanTests(unittest.TestCase):
         self.assertIn(expected, preview.json['commands'])
         sent = [cmd for call in write.call_args_list for cmd, _ in call.args[1]]
         self.assertIn(expected, sent)
+        self.assertEqual(write.call_count, 3)  # registration, one ONU, save
+        middle = [cmd for cmd, _ in write.call_args_list[1].args[1]]
+        self.assertEqual(middle[1::5], ['interface gpon-onu_1/1/1:1',
+                                        'interface vport-1/1/1.1:1', 'pon-onu-mng gpon-onu_1/1/1:1'])
+        from olt_driver import iface_to_c620
+        self.assertEqual(preview.json['commands'].splitlines(), list(map(iface_to_c620, sent)))
+        self.assertEqual(write.call_args.args[2], 90)
+        self.assertTrue(all(call.kwargs['checked'] for call in write.call_args_list))
         insert.assert_called_once()
 
 
@@ -161,6 +172,78 @@ class CopyWriteTests(unittest.TestCase):
     def post(self, **changes):
         return self.client.post('/api/copy/write', json={**self.payload, **changes})
 
+    def test_read_two_sections_in_one_session(self):
+        from routes.copy_onu import _get_onu_full_config
+        addr = 'gpon-onu_1/1/1:1'
+        read = Mock(return_value=[f'interface {addr}\n description Test\n!',
+                                  f'pon-onu-mng {addr}\n service 1 gemport 1 vlan 100\n!'])
+        with patch('routes.copy_onu.olt_run', read):
+            config = _get_onu_full_config('OLT', self.config, 'gpon-olt_1/1/1',
+                                          '1', 'ZTEGC1234567', '', REGISTERED)
+        read.assert_called_once_with('OLT', [(f'sh run interface {addr}', '#'),
+                                             (f'sh onu running config {addr}', '#')],
+                                     30, cfg=self.config)
+        self.assertEqual(config['interface_lines'], ['description Test'])
+        self.assertEqual(config['pon_mng_lines'], ['service 1 gemport 1 vlan 100'])
+
+    def test_parallel_reads_use_idle_sessions_and_keep_port_order(self):
+        from olt_rpc.copy_port import _read_port_sync
+        from connection_manager import cm
+        port = 'gpon-olt_1/1/1'
+        raw = '\n'.join(f'onu {i} type F660 sn ZTEGC123456{i}' for i in range(1, 4))
+        self.read.side_effect = None
+        self.read.return_value = [raw]
+        sessions = [Mock(connected=True) for _ in range(3)]
+        for session in sessions:
+            session.batch_lock.locked.return_value = False
+        pool = Mock(sessions=sessions, waiting=0, _closed=False)
+        second = threading.Event()
+
+        def read_one(name, cfg, olt_port, oid, *args):
+            if oid == '1':
+                self.assertTrue(second.wait(2))
+            if oid == '2':
+                second.set()
+            return {'onu_id': oid}
+
+        with (patch.dict(cm._olt_pools, {'olt.test': pool}),
+              patch('snmp_first.port_states', return_value=[]),
+              patch('olt_driver.get_olt_config', return_value=self.config),
+              patch('olt_driver.olt_run', return_value=[raw]),
+              patch('routes.copy_onu._get_onu_full_config', side_effect=read_one),
+              patch('connection_manager.cm._submit_bg', side_effect=lambda fn: asyncio.run(fn()))):
+            self.assertEqual(cm.idle_olt_sessions('olt.test'), 3)
+            rpc = _read_port_sync('OLT', port, 'all', 'user', 'deadbeef')
+            second.clear()
+            self.client.post('/api/copy/read', json={'olt': 'OLT', 'olt_port': port})
+            local = self.socket.emit.call_args.args[1]
+            for result in (rpc, local):
+                self.assertEqual([o['onu_id'] for o in result['onus']], ['1', '2', '3'])
+            sessions[1].connected = False
+            sessions[2].batch_lock.locked.return_value = True
+            self.assertEqual(cm.idle_olt_sessions('olt.test'), 1)
+
+    def test_service_migration_batches_each_onu_and_waits_for_save(self):
+        from olt_rpc.migration import migrate_onus
+        from olt_rpc.operations import OperationLedger
+
+        self.payload['onus'][0].update(interface_lines=['description Test'],
+                                       pon_mng_lines=['service 1 gemport 1 vlan 100'])
+        params = dict(self.payload, user='operator', operation_id='migration-00001')
+        with (patch('olt_driver.get_olt_config', return_value=self.config),
+              patch('olt_driver.olt_run', side_effect=make_olt_run(self)),
+              patch('olt_driver.olt_run_write') as write,
+              patch('db.db_conn', return_value=nullcontext(None)),
+              patch('db.execute'), patch('logger.audit')):
+            result = asyncio.run(migrate_onus(params, OperationLedger()))
+        self.assertEqual(result['state'], 'completed')
+        self.assertEqual(write.call_count, 3)
+        commands = write.call_args_list[1].args[1]
+        self.assertIn(('description Test', '#'), commands)
+        self.assertIn(('service 1 gemport 1 vlan 100', 'pon-onu-mng'), commands)
+        self.assertEqual(write.call_args.args[1:], ([('write all', '#')], 90))
+        self.assertTrue(all(call.kwargs['checked'] for call in write.call_args_list))
+
     def test_concurrent_alias_is_rejected_then_port_is_read_again(self):
         from routes.copy_onu import wait_for_local_copies
 
@@ -197,7 +280,9 @@ class CopyWriteTests(unittest.TestCase):
             pool = OltPool('olt.test', 'user', '', 'Username:', 'Password:', '#', '')
         session = pool.sessions[0]
         session.disconnect = AsyncMock()
-        for failed_command in ('conf t', 'write all'):
+        self.payload['onus'][0].update(interface_lines=['description Test'],
+                                       pon_mng_lines=['service 1 gemport 1 vlan 100'])
+        for failed_command in ('conf t', 'description Test', 'write all'):
             with self.subTest(failed_command=failed_command):
                 session.connected = True
                 session.send = AsyncMock(side_effect=lambda cmd, *args, **kwargs:

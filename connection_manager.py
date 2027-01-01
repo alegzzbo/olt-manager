@@ -285,7 +285,10 @@ class BrasClient:
 # ─── PROMPT MATCHING ─────────────────────────────────────────────────────────
 
 
-def _prompt_hit(buf: bytes, prompt_b: bytes) -> bool:
+_PROMPT_PADDING = b' \t\r\n\x00'
+
+
+def _prompt_hit(buf: bytes | bytearray, prompt_b: bytes, *, end: int | None = None) -> bool:
     """Приглашение найдено в конце вывода.
 
     Обычные приглашения ('#', '(config)#') — строго в конце буфера. Токены режимов
@@ -294,17 +297,18 @@ def _prompt_hit(buf: bytes, prompt_b: bytes) -> bool:
     достаточно, чтобы токен был в последней строке, а строка заканчивалась
     символом приглашения (эхо самой команды такой символ не содержит).
     """
-    tail = buf.rstrip(b' \t\r\n\x00')
+    if end is None:
+        end = len(buf.rstrip(_PROMPT_PADDING))
     if not prompt_b:
         return False
     # A TCP chunk may end exactly at the mode token in the command echo.
     # Only complete prompts (including login prompts) can match by suffix.
     token = prompt_b.lower()
-    if token not in (b'pon-onu-mng', b'gpon-onu-mng', b'config', b'yes/no') and tail.endswith(prompt_b):
+    if token not in (b'pon-onu-mng', b'gpon-onu-mng', b'config', b'yes/no') and buf.endswith(prompt_b, 0, end):
         return True
     if prompt_b[-1:] in (b'#', b'>'):
         return False
-    last = tail.rsplit(b'\n', 1)[-1].rstrip()
+    last = buf[buf.rfind(b'\n', 0, end) + 1:end].rstrip()
     # Вопрос подтверждения ([yes/no]:) заканчивается на : ? ]; приглашение режима — на # или >.
     # Эхо команды, оборванное на ':' посреди чанка («pon-onu-mng gpon-onu_1/1/3:»), не считается.
     if b'yes/no' in token:
@@ -452,7 +456,7 @@ class OltSession:
             return False
 
     async def _read_until(self, prompt, timeout):
-        buf = b''
+        buf = bytearray()
         prompt_b = prompt.encode() if isinstance(prompt, str) else prompt
         deadline = asyncio.get_running_loop().time() + timeout
         MAX_BUF = 10 * 1024 * 1024
@@ -468,10 +472,16 @@ class OltSession:
                 continue
             if not chunk:
                 raise ConnectionError("EOF from OLT")
-            buf += chunk
+            buf.extend(chunk)
             if len(buf) > MAX_BUF:
                 raise ConnectionError(f"Buffer overflow ({len(buf)} bytes) — OLT flood")
-            if _prompt_hit(buf, prompt_b):
+            # Padding alone cannot complete a prompt. Trim only the new chunk
+            # and match against the original buffer, including split prompts.
+            trimmed = chunk.rstrip(_PROMPT_PADDING)
+            if not trimmed:
+                continue
+            end = len(buf) - len(chunk) + len(trimmed)
+            if _prompt_hit(buf, prompt_b, end=end):
                 return buf.decode('utf-8', errors='replace')
 
     async def connect(self):
@@ -1706,6 +1716,13 @@ class ConnectionManager:
 
     def telnet_read_stats(self):
         return self._telnet_reads.snapshot()
+
+    def idle_olt_sessions(self, host: str) -> int:
+        """Scheduling hint only. The queue and pool still arbitrate every request."""
+        pool = self._olt_pools.get(host)
+        if not pool or pool._closed or pool.waiting:
+            return 0
+        return sum(1 for s in pool.sessions if s.connected and not s.batch_lock.locked())
 
     async def _status_snapshot_async(self) -> dict:
         pools = {}

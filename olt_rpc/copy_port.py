@@ -4,7 +4,8 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from typing import Any, Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from olt_rpc.onu_select import select_port_onus
 
@@ -50,6 +51,25 @@ def _emit(relay, user: str, task_id: str, msg: str, *,
     except Exception:
         # Redis notification failure must not abort read-only device work.
         pass
+
+
+def port_config_groups(cfg, selected, profiles, emit):
+    """Submit at most two reads at once, only on an already warm pool."""
+    from olt_service.ownership import assert_flask_direct_olt_access_allowed
+    assert_flask_direct_olt_access_allowed()
+    from connection_manager import cm
+
+    total = len(selected)
+    emit(f'🔍 Читаем конфиги {total} ONU...')
+    index = 0
+    while index < total:
+        paired = index + 1 < total and cm.idle_olt_sessions(cfg.get('host', '')) >= 2
+        group = []
+        for onu_id, info in selected[index:index + (2 if paired else 1)]:
+            index += 1
+            emit(f'[{index}/{total}] {info["sn"]}...')
+            group.append((onu_id, info['sn'], profiles.get(onu_id, 'line simple')))
+        yield group
 
 
 def _read_port_sync(olt_name: str, olt_port: str, phase_filter: str,
@@ -108,18 +128,28 @@ def _read_port_sync(olt_name: str, olt_port: str, phase_filter: str,
             state_raw = outputs[0] if outputs else ""
         allowed_ids, warning = select_port_onus(phase_filter, sn_map, states, state_raw)
         selected = [(key, value) for key, value in sn_map.items() if key in allowed_ids]
-        total = len(selected)
         onus, errors = [], [warning] if warning else []
-        _emit(relay, user, task_id, f"🔍 Читаем конфиги {total} ONU...")
-        for index, (onu_id, info) in enumerate(selected, 1):
-            _emit(relay, user, task_id, f"[{index}/{total}] {info['sn']}...")
-            profile = profile_map.get(onu_id, "line simple")
-            config = _get_onu_full_config(
-                olt_name, cfg, olt_port, onu_id, info["sn"], profile, port_raw)
-            if config:
-                onus.append(config)
-            else:
-                errors.append(f"onu {onu_id} sn {info['sn']}: конфиг пустой")
+
+        def read_one(args):
+            return _get_onu_full_config(olt_name, cfg, olt_port, *args, port_raw)
+
+        def progress(msg):
+            _emit(relay, user, task_id, msg)
+
+        # Reuse the RPC worker and start one helper only on the first pair.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            for group in port_config_groups(cfg, selected, profile_map, progress):
+                if len(group) == 2:
+                    first = worker.submit(read_one, group[0])
+                    second = read_one(group[1])
+                    configs = [first.result(), second]
+                else:
+                    configs = [read_one(group[0])]
+                for (onu_id, sn, _), config in zip(group, configs):
+                    if config:
+                        onus.append(config)
+                    else:
+                        errors.append(f"onu {onu_id} sn {sn}: конфиг пустой")
         return {"task_id": task_id, "onus": onus, "errors": errors}
     except Exception as exc:
         log.exception("service ONU port read failed")

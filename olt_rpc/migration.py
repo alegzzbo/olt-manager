@@ -127,8 +127,7 @@ async def migrate_onus(params: dict, ledger: OperationLedger) -> dict:
         from logger import audit
         from db import db_conn, execute
         from routes.copy_onu import (
-            _remap_onu_vlans, _build_reg_phase, _build_iface_phase,
-            _build_vport_phase, _build_mng_phase, _verify_registered,
+            _remap_onu_vlans, _build_reg_phase, _build_onu_config_batch, _verify_registered,
         )
         from olt_driver import cmd as vendor_cmd
 
@@ -188,11 +187,10 @@ async def migrate_onus(params: dict, ledger: OperationLedger) -> dict:
             for index, item in enumerate(assigned, 1):
                 await _report_progress("configure", f"Настройка ONU {item['sn']}",
                                        current=index - 1, total=total)
-                for builder in (_build_iface_phase, _build_vport_phase, _build_mng_phase):
-                    commands = builder(item, cfg)
-                    if commands:
-                        await asyncio.to_thread(olt_run_write, olt_name, commands, 30,
-                                                checked=True, cfg=cfg)
+                commands = _build_onu_config_batch(item, cfg)
+                if commands:
+                    await asyncio.to_thread(olt_run_write, olt_name, commands, 30,
+                                            checked=True, cfg=cfg)
                 await _report_progress("configure", f"ONU {item['sn']} настроена",
                                        current=index, total=total)
 

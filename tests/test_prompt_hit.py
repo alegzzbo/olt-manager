@@ -3,7 +3,7 @@ import asyncio
 import os
 import sys
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -33,6 +33,51 @@ class PromptHitTests(unittest.TestCase):
         session.reader = Mock(read=AsyncMock(side_effect=chunks))
         result = asyncio.run(session._read_until('pon-onu-mng', 1))
         self.assertEqual(result, b''.join(chunks).decode())
+
+    def test_fragmented_large_reply_and_confirmation(self):
+        for prompt, chunks in [
+            ('(config)#', [b'x' * 4096] * 512 + [b'\nOLT(con', b'fig)# \r\n\x00']),
+            ('yes/no', [b'Confirm [Yes/No', b' ', b']:\r\n']),
+            ('Username:', [b'OLT# banner\r\nUse', b'rname: ']),
+        ]:
+            with self.subTest(prompt=prompt):
+                session = OltSession('olt.test', 'u', 'p', 'Username:', 'Password:', '#', '')
+                session.reader = Mock(read=AsyncMock(side_effect=chunks))
+                result = asyncio.run(session._read_until(prompt, 5))
+                self.assertEqual(result.encode(), b''.join(chunks))
+
+    def test_minute_long_write_keeps_late_errors_and_sends_once(self):
+        from parsers import OltOutputError, check_write_reply
+
+        async def run():
+            session = OltSession('olt.test', 'u', 'p', 'Username:', 'Password:', '#', '')
+            session.connected = True
+            session._is_socket_alive = Mock(return_value=True)
+            session.writer = Mock(drain=AsyncMock())
+            loop = asyncio.get_running_loop()
+            clock = [loop.time()]
+            chunks = iter([b'write all\r\nSaving...\r\nOLT#', b'%Code 100: rejected\r\n', b''])
+
+            async def read(size):
+                if not session.writer.write.called:
+                    raise asyncio.TimeoutError  # initial drain
+                if clock[0] < start + 60:
+                    clock[0] += 2
+                    raise asyncio.TimeoutError
+                return next(chunks)
+
+            start = clock[0]
+            session.reader = Mock(at_eof=Mock(return_value=False), read=read)
+            with (patch.object(loop, 'time', side_effect=lambda: clock[0]),
+                  patch('connection_manager.asyncio.sleep', new=AsyncMock())):
+                reply = await session.send('write all', '#', 90, checked=True)
+            session.writer.write.assert_called_once_with(b'write all\r\n')
+            session.writer.drain.assert_awaited_once()
+            self.assertIn('rejected', reply)
+            with self.assertRaises(OltOutputError):
+                check_write_reply(reply)
+
+        asyncio.run(run())
 
     def test_confirm_prompt(self):
         self.assertTrue(_prompt_hit(b'reboot\r\nConfirm to reboot? [yes/no]:', b'yes/no'))

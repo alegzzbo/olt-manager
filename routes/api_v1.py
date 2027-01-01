@@ -619,7 +619,7 @@ def v1_onu_action(olt_name, onu_addr):
                   'operation_id': operation_id}
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=90.0).onu_action(params)
+            result = OltReadOnlyRpcAdapter().onu_action(params)
         except Exception:
             return jsonify({'ok': False,
                             'error': 'OLT service unavailable; verify ONU state before retry',
@@ -653,7 +653,7 @@ def v1_onu_action(olt_name, onu_addr):
         cmds = _build_action_cmds(cfg, action, onu_addr, olt_port, onu_id, ports)
         if cmds is None:
             return err(f'Unknown action: {action}')
-        outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        outs = olt_run_write(olt_name, cmds, 90 if action == 'save' else 30, checked=True)
         _raise_if_error(outs)
         try:
             from logger import audit
@@ -1372,7 +1372,7 @@ def v1_port_action(olt_name):
                   'operation_id': operation_id}
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=90.0).port_action(params)
+            result = OltReadOnlyRpcAdapter().port_action(params)
         except Exception:
             return jsonify({'ok': False,
                             'error': 'OLT service unavailable; verify port state before retry',
@@ -1391,7 +1391,7 @@ def v1_port_action(olt_name):
         cmds = _build_action_cmds(cfg, action, None, olt_port, None, [])
         if cmds is None:
             return err(f'Action {action!r} not supported for port')
-        outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        outs = olt_run_write(olt_name, cmds, 90 if action == 'save' else 30, checked=True)
         _raise_if_error(outs)
         try:
             from logger import audit

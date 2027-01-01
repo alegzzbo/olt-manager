@@ -411,10 +411,12 @@ class OltReadOnlyRpcAdapter:
         return self._call("onu.delete", params, timeout=90.0)
 
     def onu_action(self, params: dict) -> dict:
-        return self._call("onu.action", params, timeout=90.0)
+        timeout = 120.0 if params.get("action") == "save" else 90.0
+        return self._call("onu.action", params, timeout=timeout)
 
     def port_action(self, params: dict) -> dict:
-        return self._call("port.action", params, timeout=90.0)
+        timeout = 120.0 if params.get("action") == "save" else 90.0
+        return self._call("port.action", params, timeout=timeout)
 
     def onu_flap(self, params: dict) -> dict:
         return self._call("onu.flap", params, timeout=120.0)

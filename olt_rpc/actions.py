@@ -67,7 +67,8 @@ def _run_action_sync(data: dict) -> dict:
     )
     if cmds is None:
         raise ValueError("action is not supported for this target")
-    outputs = olt_run_write(data["olt"], cmds, 30, checked=True, cfg=cfg)
+    timeout = 90 if data["action"] == "save" else 30
+    outputs = olt_run_write(data["olt"], cmds, timeout, checked=True, cfg=cfg)
     _raise_if_error(outputs)
     try:
         from logger import audit

@@ -1,6 +1,7 @@
 """ONU copy/migration routes — /api/copy/"""
 from olt_service.ownership import olt_rpc_route_enabled
 from olt_rpc.onu_select import select_port_onus
+from olt_rpc.copy_port import port_config_groups
 import re
 import os
 import logging
@@ -274,7 +275,7 @@ def _get_onu_full_config(olt_name: str, cfg: dict, olt_port: str,
                           onu_id: str, sn: str, profile: str,
                           olt_port_raw: str) -> dict | None:
     """
-    Read full ONU config using 3 commands (same as original copyonu.py).
+    Read both ONU sections in one Telnet session.
     olt_port_raw: already-fetched sh run interface <olt_port> output (reuse)
     """
     p = cfg['prompt']
@@ -289,7 +290,7 @@ def _get_onu_full_config(olt_name: str, cfg: dict, olt_port: str,
         # '$'-terminated) and '… vport-…' (service-port)
         vport = onu_to_vport(onu_full)
         outs = olt_run(olt_name, [(vcmd(cfg, 'run_onu',   onu=onu_full), p),
-                                  (vcmd(cfg, 'run_vport', onu=onu_full), p)], 40)
+                                  (vcmd(cfg, 'run_vport', onu=onu_full), p)], 40, cfg=cfg)
         raw_onu   = outs[0] if len(outs) > 0 else ''
         raw_vport = outs[1] if len(outs) > 1 else ''
         iface_lines = _parse_interface_lines(raw_onu, onu_full)
@@ -297,13 +298,12 @@ def _get_onu_full_config(olt_name: str, cfg: dict, olt_port: str,
         vport_lines = _parse_vport_lines(raw_vport, vport)
         bind        = _parse_bind_profiles(olt_port_raw, onu_id)
     else:
-        # 2. interface lines
-        outs = olt_run(olt_name, [(f'sh run interface {onu_full}', p)], 30)
+        outs = olt_run(olt_name, [
+            (f'sh run interface {onu_full}', p),
+            (f'sh onu running config {onu_full}', p),
+        ], 30, cfg=cfg)
         iface_lines = _parse_interface_lines(outs[0] if outs else '', onu_full)
-
-        # 3. pon-onu-mng lines
-        outs2 = olt_run(olt_name, [(f'sh onu running config {onu_full}', p)], 30)
-        pon_lines = _parse_pon_mng_lines(outs2[0] if outs2 else '')
+        pon_lines = _parse_pon_mng_lines(outs[1] if len(outs) > 1 else '')
 
     total = len(onu_type_lines) + len(iface_lines) + len(pon_lines) + len(vport_lines)
     if total == 0:
@@ -539,26 +539,18 @@ def read():
                 outs_state = await _run([(f'sh gpon onu state {olt_port}', p)], 30)
                 state_raw = outs_state[0] if outs_state else ''
             allowed_ids, warning = select_port_onus(phase_filter, sn_map, port_states, state_raw)
-            total = len(allowed_ids)
+            selected = [(k, v) for k, v in sn_map.items() if k in allowed_ids]
             onus = []
             errors = [warning] if warning else []
-            _emit(f'🔍 Читаем конфиги {total} ONU...')
-
-            for i, (onu_id, info) in enumerate(
-                    [(k, v) for k, v in sn_map.items() if k in allowed_ids], 1):
-                _emit(f'[{i}/{total}] {info["sn"]}...')
-                profile = prof_map.get(onu_id, 'line simple')
-                loop = _asyncio.get_running_loop()
-                config = await loop.run_in_executor(
-                    None, lambda oid=onu_id, inf=info, pr=profile:
-                        _get_onu_full_config(olt_name, cfg, olt_port, oid,
-                                             inf['sn'], pr, port_raw)
-                )
-                if config:
-                    onus.append(config)
-                else:
-                    errors.append(f"onu {onu_id} sn {info['sn']}: конфиг пустой")
-                await _asyncio.sleep(0)
+            for group in port_config_groups(cfg, selected, prof_map, _emit):
+                configs = await _asyncio.gather(*(
+                    _asyncio.to_thread(_get_onu_full_config, olt_name, cfg, olt_port, *args, port_raw)
+                    for args in group))
+                for (onu_id, sn, _), config in zip(group, configs):
+                    if config:
+                        onus.append(config)
+                    else:
+                        errors.append(f"onu {onu_id} sn {sn}: конфиг пустой")
 
             _emit(f'✅ Прочитано {len(onus)} ONU' + (f', ошибок: {len(errors)}' if errors else ''),
                   done=True, onus=onus, errors=errors)
@@ -795,15 +787,9 @@ def _start_copy(data, cfg, port_key, cleanup):
             # Phase 2: configure each ONU individually with progress
             for i, a in enumerate(assigned, 1):
                 _emit(f'[{i}/{total}] {a["sn"]} → {a["new_port"]}...')
-                iface_cmds = _build_iface_phase(a, cfg)
-                if iface_cmds:
-                    await _run_write(iface_cmds, 15)
-                vport_cmds = _build_vport_phase(a, cfg)       # C620 only
-                if vport_cmds:
-                    await _run_write(vport_cmds, 15)
-                mng_cmds = _build_mng_phase(a, cfg)
-                if mng_cmds:
-                    await _run_write(mng_cmds, 15)
+                commands = _build_onu_config_batch(a, cfg)
+                if commands:
+                    await _run_write(commands, 15)
                 _emit(f'  ✅ {a["sn"]} → {a["new_port"]}')
                 await asyncio.sleep(0)  # yield to event loop
 
@@ -937,6 +923,12 @@ def _build_mng_phase(a, cfg=None):
     return cmds
 
 
+def _build_onu_config_batch(a, cfg):
+    """Keep mode transitions and prompts intact under one session lock per ONU."""
+    return (_build_iface_phase(a, cfg) + _build_vport_phase(a, cfg)
+            + _build_mng_phase(a, cfg))
+
+
 def _build_write_cmds_per_onu(tgt_port, assigned):
     return assigned  # placeholder — used for type hints
 
@@ -974,8 +966,7 @@ def generate():
                     for i, o in enumerate(onus, 1)]
         cl = [c for c, _ in _build_reg_phase(tgt_port, assigned, cfg)]
         for a in assigned:
-            for ph in (_build_iface_phase(a, cfg), _build_vport_phase(a, cfg), _build_mng_phase(a, cfg)):
-                cl += [c for c, _ in ph]
+            cl.extend(c for c, _ in _build_onu_config_batch(a, cfg))
         cl.append(vcmd(cfg, 'write'))
         return jsonify({'commands': '\n'.join(iface_to_c620(c) for c in cl)})
 

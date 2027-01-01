@@ -619,7 +619,7 @@ def port_action():
             return jsonify({'error': 'invalid operation_id'}), 400
         try:
             from olt_rpc.adapter import OltReadOnlyRpcAdapter
-            result = OltReadOnlyRpcAdapter(timeout=90.0).onu_action({
+            result = OltReadOnlyRpcAdapter().onu_action({
                 'olt': olt_name, 'onu_addr': onu_addr, 'action': action,
                 'user': user, 'operation_id': operation_id,
             })
@@ -661,7 +661,7 @@ def port_action():
         # checked=True: отказ OLT («Invalid input», %Error…) и таймаут ожидания приглашения
         # поднимаются как ошибка, а не молча превращаются в «выполнено».
         log.info(f'port_action {action} {olt_name} onu={onu_addr!r} commands={len(cmds)}')
-        outs = olt_run_write(olt_name, cmds, 30, checked=True)
+        outs = olt_run_write(olt_name, cmds, 90 if action == 'save' else 30, checked=True)
         _raise_if_error(outs)
         audit(user, f'port_action:{action}', olt_name,
               f'onu={onu_addr}' + (f' ports={ports}' if ports else ''))

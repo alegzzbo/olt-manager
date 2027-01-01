@@ -1065,6 +1065,37 @@ class Delta4D5DC3DiagRoutesTests(unittest.TestCase):
         self.enterContext(patch("connection_manager.host_is_down", return_value=None))
         self.enterContext(patch("routes.diag.get_olt_config", return_value=self.cfg))
 
+    def test_save_allows_a_minute_on_both_transports(self):
+        from olt_rpc.actions import _run_action_sync, _validate_action
+        from olt_rpc.adapter import OltReadOnlyRpcAdapter
+
+        adapter = OltReadOnlyRpcAdapter(token="t" * 32)
+        for action, timeout, rpc_timeout in (("save", 90, 120), ("reset", 30, 90)):
+            params = {"olt": "OLT-A", "onu_addr": "gpon-onu_1/2/3:17",
+                      "olt_port": "gpon-olt_1/2/3", "action": action,
+                      "operation_id": "test-action-0001", "user": "operator"}
+            with (patch("routes.diag.olt_rpc_route_enabled", return_value=False),
+                  patch("routes.diag.audit"),
+                  patch("routes.diag.olt_run_write", return_value=["ok"]) as write):
+                response = self.client.post("/api/diag/port_action", json=params)
+                self.assertEqual(response.status_code, 200)
+                write.assert_called_once()
+                self.assertEqual(write.call_args.args[2], timeout)
+                self.assertTrue(write.call_args.kwargs["checked"])
+
+            for target in ("onu", "port"):
+                data, _ = _validate_action(params, target)
+                with (patch.object(adapter, "_call") as call,
+                      patch("olt_driver.get_olt_config", return_value=self.cfg),
+                      patch("logger.audit"),
+                      patch("olt_driver.olt_run_write", return_value=["ok"]) as write):
+                    getattr(adapter, target + "_action")(params)
+                    call.assert_called_once_with(target + ".action", params, timeout=rpc_timeout)
+                    _run_action_sync(data)
+                    write.assert_called_once()
+                    self.assertEqual(write.call_args.args[2], timeout)
+                    self.assertTrue(write.call_args.kwargs["checked"])
+
     def test_legacy_port_action_uses_onu_action_rpc(self):
         with (
             patch.dict(os.environ, {"OLT_RPC_ROUTING": "1", "OLT_RPC_TOKEN": "t" * 32}),
